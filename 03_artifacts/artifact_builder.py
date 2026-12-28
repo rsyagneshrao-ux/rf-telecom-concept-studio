@@ -137,9 +137,9 @@ def _fallback_render_explanation_markdown(concept: dict[str, Any]) -> str:
         lines.append("| Symbol | Meaning | Unit |")
         lines.append("|---|---|---|")
         for var in eq["variables"]:
-            lines.append(
-                f"| `{var['symbol']}` | {var['meaning'].replace('|', '\\|')} | {var['unit'].replace('|', '\\|')} |"
-            )
+            meaning_esc = var["meaning"].replace("|", "\\|")
+            unit_esc = var["unit"].replace("|", "\\|")
+            lines.append(f"| `{var['symbol']}` | {meaning_esc} | {unit_esc} |")
         lines.append("")
         lines.append(f"**Worked Numerical Example:** {eq['typical_value_example']}")
         lines.append("")
@@ -159,8 +159,9 @@ def _fallback_render_explanation_markdown(concept: dict[str, Any]) -> str:
     lines.append("| Parameter | Symbol | Default | Range | Unit | Description |")
     lines.append("|---|---|---|---|---|---|")
     for p in concept["physical_parameters"]:
+        desc_esc = p["description"].replace("|", "\\|")
         lines.append(
-            f"| {p['label']} | `{p['symbol']}` | {p['default']} | {p['min']} to {p['max']} | {p['unit']} | {p['description'].replace('|', '\\|')} |"
+            f"| {p['label']} | `{p['symbol']}` | {p['default']} | {p['min']} to {p['max']} | {p['unit']} | {desc_esc} |"
         )
     lines.append("")
 
@@ -169,9 +170,9 @@ def _fallback_render_explanation_markdown(concept: dict[str, Any]) -> str:
     lines.append("| Symbol | Name | Standard Convention |")
     lines.append("|---|---|---|")
     for u in concept["units_glossary"]:
-        lines.append(
-            f"| `{u['symbol']}` | {u['name'].replace('|', '\\|')} | {u['convention'].replace('|', '\\|')} |"
-        )
+        name_esc = u["name"].replace("|", "\\|")
+        conv_esc = u["convention"].replace("|", "\\|")
+        lines.append(f"| `{u['symbol']}` | {name_esc} | {conv_esc} |")
     lines.append("")
 
     # Layer 3: Practical Ansys HFSS, Hardware & VNA Lab Insights
@@ -191,9 +192,10 @@ def _fallback_render_explanation_markdown(concept: dict[str, Any]) -> str:
     lines.append("| Symptom | Likely Cause | Recommended Fix |")
     lines.append("|---|---|---|")
     for item in lab["debugging_checklist"]:
-        lines.append(
-            f"| {item['symptom'].replace('|', '\\|')} | {item['likely_cause'].replace('|', '\\|')} | {item['fix'].replace('|', '\\|')} |"
-        )
+        symp_esc = item["symptom"].replace("|", "\\|")
+        cause_esc = item["likely_cause"].replace("|", "\\|")
+        fix_esc = item["fix"].replace("|", "\\|")
+        lines.append(f"| {symp_esc} | {cause_esc} | {fix_esc} |")
     lines.append("")
 
     # Layer 4: Active-Recall Cue Questions

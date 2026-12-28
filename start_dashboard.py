@@ -11,6 +11,7 @@ from __future__ import annotations
 
 import argparse
 import importlib
+import os
 import sys
 import threading
 import time
@@ -40,14 +41,14 @@ def build_parser() -> argparse.ArgumentParser:
     )
     parser.add_argument(
         "--host",
-        default="127.0.0.1",
-        help="Bind host address (default: 127.0.0.1).",
+        default=os.environ.get("HOST", "0.0.0.0"),
+        help="Bind host address (default: 0.0.0.0 or HOST env var).",
     )
     parser.add_argument(
         "--port",
         type=int,
-        default=8000,
-        help="Bind TCP port (default: 8000).",
+        default=int(os.environ.get("PORT", 8000)),
+        help="Bind TCP port (default: PORT env var or 8000).",
     )
     parser.add_argument(
         "--open",

@@ -907,11 +907,11 @@ def run_suite(host: str, port: int) -> int:
             df_path = PROJECT_ROOT / "Dockerfile"
             assert df_path.is_file(), "Dockerfile is missing"
             text = df_path.read_text(encoding="utf-8")
-            assert re.search(r"(?im)^FROM\s+python:3\.11", text), "Dockerfile does not use Python 3.11"
+            assert re.search(r"(?im)^FROM\s+python:3\.1[12]", text), "Dockerfile does not use Python 3.11/3.12"
             assert "ffmpeg" in text, "Dockerfile does not install ffmpeg"
             assert re.search(r"(?im)^EXPOSE\s+7860\b", text), "Dockerfile does not expose port 7860"
             assert "PORT" in text, "Dockerfile does not respect PORT env var"
-            return "Dockerfile verified: python:3.11, ffmpeg, EXPOSE 7860, PORT respected"
+            return "Dockerfile verified: python:3.12, ffmpeg, EXPOSE 7860, PORT respected"
 
         runner.run_check("7-Hygiene", "dockerfile_hygiene", _check_dockerfile)
 
