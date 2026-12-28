@@ -1,0 +1,3102 @@
+"""Domain-verified RF & Telecom concept presets and intelligent fallback synthesizer.
+
+Contains six canonical graduate/practitioner-grade RF/telecom concept builders plus
+a physics-aware generic synthesizer so arbitrary RF, antenna, microwave, or telecom
+topics produce rich, numerically consistent, schema-valid concept payloads offline.
+"""
+
+from __future__ import annotations
+
+import math
+import re
+from typing import Any
+
+
+def classify_topic(topic: str) -> str:
+    """Classify an arbitrary RF/telecom topic string into one of the 7 engine types."""
+    t = topic.lower()
+
+    def _has_word(word: str) -> bool:
+        return re.search(rf"\b{re.escape(word)}\b", t) is not None
+
+    # Check more specific domain signatures first with word-boundary safety for short tokens
+    if (
+        _has_word("gpr")
+        or any(k in t for k in ("ground penetrating", "monocycle", "subsurface radar", "buried target"))
+    ):
+        return "gpr_monocycle_pulse"
+
+    if (
+        _has_word("dgs")
+        or _has_word("mimo")
+        or _has_word("n78")
+        or any(k in t for k in ("defected ground", "mimo isolation", "mutual coupling"))
+    ):
+        return "mimo_dgs_isolation"
+
+    if (
+        _has_word("ula")
+        or any(k in t for k in ("phased array", "beam steering", "beamforming", "array factor", "grating lobe"))
+    ):
+        return "phased_array_steering"
+
+    if any(k in t for k in ("smith chart", "stub matching", "single-stub", "single stub", "shunt stub", "g=1 circle")):
+        return "smith_stub_matching"
+
+    if (
+        _has_word("te10")
+        or _has_word("te_10")
+        or _has_word("wr90")
+        or any(k in t for k in ("waveguide", "wr-90", "cutoff frequency", "rectangular guide"))
+    ):
+        return "waveguide_te10"
+
+    if (
+        _has_word("vswr")
+        or _has_word("swr")
+        or any(
+            k in t
+            for k in (
+                "standing wave",
+                "reflection coefficient",
+                "return loss",
+                "mismatch loss",
+                "transmission line",
+            )
+        )
+    ):
+        return "standing_wave_tline"
+
+    return "generic_rf_wave"
+
+
+def _build_standing_wave_tline(topic_title: str, topic_slug: str) -> dict[str, Any]:
+    """Flagship preset: Standing Waves, Reflection Coefficient, and VSWR on a Transmission Line."""
+    return {
+        "schema_version": "1.0.0",
+        "topic_title": topic_title,
+        "topic_slug": topic_slug,
+        "domain_category": "transmission_lines",
+        "difficulty_level": "graduate",
+        "keywords": [
+            "standing waves",
+            "reflection coefficient",
+            "VSWR",
+            "return loss",
+            "mismatch loss",
+            "transmission line",
+            "quarter-wavelength",
+        ],
+        "intuition": {
+            "summary_30s": (
+                "When an RF signal travels down a transmission line of characteristic impedance Z_0 "
+                "and hits a load Z_L != Z_0, part of the incident electromagnetic wave cannot be absorbed "
+                "and bounces back toward the source. The forward wave V^+(z,t) and reflected wave V^-(z,t) "
+                "continuously interfere along the line, creating a stationary voltage envelope with fixed "
+                "maxima (V_max) and minima (V_min) spaced exactly λ/4 apart. The reflection coefficient "
+                "Γ quantifies the complex echo ratio, while VSWR = V_max / V_min measures the standing-wave "
+                "ripple severity directly observable on a VNA or slotted line."
+            ),
+            "physical_analogy": (
+                "Picture flicking a heavy jump rope tied to a rigid brick wall (an open/short mismatch) "
+                "versus tied to an identical rope extending to infinity (a matched Z_L = Z_0 load). Against "
+                "the wall, your outgoing ripple reflects back and locks into stationary crests and dead-still "
+                "nodes; against the matched rope, every pulse vanishes smoothly forward with zero bounce and "
+                "a flat envelope (VSWR = 1:1)."
+            ),
+            "key_takeaways": [
+                "A lossless line has constant |Γ| everywhere, while the reflection phase rotates by -2βz toward the generator.",
+                "VSWR = (1 + |Γ|) / (1 - |Γ|) ranges from 1:1 (perfect match, |Γ| = 0) to ∞:1 (total reflection, |Γ| = 1).",
+                "Adjacent voltage maxima (or minima) repeat every λ/2, and the distance from any V_max to the nearest V_min is strictly λ/4.",
+                "Return Loss RL = -20 log10|Γ| measures echo suppression in dB, whereas Mismatch Loss ML = -10 log10(1 - |Γ|^2) measures actual transmitted power lost.",
+                "Voltage maxima coincide with current minima because the reflected current carries a minus sign relative to reflected voltage.",
+            ],
+            "common_misconceptions": [
+                {
+                    "misconception": "A 10 dB Return Loss means 90% of the power is reflected back to the transmitter.",
+                    "correction": (
+                        "False: RL = 10 dB corresponds to |Γ| = 0.316 and |Γ|^2 = 0.10, meaning only 10% of "
+                        "incident power is reflected while 90% is delivered to the load (Mismatch Loss = 0.46 dB)."
+                    ),
+                },
+                {
+                    "misconception": "Standing waves mean zero real power is flowing down the transmission line.",
+                    "correction": (
+                        "Only when |Γ| = 1 (pure short, open, or lossless reactance) is net active power zero. "
+                        "For 0 < |Γ| < 1, a partial standing wave still delivers P_del = P_inc (1 - |Γ|^2) to the load."
+                    ),
+                },
+                {
+                    "misconception": "Voltage maxima and minima are separated by half a wavelength (λ/2).",
+                    "correction": (
+                        "Adjacent maxima are separated by λ/2, and adjacent minima are separated by λ/2, "
+                        "so the spacing from a voltage maximum to its neighboring voltage minimum is λ/4."
+                    ),
+                },
+            ],
+        },
+        "equations": [
+            {
+                "id": "eq1",
+                "step_number": 1,
+                "title": "Forward and Reflected Voltage Phasors on a Lossless Line",
+                "latex": r"V(z) = V_0^+ e^{-j \beta z} + V_0^- e^{+j \beta z} = V_0^+ \left( e^{-j \beta z} + \Gamma_L e^{+j \beta z} \right)",
+                "derivation_notes": (
+                    "Solving the lossless telegrapher's Helmholtz equation d^2V/dz^2 + β^2 V = 0 yields two "
+                    "counter-propagating traveling waves. Taking z = 0 at the load plane and z < 0 toward the "
+                    "generator, the e^{-jβz} term propagates in +z toward the load while e^{+jβz} propagates "
+                    "in -z back toward the source."
+                ),
+                "variables": [
+                    {"symbol": "V(z)", "meaning": "Total voltage phasor at position z along the line", "unit": "V"},
+                    {"symbol": "V_0^+", "meaning": "Incident forward voltage wave amplitude at z = 0", "unit": "V"},
+                    {"symbol": "V_0^-", "meaning": "Reflected backward voltage wave amplitude at z = 0", "unit": "V"},
+                    {"symbol": "β", "meaning": "Phase propagation constant (2π / λ)", "unit": "rad/m"},
+                    {"symbol": "Γ_L", "meaning": "Complex load voltage reflection coefficient", "unit": "dimensionless"},
+                ],
+                "typical_value_example": (
+                    "At f = 2.4 GHz on Rogers RT/duroid 5880 (ε_r = 2.2), λ = 84.22 mm and β = 74.60 rad/m; "
+                    "with V_0^+ = 1.0 V and Γ_L = 0.55 ∠ 0°, |V(0)| = 1.55 V at the load plane."
+                ),
+            },
+            {
+                "id": "eq2",
+                "step_number": 2,
+                "title": "Line Current Phasor and Opposite Reflected Polarity",
+                "latex": r"I(z) = \frac{V_0^+}{Z_0} \left( e^{-j \beta z} - \Gamma_L e^{+j \beta z} \right)",
+                "derivation_notes": (
+                    "Applying the telegrapher's relation I(z) = (-1 / jωL) dV/dz with Z_0 = sqrt(L/C) introduces "
+                    "a minus sign on the backward-traveling wave. Consequently, whenever voltage waves add "
+                    "constructively (V_max), current waves subtract destructively (I_min), shifting current "
+                    "antinodes by λ/4 relative to voltage antinodes."
+                ),
+                "variables": [
+                    {"symbol": "I(z)", "meaning": "Total line current phasor at position z", "unit": "A"},
+                    {"symbol": "Z_0", "meaning": "Line characteristic impedance", "unit": "Ω"},
+                    {"symbol": "Γ_L", "meaning": "Complex load reflection coefficient", "unit": "dimensionless"},
+                ],
+                "typical_value_example": (
+                    "For Z_0 = 50 Ω, V_0^+ = 1.0 V, and Γ_L = +0.55, the load voltage is 1.55 V (maximum) "
+                    "while the load current is (1.0 / 50)(1 - 0.55) = 9.0 mA (minimum), giving Z_L = 1.55 / 0.009 = 172.2 Ω."
+                ),
+            },
+            {
+                "id": "eq3",
+                "step_number": 3,
+                "title": "Complex Load Reflection Coefficient",
+                "latex": r"\Gamma_L = \frac{V_0^-}{V_0^+} = \frac{Z_L - Z_0}{Z_L + Z_0} = |\Gamma_L| e^{j \theta_{\Gamma}}",
+                "derivation_notes": (
+                    "Enforcing Ohm's boundary condition Z_L = V(0)/I(0) at the load termination z = 0 directly "
+                    "relates the wave ratio V_0^-/V_0^+ to the impedance discontinuity. Passive loads satisfy "
+                    "|Γ_L| <= 1, mapping the entire right-half impedance plane inside the unit circle of the Smith chart."
+                ),
+                "variables": [
+                    {"symbol": "Γ_L", "meaning": "Complex voltage reflection coefficient at z = 0", "unit": "dimensionless"},
+                    {"symbol": "Z_L", "meaning": "Complex load termination impedance", "unit": "Ω"},
+                    {"symbol": "Z_0", "meaning": "Transmission line characteristic impedance", "unit": "Ω"},
+                    {"symbol": "θ_Γ", "meaning": "Phase angle of the reflection coefficient", "unit": "°"},
+                ],
+                "typical_value_example": (
+                    "With Z_0 = 50 Ω and resistive load Z_L = 172.22 Ω, Γ_L = (172.22 - 50)/(172.22 + 50) = +0.550 ∠ 0°. "
+                    "For a standard 100 Ω load on 50 Ω, Γ_L = +0.333 ∠ 0°."
+                ),
+            },
+            {
+                "id": "eq4",
+                "step_number": 4,
+                "title": "Standing Wave Envelope and VSWR",
+                "latex": r"\mathrm{VSWR} = \frac{|V|_{\mathrm{max}}}{|V|_{\mathrm{min}}} = \frac{1 + |\Gamma_L|}{1 - |\Gamma_L|}",
+                "derivation_notes": (
+                    "Taking the magnitude |V(z)| = |V_0^+| |1 + |Γ_L| e^{j(2βz + θ_Γ)}| shows that the voltage "
+                    "amplitude oscillates between a maximum |V_0^+|(1 + |Γ_L|) when 2βz + θ_Γ = 2nπ and a minimum "
+                    "|V_0^+|(1 - |Γ_L|) when 2βz + θ_Γ = (2n + 1)π. The ratio of these envelope extremes is the VSWR."
+                ),
+                "variables": [
+                    {"symbol": "VSWR", "meaning": "Voltage Standing Wave Ratio", "unit": "dimensionless"},
+                    {"symbol": "|V|_max", "meaning": "Peak standing-wave voltage envelope", "unit": "V"},
+                    {"symbol": "|V|_min", "meaning": "Null standing-wave voltage envelope", "unit": "V"},
+                    {"symbol": "|Γ_L|", "meaning": "Magnitude of load reflection coefficient", "unit": "dimensionless"},
+                ],
+                "typical_value_example": (
+                    "At the default |Γ_L| = 0.55, VSWR = (1 + 0.55)/(1 - 0.55) = 3.44:1. "
+                    "At the common 2:1 antenna spec threshold, |Γ_L| = 0.333."
+                ),
+            },
+            {
+                "id": "eq5",
+                "step_number": 5,
+                "title": "Return Loss and Mismatch Loss in Decibels",
+                "latex": r"\mathrm{RL}_{\mathrm{dB}} = -20 \log_{10} |\Gamma_L|, \quad \mathrm{ML}_{\mathrm{dB}} = -10 \log_{10} \left( 1 - |\Gamma_L|^2 \right)",
+                "derivation_notes": (
+                    "Time-averaged net power delivered to the load is P_L = (|V_0^+|^2 / 2Z_0)(1 - |Γ_L|^2). "
+                    "Return Loss expresses the reflected wave amplitude below the incident wave as a positive dB "
+                    "number (equal to -|S11|_dB on a calibrated VNA), while Mismatch Loss expresses the insertion "
+                    "penalty incurred by reflected power failing to enter the load."
+                ),
+                "variables": [
+                    {"symbol": "RL_dB", "meaning": "Return Loss (positive dB value)", "unit": "dB"},
+                    {"symbol": "ML_dB", "meaning": "Mismatch Loss due to reflection", "unit": "dB"},
+                    {"symbol": "|Γ_L|^2", "meaning": "Fraction of incident power reflected", "unit": "dimensionless"},
+                ],
+                "typical_value_example": (
+                    "For |Γ_L| = 0.55: RL = -20 log10(0.55) = 5.19 dB, reflected power is 30.25%, delivered power "
+                    "is 69.75%, and ML = -10 log10(0.6975) = 1.56 dB."
+                ),
+            },
+            {
+                "id": "eq6",
+                "step_number": 6,
+                "title": "Standing-Wave Periodicity and Quarter-Wave Max-to-Min Spacing",
+                "latex": r"\Delta z_{\mathrm{max-max}} = \frac{\lambda}{2}, \quad \Delta z_{\mathrm{max-min}} = \frac{\lambda}{4}, \quad \lambda = \frac{c}{f \sqrt{\varepsilon_r}}",
+                "derivation_notes": (
+                    "Because the interference phase factor e^{j2βz} advances twice as fast as a single traveling "
+                    "wave, the envelope |V(z)| repeats every Δz = π/β = λ/2 rather than λ. Shifting by half a "
+                    "standing-wave period (λ/4) transforms a voltage maximum into a voltage minimum and inverts "
+                    "normalized impedance z_in -> 1/z_L."
+                ),
+                "variables": [
+                    {"symbol": "λ", "meaning": "Guided wavelength along the transmission line", "unit": "m"},
+                    {"symbol": "c", "meaning": "Speed of light in vacuum (2.998e8 m/s)", "unit": "m/s"},
+                    {"symbol": "f", "meaning": "RF operating frequency", "unit": "Hz"},
+                    {"symbol": "ε_r", "meaning": "Effective relative permittivity of the line dielectric", "unit": "dimensionless"},
+                ],
+                "typical_value_example": (
+                    "At f = 2.4 GHz with ε_r = 2.2, λ = 84.22 mm, so adjacent voltage peaks are spaced by "
+                    "λ/2 = 42.11 mm and each V_max to V_min span is λ/4 = 21.05 mm."
+                ),
+            },
+        ],
+        "physical_parameters": [
+            {
+                "name": "gamma_mag",
+                "label": "Reflection Magnitude",
+                "symbol": "|Γ|",
+                "unit": "dimensionless",
+                "min": 0.0,
+                "max": 0.98,
+                "default": 0.55,
+                "step": 0.01,
+                "description": "Magnitude of load reflection coefficient |Γ_L| controlling VSWR ripple depth.",
+                "interactive_slider": True,
+            },
+            {
+                "name": "frequency_ghz",
+                "label": "Operating Frequency",
+                "symbol": "f",
+                "unit": "GHz",
+                "min": 0.5,
+                "max": 10.0,
+                "default": 2.4,
+                "step": 0.1,
+                "description": "RF carrier frequency setting guided wavelength λ and spatial standing-wave period.",
+                "interactive_slider": True,
+            },
+            {
+                "name": "gamma_phase_deg",
+                "label": "Reflection Phase",
+                "symbol": "θ_Γ",
+                "unit": "°",
+                "min": -180,
+                "max": 180,
+                "default": 0,
+                "step": 5,
+                "description": "Complex reflection phase angle at z = 0 shifting V_max and V_min positions along z.",
+                "interactive_slider": True,
+            },
+            {
+                "name": "z0_ohm",
+                "label": "Characteristic Impedance",
+                "symbol": "Z_0",
+                "unit": "Ω",
+                "min": 25,
+                "max": 100,
+                "default": 50,
+                "step": 1,
+                "description": "Reference characteristic impedance of the uniform transmission line.",
+                "interactive_slider": False,
+            },
+            {
+                "name": "eps_r",
+                "label": "Effective Permittivity",
+                "symbol": "ε_r",
+                "unit": "dimensionless",
+                "min": 1.0,
+                "max": 10.2,
+                "default": 2.2,
+                "step": 0.1,
+                "description": "Effective relative permittivity slowing guided phase velocity v_p = c / sqrt(ε_r).",
+                "interactive_slider": False,
+            },
+        ],
+        "summary_table": {
+            "caption": "Reference Mapping Between |Γ|, VSWR, Return Loss, Mismatch Loss, and Reflected Power",
+            "headers": ["|Γ|", "VSWR", "Return Loss (dB)", "Mismatch Loss (dB)", "Reflected Power (%)", "Engineering Grade"],
+            "rows": [
+                ["0.000", "1.00:1", "∞ dB", "0.00 dB", "0.0%", "Ideal conjugate match"],
+                ["0.100", "1.22:1", "20.00 dB", "0.04 dB", "1.0%", "Precision lab / metrological port"],
+                ["0.200", "1.50:1", "13.98 dB", "0.18 dB", "4.0%", "High-performance RF front-end"],
+                ["0.316", "1.92:1", "10.00 dB", "0.46 dB", "10.0%", "Standard 10 dB antenna bandwidth"],
+                ["0.333", "2.00:1", "9.54 dB", "0.51 dB", "11.1%", "Classic 2:1 VSWR wireless spec"],
+                ["0.550", "3.44:1", "5.19 dB", "1.56 dB", "30.3%", "Default demo (severe mismatch)"],
+                ["1.000", "∞:1", "0.00 dB", "∞ dB", "100.0%", "Total reflection (open/short)"],
+            ],
+        },
+        "hfss_lab_insights": {
+            "ansys_hfss_setup": [
+                "Use a Driven Modal Wave Port sized at least 5x trace width horizontally and 4x substrate height vertically so higher-order evanescent modes do not corrupt the extracted Z_0 and S11.",
+                "Apply Port De-embedding to shift the reference plane from the SMA launch footprint directly to the DUT load plane z = 0; otherwise electrical line length rotates θ_Γ without changing |Γ|.",
+                "Enable broadband adaptive meshing at the highest sweep frequency (or multi-frequency meshing) and verify Port-Only Z_0 converges within ±0.5 Ω of 50 Ω before trusting VSWR curves.",
+                "Plot Mag(E) on a longitudinal cross-section over phase (0° to 360°) in HFSS Field Overlays to visually inspect V_max/V_min positions and confirm λ/4 quarter-wave spacing.",
+            ],
+            "hardware_vna_tips": [
+                "Perform a full 1-port SOL (Short-Open-Load) or 2-port SOLT calibration right at the SMA/2.92 mm cable tip using torque-wrenched connectors (8 in-lb for SMA) before measuring S11.",
+                "Switch the VNA trace to Time-Domain Reflectometry (TDR) or Gating mode to isolate connector launch discontinuities from the actual load reflection plane.",
+                "Always read Return Loss as a positive number (RL = -20 log10|S11| in dB) while noting VNA S11 log-mag displays negative dB; verify VSWR format directly against Smith Chart radius.",
+                "Remember cable attenuation 2αL masks a bad load on a long coax run: a 3 dB cable makes an open circuit look like 6 dB Return Loss at the VNA port unless port-extension loss is calibrated.",
+            ],
+            "debugging_checklist": [
+                {
+                    "symptom": "Measured |S11| oscillates rapidly with frequency ripples (comb-like VSWR pattern)",
+                    "likely_cause": "Multiple impedance discontinuities (e.g., bad SMA transition plus mismatched load) forming a Fabry-Perot standing-wave cavity.",
+                    "fix": "Compute Δf between adjacent ripple peaks to locate spacing L = c / (2 Δf sqrt(ε_r)), then inspect that physical connector or via transition via TDR.",
+                },
+                {
+                    "symptom": "Smith Chart trace spirals inward with increasing frequency on a short-circuited line",
+                    "likely_cause": "Conductor skin-effect and dielectric tanδ attenuation (e^{-2αL}) reducing reflected amplitude along a lossy feed line.",
+                    "fix": "De-embed the feed line loss or apply VNA port extension with loss compensation (dB/ns) to recover true load impedance Z_L.",
+                },
+                {
+                    "symptom": "HFSS reports S11 > 0 dB (|Γ| > 1) on a passive transmission line",
+                    "likely_cause": "Under-converged mesh, poorly sized wave port touching radiation boundaries, or inaccurate interpolating frequency sweep.",
+                    "fix": "Tighten Max Delta S <= 0.01, enforce >= 2 consecutive converged passes, enlarge airbox >= λ/4 from traces, and verify with a Discrete sweep point.",
+                },
+            ],
+        },
+        "motion_storyboard": {
+            "engine_type": "standing_wave_tline",
+            "render_mode": "canvas_2d",
+            "title": "Transmission Line Standing Wave & Complex Γ Phasor",
+            "subtitle": "Forward V^+, reflected V^-, total standing wave V(z,t), ±|V(z)| envelope, and Smith-plane Γ rotation",
+            "duration_sec": 2.0,
+            "fps": 50,
+            "total_frames": 100,
+            "visual_elements": [
+                {
+                    "id": "v_total",
+                    "label": "Total Wave V(z,t)",
+                    "color_hex": "#2563EB",
+                    "description": "Instantaneous superposition V^+(z,t) + V^-(z,t) pulsating inside the stationary envelope.",
+                },
+                {
+                    "id": "v_envelope",
+                    "label": "Envelope ±|V(z)|",
+                    "color_hex": "#DC2626",
+                    "description": "Time-invariant standing-wave bounds highlighting V_max, V_min, and λ/4 spacing.",
+                },
+                {
+                    "id": "v_forward",
+                    "label": "Incident Wave V^+(z,t)",
+                    "color_hex": "#059669",
+                    "description": "Forward-traveling wave propagating from source toward the load plane z = 0.",
+                },
+                {
+                    "id": "v_reflected",
+                    "label": "Reflected Wave V^-(z,t)",
+                    "color_hex": "#D97706",
+                    "description": "Echo wave scaled by |Γ| and phase-shifted by θ_Γ traveling back toward the source.",
+                },
+            ],
+            "readout_metrics": [
+                {"key": "gamma_mag", "label": "|Γ|", "unit": "dimensionless", "formula_note": "|(Z_L - Z_0)/(Z_L + Z_0)|"},
+                {"key": "vswr", "label": "VSWR", "unit": "dimensionless", "formula_note": "(1 + |Γ|) / (1 - |Γ|)"},
+                {"key": "return_loss_db", "label": "Return Loss", "unit": "dB", "formula_note": "-20 log10(|Γ|)"},
+                {"key": "mismatch_loss_db", "label": "Mismatch Loss", "unit": "dB", "formula_note": "-10 log10(1 - |Γ|^2)"},
+                {"key": "wavelength_mm", "label": "Guided λ", "unit": "mm", "formula_note": "c / (f sqrt(ε_r))"},
+            ],
+            "keyframe_timestamps": {
+                "frame_start": {
+                    "filename": "frame_start.png",
+                    "t_norm": 0.0,
+                    "caption": "RF cycle start (ωt = 0): incident and reflected waves constructively reinforce at V_max locations along the line.",
+                    "annotation": "ωt = 0° | Constructive Peak Alignment at V_max",
+                },
+                "frame_mid": {
+                    "filename": "frame_mid.png",
+                    "t_norm": 0.25,
+                    "caption": "Quarter-cycle (ωt = 90°): voltage passes through quadrature while traveling component carries net active power (1 - |Γ|^2) to Z_L.",
+                    "annotation": "ωt = 90° | Quadrature Energy Exchange (V -> I)",
+                },
+                "frame_peak": {
+                    "filename": "frame_peak.png",
+                    "t_norm": 0.5,
+                    "caption": "Half-cycle (ωt = 180°): total standing wave hits the inverted ±|V(z)| envelope, clearly illustrating V_max, V_min, and λ/4 separation.",
+                    "annotation": "ωt = 180° | Full Envelope Touch & λ/4 Max-to-Min Span",
+                },
+            },
+            "beats": [
+                {
+                    "t_start": 0.0,
+                    "t_end": 0.33,
+                    "narration": "Incident wave V^+ propagates right toward load Z_L while reflected wave V^- rebounds left at speed v_p.",
+                    "highlight": "Counter-propagating V^+ and V^- waves",
+                },
+                {
+                    "t_start": 0.33,
+                    "t_end": 0.67,
+                    "narration": "Superposition locks into fixed V_max antinodes and V_min nodes spaced exactly λ/4 apart along the line.",
+                    "highlight": "Fixed ±|V(z)| envelope and λ/4 spacing",
+                },
+                {
+                    "t_start": 0.67,
+                    "t_end": 1.0,
+                    "narration": "In the complex Γ plane, moving toward the generator rotates Γ(z) clockwise along the constant-VSWR circle.",
+                    "highlight": "Constant-VSWR circle and Return Loss telemetry",
+                },
+            ],
+        },
+        "cue_cards": [
+            {
+                "id": "Q1",
+                "question": "A 50 Ω coaxial line terminates in a 150 Ω resistive load. What are Γ_L, VSWR, Return Loss (dB), and percentage of reflected power?",
+                "answer": "Γ_L = (150 - 50)/(150 + 50) = +0.50; VSWR = (1 + 0.5)/(1 - 0.5) = 3.00:1; RL = -20 log10(0.5) = 6.02 dB; reflected power = |Γ_L|^2 = 25% (75% delivered).",
+                "tags": ["transmission_lines", "vswr", "return_loss"],
+                "difficulty": "core",
+            },
+            {
+                "id": "Q2",
+                "question": "What is the exact physical distance between a voltage maximum (V_max) and the nearest voltage minimum (V_min) on a lossless transmission line, and why?",
+                "answer": "λ/4 (quarter guided wavelength). The standing-wave interference term depends on 2βz, so a full envelope period is λ/2 and half a period (max to min) is λ/4.",
+                "tags": ["standing_waves", "wavelength", "phase"],
+                "difficulty": "core",
+            },
+            {
+                "id": "Q3",
+                "question": "How do Return Loss (RL) and Mismatch Loss (ML) differ for an antenna meeting the standard 10 dB Return Loss spec?",
+                "answer": "At RL = 10 dB, |Γ| = 0.316 so 10% of power reflects and 90% transmits. Thus RL = 10.0 dB describes reflection suppression, while ML = -10 log10(0.90) = 0.46 dB is the actual insertion power loss.",
+                "tags": ["return_loss", "mismatch_loss", "antenna_spec"],
+                "difficulty": "applied",
+            },
+            {
+                "id": "Q4",
+                "question": "At a position z where the standing-wave voltage reaches V_max, what is happening to the line current I(z) and the local input impedance Z_in(z)?",
+                "answer": "Current is at its minimum I_min because reflected current is 180° out of phase with reflected voltage. Local impedance is purely real and maximal: Z_in = Z_0 * VSWR.",
+                "tags": ["impedance", "current_nodes", "standing_waves"],
+                "difficulty": "core",
+            },
+            {
+                "id": "Q5",
+                "question": "Why does a long, lossy coaxial cable attached to an open-circuited antenna make VNA Return Loss appear artificially improved?",
+                "answer": "The wave attenuates by αL going out and αL returning, so the VNA measures |Γ_in| = |Γ_L| e^{-2αL}, adding 2 * Loss_dB to the apparent Return Loss. Always calibrate or de-embed the feed cable.",
+                "tags": ["vna", "deembedding", "lab_debug"],
+                "difficulty": "lab_debug",
+            },
+            {
+                "id": "Q6",
+                "question": "In Ansys HFSS, how does shifting a Wave Port reference plane via De-embedding affect |S11| and phase ∠S11 on a lossless 50 Ω microstrip?",
+                "answer": "De-embedding by length Δl leaves |S11| (and VSWR) unchanged on a lossless line, while advancing ∠S11 by +2βΔl to remove the phase delay of the feed line.",
+                "tags": ["hfss", "deembedding", "s_parameters"],
+                "difficulty": "lab_debug",
+            },
+        ],
+        "units_glossary": [
+            {"symbol": "Γ", "name": "Voltage Reflection Coefficient", "convention": "Complex dimensionless ratio V_0^-/V_0^+ with |Γ| <= 1 for passive loads."},
+            {"symbol": "VSWR", "name": "Voltage Standing Wave Ratio", "convention": "Dimensionless ratio >= 1.0, conventionally written as X.XX:1."},
+            {"symbol": "dB", "name": "Decibel", "convention": "Logarithmic power ratio 10 log10(P_2/P_1) or voltage ratio 20 log10(|V_2|/|V_1|); always lowercase d, capital B."},
+            {"symbol": "Ω", "name": "Ohm", "convention": "SI unit of impedance Z_0 and Z_L; standard RF systems use 50 Ω."},
+            {"symbol": "λ", "name": "Guided Wavelength", "convention": "Spatial wavelength along the line λ = c / (f sqrt(ε_r)), reported in m or mm."},
+            {"symbol": "GHz", "name": "Gigahertz", "convention": "10^9 Hz RF frequency unit; always capital G, capital H, lowercase z."},
+        ],
+    }
+
+
+def _build_waveguide_te10(topic_title: str, topic_slug: str) -> dict[str, Any]:
+    """Preset 2: TE10 Rectangular Waveguide Mode (WR-90)."""
+    return {
+        "schema_version": "1.0.0",
+        "topic_title": topic_title,
+        "topic_slug": topic_slug,
+        "domain_category": "waveguides",
+        "difficulty_level": "graduate",
+        "keywords": [
+            "TE10 mode",
+            "rectangular waveguide",
+            "WR-90",
+            "cutoff frequency",
+            "guide wavelength",
+            "phase velocity",
+            "group velocity",
+        ],
+        "intuition": {
+            "summary_30s": (
+                "A hollow metallic rectangular waveguide cannot support a TEM wave because it has only a "
+                "single conductor; instead, electromagnetic energy bounces diagonally between the narrow "
+                "sidewalls (spaced by broad-wall width a) as a Transverse Electric TE10 mode. Exactly one "
+                "half-sinusoid of vertical electric field E_y fits across width a, acting like a sharp "
+                "high-pass filter with cutoff frequency f_c = c / (2a sqrt(ε_r)). Above f_c the wave "
+                "propagates with low loss and dispersive guide wavelength λ_g > λ_0; below f_c it decays "
+                "exponentially as an evanescent field."
+            ),
+            "physical_analogy": (
+                "Imagine two ocean waves crisscrossing diagonally down a concrete canal of width a, bouncing "
+                "off the vertical walls. Near cutoff they bounce almost straight side-to-side, making slow "
+                "forward progress (low group velocity v_g) even though the crest intersection races along the "
+                "wall faster than c (phase velocity v_p > c)."
+            ),
+            "key_takeaways": [
+                "The dominant TE10 mode has the lowest cutoff f_c10 = c / (2a sqrt(ε_r)), completely independent of narrow-wall height b.",
+                "Standard WR-90 (a = 22.86 mm, b = 10.16 mm) has f_c10 = 6.56 GHz and TE20 at 13.11 GHz, providing clean single-mode X-band operation across 8.2–12.4 GHz.",
+                "Phase velocity v_p exceeds c in air-filled guides, while signal/energy velocity v_g is always strictly below c, obeying v_p * v_g = c^2 / ε_r.",
+                "Guide wavelength λ_g = λ / sqrt(1 - (f_c/f)^2) stretches toward infinity as f approaches f_c from above.",
+                "Below cutoff (f < f_c), propagation constant γ = α becomes purely real and fields decay exponentially without transporting net active power.",
+            ],
+            "common_misconceptions": [
+                {
+                    "misconception": "Because phase velocity v_p > c in a rectangular waveguide, information travels faster than light.",
+                    "correction": (
+                        "Phase velocity tracks the geometric intersection of oblique wavefronts with the wall and "
+                        "carries no modulation; information and power travel at the group velocity v_g = c sqrt(1 - (f_c/f)^2) < c."
+                    ),
+                },
+                {
+                    "misconception": "Making narrow-wall height b larger lowers the TE10 cutoff frequency.",
+                    "correction": (
+                        "TE10 has n = 0 variation along y, so f_c10 depends solely on broad-wall width a. "
+                        "Height b sets power-handling breakdown limit and the TE01 cutoff f_c01 = c / (2b sqrt(ε_r))."
+                    ),
+                },
+            ],
+        },
+        "equations": [
+            {
+                "id": "eq1",
+                "step_number": 1,
+                "title": "TE10 Transverse Electric Field Distribution",
+                "latex": r"E_y(x, z, t) = E_0 \sin\left(\frac{\pi x}{a}\right) \cos(\omega t - \beta z)",
+                "derivation_notes": (
+                    "Satisfying tangential electric field boundary conditions E_y = 0 on the conducting sidewalls "
+                    "x = 0 and x = a requires k_x = mπ/a with m = 1 for the dominant mode, while E_z = 0 everywhere "
+                    "(Transverse Electric) and no variation occurs along height y (n = 0)."
+                ),
+                "variables": [
+                    {"symbol": "E_y", "meaning": "Vertical electric field component across guide height", "unit": "V/m"},
+                    {"symbol": "E_0", "meaning": "Peak electric field amplitude at guide center x = a/2", "unit": "V/m"},
+                    {"symbol": "a", "meaning": "Broad-wall inner waveguide width", "unit": "m"},
+                    {"symbol": "β", "meaning": "Guided longitudinal propagation constant", "unit": "rad/m"},
+                ],
+                "typical_value_example": (
+                    "In WR-90 (a = 22.86 mm), E_y peaks at x = 11.43 mm and drops smoothly to zero at x = 0 and x = 22.86 mm."
+                ),
+            },
+            {
+                "id": "eq2",
+                "step_number": 2,
+                "title": "Dominant TE10 Cutoff Frequency",
+                "latex": r"f_{c10} = \frac{c}{2 a \sqrt{\varepsilon_r}}",
+                "derivation_notes": (
+                    "At cutoff, the longitudinal wavenumber β = sqrt(k^2 - (π/a)^2) vanishes, meaning half a "
+                    "material wavelength fits across the broad wall (a = λ_c / 2). Filling the guide with "
+                    "dielectric ε_r reduces f_c10 by 1/sqrt(ε_r), enabling compact dielectric-loaded guides."
+                ),
+                "variables": [
+                    {"symbol": "f_c10", "meaning": "TE10 dominant mode cutoff frequency", "unit": "Hz"},
+                    {"symbol": "c", "meaning": "Speed of light in vacuum", "unit": "m/s"},
+                    {"symbol": "a", "meaning": "Broad-wall dimension", "unit": "m"},
+                    {"symbol": "ε_r", "meaning": "Relative permittivity of waveguide fill", "unit": "dimensionless"},
+                ],
+                "typical_value_example": (
+                    "For air-filled WR-90 (a = 22.86 mm, ε_r = 1.0), f_c10 = 6.56 GHz and the second mode TE20 cuts on at 13.11 GHz."
+                ),
+            },
+            {
+                "id": "eq3",
+                "step_number": 3,
+                "title": "Propagation Constant and Guide Wavelength",
+                "latex": r"\beta = k_0 \sqrt{\varepsilon_r} \sqrt{1 - \left(\frac{f_{c10}}{f}\right)^2}, \quad \lambda_g = \frac{2\pi}{\beta} = \frac{\lambda_0 / \sqrt{\varepsilon_r}}{\sqrt{1 - (f_{c10}/f)^2}}",
+                "derivation_notes": (
+                    "Because part of the total wavenumber k is spent transversely (k_x = π/a), the remaining "
+                    "axial wavenumber β is smaller than k, stretching the axial wavelength λ_g beyond the "
+                    "unbounded plane-wave wavelength λ_0 / sqrt(ε_r)."
+                ),
+                "variables": [
+                    {"symbol": "β", "meaning": "Longitudinal phase constant", "unit": "rad/m"},
+                    {"symbol": "k_0", "meaning": "Free-space wavenumber 2πf / c", "unit": "rad/m"},
+                    {"symbol": "λ_g", "meaning": "Guide wavelength along z", "unit": "m"},
+                    {"symbol": "f", "meaning": "Operating frequency", "unit": "Hz"},
+                ],
+                "typical_value_example": (
+                    "At f = 10.0 GHz in air-filled WR-90 (f_c10 = 6.56 GHz), sqrt(1 - (f_c/f)^2) = 0.755, "
+                    "yielding β = 158.2 rad/m and λ_g = 39.71 mm (vs. λ_0 = 29.98 mm)."
+                ),
+            },
+            {
+                "id": "eq4",
+                "step_number": 4,
+                "title": "Phase Velocity vs. Group Velocity Dispersion",
+                "latex": r"v_p = \frac{\omega}{\beta} = \frac{c / \sqrt{\varepsilon_r}}{\sqrt{1 - (f_{c10}/f)^2}}, \quad v_g = \frac{d\omega}{d\beta} = \frac{c}{\sqrt{\varepsilon_r}} \sqrt{1 - \left(\frac{f_{c10}}{f}\right)^2}",
+                "derivation_notes": (
+                    "Differentiating the dispersion curve ω(β) shows strong frequency dispersion near cutoff. "
+                    "The geometric mean of phase and group velocity remains invariant: v_p * v_g = c^2 / ε_r."
+                ),
+                "variables": [
+                    {"symbol": "v_p", "meaning": "Phase velocity of constant-phase planes", "unit": "m/s"},
+                    {"symbol": "v_g", "meaning": "Group velocity of modulated signal energy", "unit": "m/s"},
+                    {"symbol": "ω", "meaning": "Angular frequency 2πf", "unit": "rad/s"},
+                ],
+                "typical_value_example": (
+                    "At 10.0 GHz in WR-90: v_p = 1.325 c (3.97e8 m/s) while v_g = 0.755 c (2.26e8 m/s), "
+                    "confirming v_p * v_g = 1.000 c^2."
+                ),
+            },
+            {
+                "id": "eq5",
+                "step_number": 5,
+                "title": "TE10 Wave Impedance",
+                "latex": r"Z_{\mathrm{TE10}} = \frac{E_y}{H_x} = \frac{\eta_0 / \sqrt{\varepsilon_r}}{\sqrt{1 - (f_{c10}/f)^2}}",
+                "derivation_notes": (
+                    "The transverse E/H ratio exceeds the intrinsic medium impedance η = η_0 / sqrt(ε_r) and "
+                    "diverges toward infinity at cutoff, making waveguide-to-coax transitions strongly frequency "
+                    "sensitive near f_c10."
+                ),
+                "variables": [
+                    {"symbol": "Z_TE10", "meaning": "TE10 modal wave impedance", "unit": "Ω"},
+                    {"symbol": "η_0", "meaning": "Free-space intrinsic impedance (376.73 Ω)", "unit": "Ω"},
+                ],
+                "typical_value_example": (
+                    "At 10.0 GHz in air-filled WR-90, Z_TE10 = 376.73 / 0.755 = 499.0 Ω (rising to 624 Ω at 8.2 GHz)."
+                ),
+            },
+        ],
+        "physical_parameters": [
+            {
+                "name": "frequency_ghz",
+                "label": "Operating Frequency",
+                "symbol": "f",
+                "unit": "GHz",
+                "min": 5.0,
+                "max": 15.0,
+                "default": 10.0,
+                "step": 0.1,
+                "description": "Excitation frequency; sweep below f_c10 to observe evanescent cutoff decay.",
+                "interactive_slider": True,
+            },
+            {
+                "name": "width_a_mm",
+                "label": "Broad Wall Width",
+                "symbol": "a",
+                "unit": "mm",
+                "min": 15.0,
+                "max": 35.0,
+                "default": 22.86,
+                "step": 0.2,
+                "description": "Inner broad-wall width (22.86 mm = standard WR-90 X-band waveguide).",
+                "interactive_slider": True,
+            },
+            {
+                "name": "eps_r",
+                "label": "Fill Permittivity",
+                "symbol": "ε_r",
+                "unit": "dimensionless",
+                "min": 1.0,
+                "max": 4.0,
+                "default": 1.0,
+                "step": 0.1,
+                "description": "Dielectric constant filling the guide (1.0 = hollow air-filled metal guide).",
+                "interactive_slider": True,
+            },
+            {
+                "name": "height_b_mm",
+                "label": "Narrow Wall Height",
+                "symbol": "b",
+                "unit": "mm",
+                "min": 5.0,
+                "max": 15.0,
+                "default": 10.16,
+                "step": 0.2,
+                "description": "Inner narrow-wall height (10.16 mm for WR-90, roughly a/2).",
+                "interactive_slider": False,
+            },
+        ],
+        "summary_table": {
+            "caption": "WR-90 Rectangular Waveguide (a = 22.86 mm, b = 10.16 mm, ε_r = 1.0) TE10 Parameters vs. Frequency",
+            "headers": ["Frequency (GHz)", "Regime", "λ_g (mm)", "v_p / c", "v_g / c", "Z_TE10 (Ω)"],
+            "rows": [
+                ["5.5", "Below cutoff (evanescent)", "∞", "Imaginary", "0.00", "Imaginary"],
+                ["6.56", "TE10 cutoff (f_c10)", "∞", "∞", "0.00", "∞"],
+                ["8.2", "Lower X-band edge", "60.9", "1.67", "0.60", "627.9"],
+                ["10.0", "X-band center", "39.7", "1.32", "0.76", "499.0"],
+                ["12.4", "Upper X-band edge", "28.5", "1.18", "0.85", "443.4"],
+                ["13.11", "TE20 onset (multimode)", "26.4", "1.15", "0.87", "434.8"],
+            ],
+        },
+        "hfss_lab_insights": {
+            "ansys_hfss_setup": [
+                "Assign a Wave Port flush on each rectangular end face with Number of Modes >= 2 so you can verify TE20 stays evanescent (|S21(2,2)| < -40 dB) across your operating band.",
+                "Set an Integration Line strictly vertical across the center of the broad wall (x = a/2, y = 0 -> b) to lock TE10 polarity consistently between Port 1 and Port 2.",
+                "Use Finite Conductivity (copper σ = 5.8e7 S/m or aluminum) rather than PEC on the inner walls when predicting insertion loss in dB/m and cavity unloaded Q.",
+            ],
+            "hardware_vna_tips": [
+                "Calibrate waveguide DUTs using TRL (Thru-Reflect-Line) with a quarter-guide-wavelength shim at band center instead of coaxial SOLT to eliminate coax-to-waveguide adapter ripples.",
+                "Inspect mating flange flatness and alignment dowel pins carefully; even a 0.1 mm flange step at X-band introduces noticeable S11 spikes.",
+                "Never cut a radiating or probe slot transverse to wall currents without verifying surface current flow; a centered longitudinal broad-wall slot is non-radiating for TE10.",
+            ],
+            "debugging_checklist": [
+                {
+                    "symptom": "Sharp transmission notch (S21 dip) appears inside upper X-band around 12.5–13.5 GHz",
+                    "likely_cause": "Asymmetric probe or iris exciting trapped TE20 higher-order mode resonance.",
+                    "fix": "Center the coax probe symmetrically at x = a/2 and verify a is within WR-90 tolerance (22.86 mm).",
+                },
+                {
+                    "symptom": "HFSS reports S21 ≈ -60 dB across the entire sweep",
+                    "likely_cause": "Sweep frequency is below f_c10 or the waveguide width a was entered in the wrong unit (e.g., 2.286 mm instead of 22.86 mm).",
+                    "fix": "Check Port-Only Gamma (α vs β) report to confirm β > 0 and verify model dimensions.",
+                },
+                {
+                    "symptom": "Measured coax-to-waveguide adapter S11 is worse than -10 dB",
+                    "likely_cause": "Backshort spacing from probe is not tuned to λ_g/4 (approx. 9.9 mm at 10.0 GHz in WR-90).",
+                    "fix": "Adjust sliding backshort position and probe insertion depth while monitoring Smith Chart centering.",
+                },
+            ],
+        },
+        "motion_storyboard": {
+            "engine_type": "waveguide_te10",
+            "render_mode": "canvas_2d",
+            "title": "TE10 Rectangular Waveguide Field & Cutoff Dispersion",
+            "subtitle": "Top-down E_y(x,z,t) field map, sin(πx/a) transverse profile, and evanescent cutoff transition",
+            "duration_sec": 2.0,
+            "fps": 50,
+            "total_frames": 100,
+            "visual_elements": [
+                {
+                    "id": "ey_field",
+                    "label": "Electric Field E_y(x,z,t)",
+                    "color_hex": "#2563EB",
+                    "description": "2D color-mapped vertical electric field propagating down the rectangular channel.",
+                },
+                {
+                    "id": "transverse_profile",
+                    "label": "Transverse sin(πx/a)",
+                    "color_hex": "#059669",
+                    "description": "Half-sine field amplitude peaking at x = a/2 and vanishing at conducting sidewalls.",
+                },
+                {
+                    "id": "guide_walls",
+                    "label": "Conducting Sidewalls",
+                    "color_hex": "#D97706",
+                    "description": "Metallic guide boundaries at x = 0 and x = a enforcing tangential E_y = 0.",
+                },
+            ],
+            "readout_metrics": [
+                {"key": "fc_ghz", "label": "Cutoff f_c10", "unit": "GHz", "formula_note": "c / (2 a sqrt(ε_r))"},
+                {"key": "lambda_g_mm", "label": "Guide λ_g", "unit": "mm", "formula_note": "λ / sqrt(1 - (f_c/f)^2)"},
+                {"key": "vp_over_c", "label": "Phase v_p / c", "unit": "dimensionless", "formula_note": "1 / (sqrt(ε_r) sqrt(1 - (f_c/f)^2))"},
+                {"key": "vg_over_c", "label": "Group v_g / c", "unit": "dimensionless", "formula_note": "sqrt(1 - (f_c/f)^2) / sqrt(ε_r)"},
+                {"key": "z_te_ohm", "label": "Wave Z_TE10", "unit": "Ω", "formula_note": "η / sqrt(1 - (f_c/f)^2)"},
+            ],
+            "keyframe_timestamps": {
+                "frame_start": {
+                    "filename": "frame_start.png",
+                    "t_norm": 0.0,
+                    "caption": "Cycle start (ωt = 0): TE10 wavefront enters the WR-90 guide with sin(πx/a) transverse peak along the centerline.",
+                    "annotation": "ωt = 0° | TE10 Half-Sine Field Launch",
+                },
+                "frame_mid": {
+                    "filename": "frame_mid.png",
+                    "t_norm": 0.25,
+                    "caption": "Quarter-cycle advance: positive and negative E_y lobes translate by λ_g/4 along z at phase velocity v_p = 1.32 c.",
+                    "annotation": "ωt = 90° | λ_g/4 Axial Phase Progression",
+                },
+                "frame_peak": {
+                    "filename": "frame_peak.png",
+                    "t_norm": 0.5,
+                    "caption": "Half-cycle advance: full polarity inversion showcasing guide wavelength λ_g = 39.7 mm and sidewall zero boundary conditions.",
+                    "annotation": "ωt = 180° | Guide Wavelength λ_g & Dispersion Telemetry",
+                },
+            },
+            "beats": [
+                {
+                    "t_start": 0.0,
+                    "t_end": 0.34,
+                    "narration": "E_y forms a single half-sine arch across width a, peaking at the center and hitting zero on both copper sidewalls.",
+                    "highlight": "sin(πx/a) boundary condition",
+                },
+                {
+                    "t_start": 0.34,
+                    "t_end": 0.68,
+                    "narration": "Above f_c10 = 6.56 GHz, wavefronts advance with stretched guide wavelength λ_g > λ_0 and superluminal phase velocity v_p > c.",
+                    "highlight": "Dispersive λ_g and v_p vs v_g",
+                },
+                {
+                    "t_start": 0.68,
+                    "t_end": 1.0,
+                    "narration": "Lowering frequency below f_c10 collapses β to zero and triggers rapid exponential evanescent decay down the tube.",
+                    "highlight": "Cutoff transition and Z_TE10 divergence",
+                },
+            ],
+        },
+        "cue_cards": [
+            {
+                "id": "Q1",
+                "question": "Calculate the TE10 cutoff frequency of standard air-filled WR-90 waveguide (a = 22.86 mm, b = 10.16 mm).",
+                "answer": "f_c10 = c / (2a) = 2.998e8 / (2 * 0.02286) = 6.56 GHz.",
+                "tags": ["waveguides", "wr90", "cutoff"],
+                "difficulty": "core",
+            },
+            {
+                "id": "Q2",
+                "question": "Why is the recommended operating band of WR-90 8.2–12.4 GHz instead of 6.56–13.11 GHz?",
+                "answer": "Staying ~25% above f_c10 avoids severe attenuation, impedance divergence, and group-delay dispersion near cutoff, while staying below TE20 (13.11 GHz) guarantees clean single-mode propagation.",
+                "tags": ["waveguides", "single_mode", "dispersion"],
+                "difficulty": "applied",
+            },
+            {
+                "id": "Q3",
+                "question": "If v_p = 1.325 c in WR-90 at 10.0 GHz, what is the group velocity v_g?",
+                "answer": "Using v_p * v_g = c^2 (for ε_r = 1), v_g = c / 1.325 = 0.755 c (2.26e8 m/s).",
+                "tags": ["phase_velocity", "group_velocity", "dispersion"],
+                "difficulty": "core",
+            },
+            {
+                "id": "Q4",
+                "question": "How does filling a rectangular waveguide with PTFE (ε_r = 2.1) change its TE10 cutoff frequency?",
+                "answer": "Cutoff scales as 1 / sqrt(ε_r), dropping by a factor of sqrt(2.1) = 1.449 (for WR-90, f_c10 falls from 6.56 GHz to 4.53 GHz).",
+                "tags": ["dielectric_loading", "cutoff"],
+                "difficulty": "applied",
+            },
+            {
+                "id": "Q5",
+                "question": "In a TE10 waveguide-to-coax launcher, why is the shorting backwall placed approximately λ_g/4 behind the probe rather than λ_0/4?",
+                "answer": "The wave inside the guide travels with guide wavelength λ_g, not free-space λ_0; a λ_g/4 shorted stub presents an open circuit in parallel with the probe so energy launches forward.",
+                "tags": ["hfss", "transitions", "lab_debug"],
+                "difficulty": "lab_debug",
+            },
+            {
+                "id": "Q6",
+                "question": "Why is TRL calibration preferred over coaxial SOLT when measuring waveguide filters on a VNA?",
+                "answer": "TRL uses simple waveguide thru, flush short, and λ_g/4 line standards to establish the reference plane directly inside the waveguide flange, fully removing coax-to-waveguide adapter errors.",
+                "tags": ["vna", "trl_calibration", "lab_debug"],
+                "difficulty": "lab_debug",
+            },
+        ],
+        "units_glossary": [
+            {"symbol": "f_c", "name": "Cutoff Frequency", "convention": "Lowest propagating frequency of a waveguide mode, given in GHz or MHz."},
+            {"symbol": "λ_g", "name": "Guide Wavelength", "convention": "Axial distance for 2π phase shift inside the waveguide (λ_g > λ_0 in air), in mm or m."},
+            {"symbol": "β", "name": "Phase Constant", "convention": "Imaginary part of propagation constant γ = α + jβ, expressed in rad/m."},
+            {"symbol": "Z_TE", "name": "TE Wave Impedance", "convention": "Ratio of transverse E to transverse H for a TE mode, in Ω."},
+            {"symbol": "dB", "name": "Decibel", "convention": "Logarithmic power/S-parameter ratio; always written dB."},
+            {"symbol": "GHz", "name": "Gigahertz", "convention": "10^9 Hz microwave frequency unit."},
+        ],
+    }
+
+
+def _build_smith_stub_matching(topic_title: str, topic_slug: str) -> dict[str, Any]:
+    """Preset 3: Smith Chart Single-Stub Impedance Matching."""
+    return {
+        "schema_version": "1.0.0",
+        "topic_title": topic_title,
+        "topic_slug": topic_slug,
+        "domain_category": "impedance_matching",
+        "difficulty_level": "graduate",
+        "keywords": [
+            "Smith chart",
+            "stub matching",
+            "normalized impedance",
+            "admittance",
+            "g=1 circle",
+            "shunt stub",
+            "susceptance",
+        ],
+        "intuition": {
+            "summary_30s": (
+                "Single-stub matching transforms any mismatched passive load impedance Z_L into a perfect "
+                "50 Ω match (Γ = 0) at the target frequency using only two pieces of transmission line: a "
+                "series line length d and a shunt open- or short-circuited stub of length l. On the Smith "
+                "chart, you first normalize z_L = Z_L / Z_0, flip 180° through the origin to admittance y_L, "
+                "rotate clockwise along the constant-VSWR circle until you hit the unity conductance circle "
+                "g = 1 (where y = 1 + jb), and finally add a shunt stub supplying exact opposite susceptance -jb "
+                "to slide directly into the chart center (1 + j0)."
+            ),
+            "physical_analogy": (
+                "Think of parking a boat on a swirling circular whirlpool (the constant-VSWR circle) so you "
+                "can step cleanly onto a dock at the center: first you coast clockwise around the ring for "
+                "distance d until you align with the dock's radial rail (the g = 1 circle), then a single "
+                "sideways thruster push (the shunt stub susceptance -jb) slides you straight into dead center."
+            ),
+            "key_takeaways": [
+                "Shunt stubs add directly in admittance (Y_total = Y_in + jB_stub), which is why working on the admittance Smith chart makes stub design visual and exact.",
+                "Every constant-VSWR circle intersects the g = 1 circle at exactly two points (1 + jb and 1 - jb), giving two valid (d, l) matching solutions.",
+                "Choosing the shorter line distance d and shorter stub length l generally yields wider matching bandwidth and smaller PCB footprint.",
+                "Open stubs are easier to fabricate on microstrip (no ground via inductance), while shorted stubs are compact and easier in coax or waveguide.",
+                "Single-stub matching is exact at the design frequency f_0; bandwidth narrows as initial load VSWR increases.",
+            ],
+            "common_misconceptions": [
+                {
+                    "misconception": "Adding a shunt stub changes the real part (conductance g) of the admittance on the Smith chart.",
+                    "correction": (
+                        "A lossless shunt stub is purely reactive (y_stub = j b_stub), so it moves strictly along "
+                        "a constant-conductance circle (g = 1) without altering the real conductance part."
+                    ),
+                },
+                {
+                    "misconception": "Moving toward the generator on the Smith chart means rotating counterclockwise.",
+                    "correction": (
+                        "Moving toward the generator (WTG) ALWAYS rotates CLOCKWISE on the Smith chart, with one "
+                        "full 360° revolution corresponding to exactly 0.5 λ."
+                    ),
+                },
+            ],
+        },
+        "equations": [
+            {
+                "id": "eq1",
+                "step_number": 1,
+                "title": "Normalized Load Impedance and Admittance Conversion",
+                "latex": r"z_L = \frac{Z_L}{Z_0} = r_L + j x_L, \quad y_L = \frac{1}{z_L} = g_L + j b_L",
+                "derivation_notes": (
+                    "Normalizing by Z_0 makes the Smith chart universal for any system impedance. Converting "
+                    "to normalized admittance y_L corresponds geometrically to reflecting z_L by 180° across "
+                    "the center of the Smith chart (same |Γ|, opposite sign Γ_y = -Γ_z)."
+                ),
+                "variables": [
+                    {"symbol": "z_L", "meaning": "Normalized complex load impedance", "unit": "dimensionless"},
+                    {"symbol": "y_L", "meaning": "Normalized complex load admittance", "unit": "dimensionless"},
+                    {"symbol": "Z_0", "meaning": "Reference characteristic impedance", "unit": "Ω"},
+                ],
+                "typical_value_example": (
+                    "For Z_L = 20 + j40 Ω on Z_0 = 50 Ω: z_L = 0.40 + j0.80, |Γ_L| = 0.620 (VSWR = 4.27:1), "
+                    "and y_L = 1 / (0.40 + j0.80) = 0.50 - j1.00."
+                ),
+            },
+            {
+                "id": "eq2",
+                "step_number": 2,
+                "title": "Admittance Transformation Along Line Length d to the g = 1 Circle",
+                "latex": r"y_{\mathrm{in}}(d) = \frac{y_L + j \tan(\beta d)}{1 + j y_L \tan(\beta d)} = 1 + j b_{\mathrm{in}}",
+                "derivation_notes": (
+                    "Rotating clockwise along the constant-VSWR circle by electrical length βd transforms y_L "
+                    "until Re{y_in(d)} = 1. Setting t = tan(βd) yields a quadratic equation whose two real roots "
+                    "give the two intersections with the unity conductance circle."
+                ),
+                "variables": [
+                    {"symbol": "y_in(d)", "meaning": "Normalized admittance at distance d from load", "unit": "dimensionless"},
+                    {"symbol": "d", "meaning": "Transmission line spacing from load to stub junction", "unit": "m"},
+                    {"symbol": "b_in", "meaning": "Residual normalized susceptance at the g = 1 crossing", "unit": "dimensionless"},
+                ],
+                "typical_value_example": (
+                    "For y_L = 0.50 - j1.00, the first g = 1 crossing occurs at d = 0.3131 λ with y_in = 1.00 + j1.581 "
+                    "(second solution at d = 0.4567 λ with y_in = 1.00 - j1.581)."
+                ),
+            },
+            {
+                "id": "eq3",
+                "step_number": 3,
+                "title": "Shunt Stub Susceptance Cancellation Condition",
+                "latex": r"y_{\mathrm{total}} = y_{\mathrm{in}}(d) + j b_{\mathrm{stub}} = 1 + j 0 \Rightarrow b_{\mathrm{stub}} = -b_{\mathrm{in}}",
+                "derivation_notes": (
+                    "Connecting a lossless stub in parallel at distance d adds purely imaginary susceptance "
+                    "j b_stub. Choosing b_stub = -b_in cancels the residual reactance and lands directly at "
+                    "y_total = 1 + j0 (Z_in = Z_0, Γ = 0)."
+                ),
+                "variables": [
+                    {"symbol": "b_stub", "meaning": "Required normalized shunt stub susceptance", "unit": "dimensionless"},
+                    {"symbol": "y_total", "meaning": "Matched normalized input admittance (1 + j0)", "unit": "dimensionless"},
+                ],
+                "typical_value_example": (
+                    "At the d = 0.3131 λ junction where y_in = 1.00 + j1.581, the shunt stub must supply b_stub = -1.581."
+                ),
+            },
+            {
+                "id": "eq4",
+                "step_number": 4,
+                "title": "Open-Circuit and Short-Circuit Shunt Stub Lengths",
+                "latex": r"l_{\mathrm{open}} = \frac{\lambda}{2\pi} \arctan(b_{\mathrm{stub}}), \quad l_{\mathrm{short}} = \frac{\lambda}{2\pi} \arctan\left(-\frac{1}{b_{\mathrm{stub}}}\right)",
+                "derivation_notes": (
+                    "An open stub of length l presents y_open = +j tan(βl) starting from y = 0 at the left edge "
+                    "of the admittance Smith chart, while a shorted stub presents y_short = -j cot(βl) starting "
+                    "from y = ∞ at the right edge. Add λ/2 whenever arctan yields a negative length."
+                ),
+                "variables": [
+                    {"symbol": "l_open", "meaning": "Physical length of open-circuited shunt stub", "unit": "m"},
+                    {"symbol": "l_short", "meaning": "Physical length of short-circuited shunt stub", "unit": "m"},
+                    {"symbol": "λ", "meaning": "Guided wavelength at matching frequency f", "unit": "m"},
+                ],
+                "typical_value_example": (
+                    "To synthesize b_stub = -1.581: l_short = 0.0898 λ (compact, 7.56 mm at 2.4 GHz on ε_r = 2.2) "
+                    "or l_open = 0.3398 λ (28.62 mm). For the alternate d = 0.4567 λ point, l_open = 0.1602 λ."
+                ),
+            },
+        ],
+        "physical_parameters": [
+            {
+                "name": "r_norm",
+                "label": "Normalized Resistance",
+                "symbol": "r_L",
+                "unit": "dimensionless",
+                "min": 0.2,
+                "max": 3.0,
+                "default": 0.4,
+                "step": 0.05,
+                "description": "Real part of normalized load impedance z_L = R_L / Z_0.",
+                "interactive_slider": True,
+            },
+            {
+                "name": "x_norm",
+                "label": "Normalized Reactance",
+                "symbol": "x_L",
+                "unit": "dimensionless",
+                "min": -2.5,
+                "max": 2.5,
+                "default": 0.8,
+                "step": 0.05,
+                "description": "Imaginary part of normalized load impedance z_L = X_L / Z_0.",
+                "interactive_slider": True,
+            },
+            {
+                "name": "frequency_ghz",
+                "label": "Matching Frequency",
+                "symbol": "f",
+                "unit": "GHz",
+                "min": 0.5,
+                "max": 10.0,
+                "default": 2.4,
+                "step": 0.1,
+                "description": "Center frequency where single-stub cancellation achieves Γ = 0.",
+                "interactive_slider": True,
+            },
+            {
+                "name": "z0_ohm",
+                "label": "Reference Impedance",
+                "symbol": "Z_0",
+                "unit": "Ω",
+                "min": 25,
+                "max": 100,
+                "default": 50,
+                "step": 1,
+                "description": "System normalization impedance defining the Smith chart center.",
+                "interactive_slider": False,
+            },
+        ],
+        "summary_table": {
+            "caption": "Comparison of Single-Stub Matching Topologies for z_L = 0.40 + j0.80 (Z_L = 20 + j40 Ω)",
+            "headers": ["Solution", "Line d (λ)", "Junction y_in", "Required b_stub", "Open Stub l (λ)", "Short Stub l (λ)"],
+            "rows": [
+                ["Solution 1 (Shorter d)", "0.3131 λ", "1.00 + j1.581", "-1.581", "0.3398 λ", "0.0898 λ"],
+                ["Solution 2 (Longer d)", "0.4567 λ", "1.00 - j1.581", "+1.581", "0.1602 λ", "0.4102 λ"],
+                ["Matched Center", "After stub", "1.00 + j0.00", "0.000", "VSWR = 1.00:1", "RL -> ∞ dB"],
+            ],
+        },
+        "hfss_lab_insights": {
+            "ansys_hfss_setup": [
+                "Model the microstrip T-junction explicitly in 3D HFSS rather than trusting ideal transmission-line lengths alone, because junction fringing capacitance shifts the effective electrical length.",
+                "Trim open-circuited microstrip stubs by the end-effect extension Δl_open (typically 0.3–0.5 times substrate height h) so the open-end fringing capacitance does not detune the match downward in frequency.",
+                "If using a shorted shunt stub on PCB, model the actual plated-through via barrel and pad inductance (0.2–0.5 nH per via); use dual/triple vias to keep ground inductance minimal above 3 GHz.",
+            ],
+            "hardware_vna_tips": [
+                "Measure the bare load impedance Z_L first on a VNA with Port Extension aligned exactly to the planned stub T-junction plane before cutting any copper.",
+                "For bench prototyping on FR-4 or Rogers, fabricate an oversized open stub and trim 0.5 mm at a time with a hobby knife while watching the Smith chart dot glide along the g = 1 circle into the center.",
+                "Use a radial stub instead of a straight rectangular open stub when you need a broader low-impedance RF shunt and lower sensitivity to fabrication etching tolerances.",
+            ],
+            "debugging_checklist": [
+                {
+                    "symptom": "Best Return Loss notch appears 5–10% lower in frequency than designed",
+                    "likely_cause": "Uncompensated open-stub fringing capacitance Δl_open and T-junction parasitic reactance making the stub electrically too long.",
+                    "fix": "Shorten the open stub length incrementally in HFSS/layout or apply Hammerstad open-end correction.",
+                },
+                {
+                    "symptom": "Smith chart trace passes close to center but misses (1 + j0) sideways (minimum VSWR ≈ 1.6:1)",
+                    "likely_cause": "Distance d from load to stub is slightly off, so the trace intersects g != 1 before the stub kicks in.",
+                    "fix": "Shift the stub attachment point along the feed line (or use a double-stub tuner) to re-intersect the g = 1 circle.",
+                },
+                {
+                    "symptom": "Measured match bandwidth is much narrower than expected",
+                    "likely_cause": "Selected the longer (d, l) stub solution or matched a high-Q load with excessive initial VSWR (> 6:1).",
+                    "fix": "Switch to the minimum-length (d, l) solution or use a two-section quarter-wave / multi-stub matching network.",
+                },
+            ],
+        },
+        "motion_storyboard": {
+            "engine_type": "smith_stub_matching",
+            "render_mode": "canvas_2d",
+            "title": "Interactive Smith Chart Single-Stub Matching Trajectory",
+            "subtitle": "Load z_L -> admittance y_L -> clockwise constant-VSWR rotation to g = 1 -> shunt stub arc to center",
+            "duration_sec": 2.0,
+            "fps": 50,
+            "total_frames": 100,
+            "visual_elements": [
+                {
+                    "id": "vswr_circle",
+                    "label": "Constant-VSWR Circle",
+                    "color_hex": "#2563EB",
+                    "description": "Circular trajectory of y(d) rotating clockwise toward the generator to meet g = 1.",
+                },
+                {
+                    "id": "g1_circle",
+                    "label": "Unity Conductance g = 1",
+                    "color_hex": "#059669",
+                    "description": "Target circle where Re(y_in) = 1 so a purely reactive shunt stub can reach center.",
+                },
+                {
+                    "id": "stub_arc",
+                    "label": "Shunt Stub Susceptance Arc",
+                    "color_hex": "#DC2626",
+                    "description": "Movement along g = 1 adding -j b_in to cancel residual susceptance into (1 + j0).",
+                },
+            ],
+            "readout_metrics": [
+                {"key": "gamma_mag", "label": "Initial |Γ_L|", "unit": "dimensionless", "formula_note": "|(z_L - 1)/(z_L + 1)|"},
+                {"key": "vswr", "label": "Initial VSWR", "unit": "dimensionless", "formula_note": "(1 + |Γ_L|)/(1 - |Γ_L|)"},
+                {"key": "stub_d_lambda", "label": "Line Distance d", "unit": "λ", "formula_note": "WTG arc from y_L to g = 1"},
+                {"key": "stub_l_lambda", "label": "Stub Length l", "unit": "λ", "formula_note": "Open/short stub cancelling b_in"},
+            ],
+            "keyframe_timestamps": {
+                "frame_start": {
+                    "filename": "frame_start.png",
+                    "t_norm": 0.0,
+                    "caption": "Step 1: Normalized load z_L = 0.40 + j0.80 plotted and inverted 180° through origin to admittance y_L = 0.50 - j1.00.",
+                    "annotation": "Step 1 | Plot z_L & Invert to Admittance y_L",
+                },
+                "frame_mid": {
+                    "filename": "frame_mid.png",
+                    "t_norm": 0.5,
+                    "caption": "Step 2: Clockwise rotation along constant-VSWR circle by d = 0.313 λ reaches the g = 1 circle at y_in = 1.00 + j1.58.",
+                    "annotation": "Step 2 | Rotate WTG by d to g = 1 Circle",
+                },
+                "frame_peak": {
+                    "filename": "frame_peak.png",
+                    "t_norm": 0.95,
+                    "caption": "Step 3: Shunt stub supplies b_stub = -1.58, sweeping along g = 1 directly into matched center (1 + j0, VSWR = 1:1).",
+                    "annotation": "Step 3 | Shunt Stub Arc Reaches Matched Center (Γ = 0)",
+                },
+            },
+            "beats": [
+                {
+                    "t_start": 0.0,
+                    "t_end": 0.33,
+                    "narration": "Normalize Z_L to z_L and reflect across the Smith chart origin to obtain load admittance y_L.",
+                    "highlight": "z_L to y_L 180-degree inversion",
+                },
+                {
+                    "t_start": 0.33,
+                    "t_end": 0.67,
+                    "narration": "Rotate clockwise toward the generator along the constant-VSWR circle for distance d until intersecting g = 1.",
+                    "highlight": "Constant-VSWR arc to g = 1 circle",
+                },
+                {
+                    "t_start": 0.67,
+                    "t_end": 1.0,
+                    "narration": "Add the open or shorted shunt stub of susceptance -j b_in to slide along g = 1 straight into matched center (1 + j0).",
+                    "highlight": "Stub cancellation into Γ = 0",
+                },
+            ],
+        },
+        "cue_cards": [
+            {
+                "id": "Q1",
+                "question": "Why do we convert z_L to admittance y_L before designing a shunt-stub matching network on the Smith chart?",
+                "answer": "Because parallel elements add directly in admittance (y_total = y_in + y_stub). Converting z_L -> y_L is a simple 180° reflection across the Smith chart center.",
+                "tags": ["smith_chart", "admittance", "stub_matching"],
+                "difficulty": "core",
+            },
+            {
+                "id": "Q2",
+                "question": "How much physical transmission line length corresponds to one full 360° clockwise revolution around the Smith chart?",
+                "answer": "Exactly 0.5 λ (half a guided wavelength), because Γ(z) rotates by e^{-j 2 β d}.",
+                "tags": ["smith_chart", "wavelength"],
+                "difficulty": "core",
+            },
+            {
+                "id": "Q3",
+                "question": "What is the purpose of rotating along the constant-VSWR circle until intersecting the g = 1 circle?",
+                "answer": "At the g = 1 circle, normalized admittance has unity real part (y = 1 + j b_in). Since a lossless shunt stub only alters imaginary susceptance, landing on g = 1 guarantees the stub can move directly to 1 + j0.",
+                "tags": ["g1_circle", "matching_theory"],
+                "difficulty": "core",
+            },
+            {
+                "id": "Q4",
+                "question": "Given two valid single-stub solutions (d_1, l_1) and (d_2, l_2), which one is normally preferred for wideband PCB RF design?",
+                "answer": "Usually the solution with the shorter total line distance d and shorter stub length l, because shorter electrical lengths exhibit slower phase dispersion with frequency and therefore wider 10 dB Return Loss bandwidth.",
+                "tags": ["bandwidth", "pcb_rf"],
+                "difficulty": "applied",
+            },
+            {
+                "id": "Q5",
+                "question": "Why does an open-circuited microstrip stub resonate slightly lower in frequency than predicted by ideal l = (λ/2π) arctan(b_stub)?",
+                "answer": "Electric field fringing beyond the physical open end adds shunt capacitance, acting like an extra electrical extension Δl_open ≈ 0.3–0.5 h that must be trimmed from the layout.",
+                "tags": ["microstrip", "hfss", "lab_debug"],
+                "difficulty": "lab_debug",
+            },
+            {
+                "id": "Q6",
+                "question": "When measuring a mismatched PA output impedance before stub design, why is VNA Port Extension critical?",
+                "answer": "Any uncalibrated feed trace between the SMA connector and the planned stub junction rotates the measured impedance clockwise on the Smith chart, causing an erroneous stub position d.",
+                "tags": ["vna", "port_extension", "lab_debug"],
+                "difficulty": "lab_debug",
+            },
+        ],
+        "units_glossary": [
+            {"symbol": "z_L", "name": "Normalized Impedance", "convention": "Dimensionless ratio Z_L / Z_0 plotted on the impedance Smith chart."},
+            {"symbol": "y_L", "name": "Normalized Admittance", "convention": "Dimensionless ratio Y_L / Y_0 = 1 / z_L plotted on the admittance Smith chart."},
+            {"symbol": "λ", "name": "Guided Wavelength", "convention": "Electrical length scale on the Smith chart perimeter (1 full turn = 0.5 λ)."},
+            {"symbol": "Ω", "name": "Ohm", "convention": "Reference impedance Z_0 (typically 50 Ω)."},
+            {"symbol": "dB", "name": "Decibel", "convention": "Return Loss and S11 magnitude unit; always dB."},
+            {"symbol": "GHz", "name": "Gigahertz", "convention": "Matching center frequency unit (10^9 Hz)."},
+        ],
+    }
+
+
+def _build_phased_array_steering(topic_title: str, topic_slug: str) -> dict[str, Any]:
+    """Preset 4: Phased Array Beam Steering and Grating Lobes."""
+    return {
+        "schema_version": "1.0.0",
+        "topic_title": topic_title,
+        "topic_slug": topic_slug,
+        "domain_category": "antennas_arrays",
+        "difficulty_level": "graduate",
+        "keywords": [
+            "phased array",
+            "beam steering",
+            "array factor",
+            "progressive phase shift",
+            "grating lobes",
+            "directivity",
+            "ULA",
+        ],
+        "intuition": {
+            "summary_30s": (
+                "An N-element Uniform Linear Array (ULA) steers a focused radio beam electronically in "
+                "microseconds with zero moving parts by applying a linear progressive phase shift Δφ between "
+                "neighboring antennas. Wavefronts from all N elements arrive perfectly in phase along the "
+                "desired scan angle θ_0 where Δφ cancels the geometric path delay k d sin(θ_0), boosting peak "
+                "directivity proportionally to N. However, if element spacing d exceeds λ / (1 + |sin θ_0|), "
+                "waves also align in phase along a false angle, spawning full-power grating lobes that waste "
+                "energy and create radar/5G interference."
+            ),
+            "physical_analogy": (
+                "Imagine a row of swimmers tapping a still pool simultaneously: their ripples merge into a "
+                "strong straight wave heading dead ahead (θ_0 = 0°). If each swimmer taps a split-second "
+                "later than the neighbor to their left, the merged wave tilts smoothly off to the right—just "
+                "like electronic phase shifters tilting a 5G mmWave or AESA radar beam."
+            ),
+            "key_takeaways": [
+                "Pattern multiplication states Total Pattern = Element Pattern × Array Factor AF(θ), separating single-antenna physics from array geometry.",
+                "Steering to angle θ_0 requires progressive inter-element phase Δφ = -2π (d/λ) sin(θ_0).",
+                "For a half-wavelength ULA (d = 0.5 λ), broadside directivity scales linearly as D ≈ N (10 log10 N dBi for isotropic elements) and half-power beamwidth narrows as ≈ 50.8° / (N d/λ).",
+                "To prevent grating lobes over scan range ±θ_max, element spacing must strictly satisfy d/λ < 1 / (1 + |sin θ_max|).",
+                "Scanning off broadside broadens the main beam by approximately 1 / cos(θ_0) due to reduced projected aperture.",
+            ],
+            "common_misconceptions": [
+                {
+                    "misconception": "Keeping element spacing at d = 0.5 λ guarantees zero sidelobes.",
+                    "correction": (
+                        "d = 0.5 λ eliminates grating lobes for all scan angles up to ±90°, but a uniformly "
+                        "excited ULA still has a -13.26 dB first sidelobe; reducing sidelobes requires amplitude "
+                        "tapering (e.g., Taylor or Dolph-Chebyshev weighting)."
+                    ),
+                },
+                {
+                    "misconception": "Phase-shifter steering works over arbitrarily wide fractional bandwidth without beam squinting.",
+                    "correction": (
+                        "Constant phase shifters only hold exact Δφ at one frequency; across wide bandwidth, "
+                        "the beam angle drifts ('beam squint') unless True-Time-Delay (TTD) lines are used."
+                    ),
+                },
+            ],
+        },
+        "equations": [
+            {
+                "id": "eq1",
+                "step_number": 1,
+                "title": "Normalized Uniform Linear Array Factor AF(θ)",
+                "latex": r"\mathrm{AF}(\theta) = \frac{1}{N} \frac{\sin\left( \frac{N \psi}{2} \right)}{\sin\left( \frac{\psi}{2} \right)}, \quad \psi = k d \sin\theta + \Delta\phi",
+                "derivation_notes": (
+                    "Summing N equal-amplitude far-field contributions with inter-element spacing d and phase "
+                    "progression Δφ produces a geometric series whose closed-form magnitude is the Dirichlet "
+                    "sinc kernel. The main beam peaks whenever total phase ψ = 0."
+                ),
+                "variables": [
+                    {"symbol": "AF(θ)", "meaning": "Normalized array factor magnitude vs. angle θ", "unit": "dimensionless"},
+                    {"symbol": "N", "meaning": "Number of antenna elements in the ULA", "unit": "elements"},
+                    {"symbol": "d", "meaning": "Center-to-center inter-element spacing", "unit": "m"},
+                    {"symbol": "Δφ", "meaning": "Progressive phase shift between adjacent elements", "unit": "rad"},
+                ],
+                "typical_value_example": (
+                    "For N = 8, d = 0.5 λ, and broadside Δφ = 0, AF(0°) = 1.0 (0 dB) and the first sidelobe "
+                    "sits at -12.80 dB (approaching -13.26 dB for large N)."
+                ),
+            },
+            {
+                "id": "eq2",
+                "step_number": 2,
+                "title": "Progressive Phase Shift for Main-Beam Steering",
+                "latex": r"\Delta\phi = -k d \sin\theta_0 = -2\pi \left(\frac{d}{\lambda}\right) \sin\theta_0",
+                "derivation_notes": (
+                    "Setting ψ = 0 at the target scan angle θ = θ_0 determines the required inter-element phase "
+                    "command sent to each RF phase shifter. Negative Δφ delays downstream elements to tilt the "
+                    "equiphase wavefront toward +θ_0."
+                ),
+                "variables": [
+                    {"symbol": "Δφ", "meaning": "Inter-element progressive phase increment", "unit": "rad"},
+                    {"symbol": "θ_0", "meaning": "Desired main-beam steering angle from broadside", "unit": "°"},
+                    {"symbol": "d/λ", "meaning": "Electrical element spacing in wavelengths", "unit": "λ"},
+                ],
+                "typical_value_example": (
+                    "To steer a d = 0.5 λ array to θ_0 = 30°, Δφ = -2π(0.5)(0.5) = -π/2 = -90.0° per element "
+                    "(element phases: 0°, -90°, -180°, -270°, ...)."
+                ),
+            },
+            {
+                "id": "eq3",
+                "step_number": 3,
+                "title": "Grating-Lobe-Free Spacing Criterion",
+                "latex": r"\frac{d}{\lambda} < \frac{1}{1 + |\sin\theta_0|}",
+                "derivation_notes": (
+                    "Secondary principal maxima (grating lobes) enter visible space |sin θ| <= 1 whenever "
+                    "|ψ| reaches 2π. Constraining |k d (sin θ - sin θ_0)| < 2π for all visible θ yields the "
+                    "fundamental upper bound on electrical element spacing."
+                ),
+                "variables": [
+                    {"symbol": "d/λ", "meaning": "Maximum allowable element spacing", "unit": "λ"},
+                    {"symbol": "θ_0", "meaning": "Maximum required electronic scan angle", "unit": "°"},
+                ],
+                "typical_value_example": (
+                    "At θ_0 = 30°, grating lobes appear if d/λ >= 0.667 λ. For a wide ±60° 5G panel scan, "
+                    "spacing must stay below 0.536 λ (typically 0.50 λ)."
+                ),
+            },
+            {
+                "id": "eq4",
+                "step_number": 4,
+                "title": "Array Directivity and Scanned Beamwidth",
+                "latex": r"D_{\mathrm{dBi}} \approx 10 \log_{10}\left( 2 N \frac{d}{\lambda} \right), \quad \mathrm{HPBW}(\theta_0) \approx \frac{0.886 \, \lambda}{N d \cos\theta_0}",
+                "derivation_notes": (
+                    "For isotropic elements at d = 0.5 λ, broadside directivity equals N (10 log10 N dBi) and "
+                    "adds directly in dB to the single-element gain G_elem (dBi). Scanning to θ_0 shrinks "
+                    "projected aperture by cos(θ_0), widening the 3 dB beamwidth and reducing scan gain."
+                ),
+                "variables": [
+                    {"symbol": "D_dBi", "meaning": "Isotropic ULA directivity in dBi", "unit": "dBi"},
+                    {"symbol": "HPBW", "meaning": "Half-power (-3 dB) main-beam width", "unit": "rad"},
+                    {"symbol": "N", "meaning": "Element count", "unit": "elements"},
+                ],
+                "typical_value_example": (
+                    "An N = 8, d = 0.5 λ ULA achieves D = 9.03 dBi (plus ~6 dBi patch gain = 15.0 dBi total), "
+                    "broadside HPBW = 12.7°, widening to 14.7° at θ_0 = 30°."
+                ),
+            },
+        ],
+        "physical_parameters": [
+            {
+                "name": "steer_angle_deg",
+                "label": "Scan Angle",
+                "symbol": "θ_0",
+                "unit": "°",
+                "min": -60,
+                "max": 60,
+                "default": 30,
+                "step": 1,
+                "description": "Electronic beam steering angle relative to array broadside (0°).",
+                "interactive_slider": True,
+            },
+            {
+                "name": "element_spacing_lambda",
+                "label": "Element Spacing",
+                "symbol": "d/λ",
+                "unit": "λ",
+                "min": 0.25,
+                "max": 1.2,
+                "default": 0.5,
+                "step": 0.05,
+                "description": "Inter-element pitch in wavelengths; push above 0.67 λ at 30° to trigger grating lobes.",
+                "interactive_slider": True,
+            },
+            {
+                "name": "num_elements",
+                "label": "Number of Elements",
+                "symbol": "N",
+                "unit": "elements",
+                "min": 2,
+                "max": 16,
+                "default": 8,
+                "step": 1,
+                "description": "Total elements in the uniform linear phased array.",
+                "interactive_slider": True,
+            },
+            {
+                "name": "frequency_ghz",
+                "label": "Carrier Frequency",
+                "symbol": "f",
+                "unit": "GHz",
+                "min": 1.0,
+                "max": 40.0,
+                "default": 28.0,
+                "step": 0.5,
+                "description": "Nominal 5G FR2 / radar operating frequency setting physical pitch d.",
+                "interactive_slider": False,
+            },
+        ],
+        "summary_table": {
+            "caption": "Uniform Linear Array Performance Across Scan Angle and Spacing (N = 8 Elements)",
+            "headers": ["d/λ", "Scan θ_0 (°)", "Phase Δφ (°)", "ULA Directivity (dBi)", "HPBW (°)", "Grating Lobe Status"],
+            "rows": [
+                ["0.50 λ", "0°", "0.0°", "9.03 dBi", "12.7°", "None (safe)"],
+                ["0.50 λ", "30°", "-90.0°", "9.03 dBi", "14.7°", "None (safe < 0.67 λ)"],
+                ["0.50 λ", "60°", "-155.9°", "9.03 dBi", "25.4°", "None (safe < 0.54 λ)"],
+                ["0.75 λ", "30°", "-135.0°", "Grating split", "9.8°", "ACTIVE at -56.4°!"],
+                ["1.00 λ", "0°", "0.0°", "Grating split", "6.4°", "ACTIVE at ±90.0°!"],
+            ],
+        },
+        "hfss_lab_insights": {
+            "ansys_hfss_setup": [
+                "Use HFSS Unit-Cell Primary/Secondary (Master/Slave) boundaries with a Floquet Port to sweep Active Scan S11 across θ_0 and detect scan blindness caused by surface-wave resonances.",
+                "Follow unit-cell analysis with a Finite Array Domain Decomposition Method (FADDM) simulation to capture edge-element impedance deviations and true sidelobe levels.",
+                "Inspect Active VSWR (not passive single-element S11!) via Edit Sources with progressive phase excitation Δφ, because mutual coupling shifts element impedance during scanning.",
+            ],
+            "hardware_vna_tips": [
+                "Measure all embedded element patterns and full N×N S-parameter matrix on a multi-port VNA (or 2-port VNA with matched 50 Ω loads on all unused ports) to compute exact Active S-parameters.",
+                "Verify phase shifter quantization errors (e.g., 5-bit = 11.25° step or 6-bit = 5.625° step); phase quantization raises peak sidelobes and causes slight beam pointing error.",
+                "Perform near-field-to-far-field (NF2FF) chamber calibration or over-the-air (OTA) alignment of per-channel phase/gain offsets before evaluating sidelobe taper.",
+            ],
+            "debugging_checklist": [
+                {
+                    "symptom": "Sudden drop in realized gain and Active VSWR spike (> 4:1) at a specific scan angle (e.g., 42°)",
+                    "likely_cause": "Array scan blindness due to Floquet mode coupling into a grounded dielectric surface wave.",
+                    "fix": "Reduce substrate thickness or permittivity ε_r, tighten element pitch d/λ, or add metallic cavity walls between elements.",
+                },
+                {
+                    "symptom": "Measured sidelobes are 5–8 dB higher than theoretical Taylor taper predictions",
+                    "likely_cause": "Amplitude/phase imbalance across TRM channels or uncalibrated feed-network trace length mismatch.",
+                    "fix": "Run per-element phase/amplitude loopback calibration and verify RMS phase error < 5° and gain error < 0.5 dB.",
+                },
+                {
+                    "symptom": "Second main beam appears on the opposite side of broadside when scanning past 25°",
+                    "likely_cause": "Physical element spacing exceeds grating-lobe limit d/λ >= 1 / (1 + |sin θ_0|).",
+                    "fix": "Reduce inter-element spacing toward 0.5 λ or use a triangular lattice to push grating lobes further out.",
+                },
+            ],
+        },
+        "motion_storyboard": {
+            "engine_type": "phased_array_steering",
+            "render_mode": "canvas_2d",
+            "title": "Phased Array Wavefront Interference & Polar AF(θ)",
+            "subtitle": "2D radiated wavefront superposition paired with live polar radiation pattern and grating-lobe monitor",
+            "duration_sec": 2.0,
+            "fps": 50,
+            "total_frames": 100,
+            "visual_elements": [
+                {
+                    "id": "wavefronts",
+                    "label": "Radiated Wavefront Field",
+                    "color_hex": "#2563EB",
+                    "description": "Coherent 2D spherical wave interference from N elements forming a steered planar beam.",
+                },
+                {
+                    "id": "af_polar",
+                    "label": "Polar Array Factor AF(θ)",
+                    "color_hex": "#DC2626",
+                    "description": "Far-field radiation pattern showing main lobe, sidelobes, nulls, and any grating lobe.",
+                },
+                {
+                    "id": "steer_vector",
+                    "label": "Target Scan Axis θ_0",
+                    "color_hex": "#059669",
+                    "description": "Reference vector indicating desired electronic steering angle from broadside.",
+                },
+            ],
+            "readout_metrics": [
+                {"key": "delta_phi_deg", "label": "Progressive Δφ", "unit": "°", "formula_note": "-360 (d/λ) sin(θ_0)"},
+                {"key": "directivity_dbi", "label": "ULA Directivity", "unit": "dBi", "formula_note": "10 log10(2 N d/λ)"},
+                {"key": "hpbw_deg", "label": "3 dB Beamwidth", "unit": "°", "formula_note": "50.8 / (N (d/λ) cos θ_0)"},
+                {"key": "grating_margin", "label": "Grating Limit d/λ", "unit": "λ", "formula_note": "1 / (1 + |sin θ_0|)"},
+            ],
+            "keyframe_timestamps": {
+                "frame_start": {
+                    "filename": "frame_start.png",
+                    "t_norm": 0.0,
+                    "caption": "Phase cycle start (ωt = 0): N = 8 elements launch staggered spherical waves with Δφ = -90° progressive shift.",
+                    "annotation": "ωt = 0° | Progressive Phase Launch (Δφ = -90°)",
+                },
+                "frame_mid": {
+                    "filename": "frame_mid.png",
+                    "t_norm": 0.35,
+                    "caption": "Mid-propagation: constructive interference planes tilt cleanly toward θ_0 = 30° while cancelling along sidelobe nulls.",
+                    "annotation": "ωt = 126° | Constructive Wavefront Tilt to θ_0 = 30°",
+                },
+                "frame_peak": {
+                    "filename": "frame_peak.png",
+                    "t_norm": 0.7,
+                    "caption": "Peak far-field alignment: polar AF(θ) displays 9.03 dBi directivity, 14.7° beamwidth, and zero grating lobes at d = 0.5 λ.",
+                    "annotation": "ωt = 252° | Main Lobe Lock & Grating-Lobe Margin",
+                },
+            },
+            "beats": [
+                {
+                    "t_start": 0.0,
+                    "t_end": 0.34,
+                    "narration": "Each antenna radiates circular wavefronts offset by progressive phase Δφ = -2π(d/λ) sin(θ_0).",
+                    "highlight": "Element progressive phase excitations",
+                },
+                {
+                    "t_start": 0.34,
+                    "t_end": 0.68,
+                    "narration": "Individual circles merge tangentially into a steered equiphase beam heading along θ_0.",
+                    "highlight": "Constructive wavefront steering",
+                },
+                {
+                    "t_start": 0.68,
+                    "t_end": 1.0,
+                    "narration": "Polar AF(θ) tracks beamwidth, directivity in dBi, and flags grating lobes whenever d/λ exceeds 1 / (1 + |sin θ_0|).",
+                    "highlight": "Polar pattern and grating lobe threshold",
+                },
+            ],
+        },
+        "cue_cards": [
+            {
+                "id": "Q1",
+                "question": "What progressive phase shift Δφ is needed to steer a d = 0.5 λ ULA to θ_0 = +30°?",
+                "answer": "Δφ = -360° × (0.5) × sin(30°) = -90.0° per adjacent element.",
+                "tags": ["phased_array", "beam_steering", "phase_shift"],
+                "difficulty": "core",
+            },
+            {
+                "id": "Q2",
+                "question": "Calculate the maximum element spacing d/λ allowed without grating lobes for a 5G array scanning to ±60°.",
+                "answer": "d/λ < 1 / (1 + sin 60°) = 1 / 1.866 = 0.536 λ (practically designed at 0.50 λ).",
+                "tags": ["grating_lobes", "array_design"],
+                "difficulty": "core",
+            },
+            {
+                "id": "Q3",
+                "question": "If you double the number of elements in a 0.5 λ ULA from N = 8 to N = 16, how do directivity (dBi) and HPBW change?",
+                "answer": "Directivity increases by +3.01 dB (from 9.03 dBi to 12.04 dBi for isotropic elements), and the 3 dB beamwidth cuts in half (from 12.7° to 6.35° at broadside).",
+                "tags": ["directivity", "beamwidth"],
+                "difficulty": "applied",
+            },
+            {
+                "id": "Q4",
+                "question": "Why does the main beam widen when scanned away from broadside toward endfire?",
+                "answer": "The effective projected array aperture seen along angle θ_0 shrinks by cos(θ_0), broadening HPBW approximately as HPBW(0°) / cos(θ_0).",
+                "tags": ["scan_loss", "beamwidth"],
+                "difficulty": "core",
+            },
+            {
+                "id": "Q5",
+                "question": "What is 'scan blindness' in a printed microstrip phased array, and how do you catch it in HFSS?",
+                "answer": "Scan blindness is a sharp drop in radiated power (|Active S11| -> 1) at a specific scan angle when a Floquet mode couples into a substrate surface wave. Catch it using an HFSS Unit-Cell Floquet port scan sweep.",
+                "tags": ["hfss", "scan_blindness", "lab_debug"],
+                "difficulty": "lab_debug",
+            },
+            {
+                "id": "Q6",
+                "question": "Why must Active S-parameters rather than passive S11 be checked when designing a phased array?",
+                "answer": "When all N ports radiate simultaneously with phase progression Δφ, mutually coupled waves S_mn add coherently at port m, altering its effective input impedance as scan angle changes.",
+                "tags": ["active_s_parameters", "mutual_coupling", "lab_debug"],
+                "difficulty": "lab_debug",
+            },
+        ],
+        "units_glossary": [
+            {"symbol": "dBi", "name": "Decibels Isotropic", "convention": "Antenna directivity or gain referenced to an ideal isotropic radiator; always dBi."},
+            {"symbol": "dB", "name": "Decibel", "convention": "Relative power ratio for sidelobe level and scan loss; always dB."},
+            {"symbol": "λ", "name": "Free-Space Wavelength", "convention": "Wavelength c / f used to normalize element spacing d/λ."},
+            {"symbol": "°", "name": "Degree", "convention": "Angular measure for scan angle θ_0, HPBW, and progressive phase Δφ."},
+            {"symbol": "GHz", "name": "Gigahertz", "convention": "Operating carrier frequency (e.g., 28.0 GHz 5G FR2)."},
+            {"symbol": "Ω", "name": "Ohm", "convention": "Active port reference impedance (50 Ω)."},
+        ],
+    }
+
+
+def _build_mimo_dgs_isolation(topic_title: str, topic_slug: str) -> dict[str, Any]:
+    """Preset 5: 5G MIMO Antenna Isolation Using Defected Ground Structures (DGS)."""
+    return {
+        "schema_version": "1.0.0",
+        "topic_title": topic_title,
+        "topic_slug": topic_slug,
+        "domain_category": "mimo_isolation",
+        "difficulty_level": "practitioner",
+        "keywords": [
+            "5G MIMO",
+            "n78 band",
+            "defected ground structure",
+            "DGS",
+            "S21 isolation",
+            "surface wave suppression",
+            "ECC",
+        ],
+        "intuition": {
+            "summary_30s": (
+                "Packing multiple 3.5 GHz (5G NR n78) patch antennas tightly on a smartphone or CPE PCB "
+                "causes strong mutual coupling (|S21| around -10 to -12 dB) via shared ground-plane currents "
+                "and dielectric surface waves, degrading MIMO throughput and Envelope Correlation Coefficient "
+                "(ECC). Etching a resonant Defected Ground Structure (DGS)—such as a dumbbell or meander slot—"
+                "into the ground plane between the elements creates a localized LC band-stop filter tuned to "
+                "3.5 GHz. That stopband chokes off ground currents and surface waves, pushing |S21| below "
+                "-25 to -30 dB and driving ECC below 0.01 without increasing antenna spacing."
+            ),
+            "physical_analogy": (
+                "Picture two violin strings mounted close together on the same wooden soundboard: plucking "
+                "string 1 vibrates string 2 right through the wood (mutual coupling S21). Cutting a precision "
+                "acoustic moat tuned to that exact note between them (the DGS slot) stops the board vibration "
+                "dead in its tracks so both strings stay completely independent."
+            ),
+            "key_takeaways": [
+                "Mutual coupling between closely spaced patches travels through two paths: near-field space waves and substrate/ground-plane surface currents.",
+                "A dumbbell DGS slot acts as a parallel LC tank in series with the ground current path, introducing a sharp stopband pole at f_0 = 1 / (2π sqrt(L_d C_d)).",
+                "Improving isolation |S21| from -12 dB to -28 dB at 3.5 GHz dramatically lowers ECC and restores MIMO diversity gain toward the ideal 10 dB ceiling.",
+                "Total Active Reflection Coefficient (TARC) and radiation-pattern ECC must be checked alongside |S21|, because oversized DGS cutouts can leak back-lobe radiation.",
+                "Properly tuned DGS preserves |S11| < -10 dB across the 3.3–3.8 GHz n78 band while maintaining high radiation efficiency.",
+            ],
+            "common_misconceptions": [
+                {
+                    "misconception": "S-parameter ECC is always exact for real lossy PCB MIMO antennas.",
+                    "correction": (
+                        "The S-parameter ECC formula assumes 100% lossless antennas; for lossy FR-4 or "
+                        "resistor-loaded decouplers, always compute ECC from full 3D complex far-field patterns."
+                    ),
+                },
+                {
+                    "misconception": "Making the DGS cutout bigger always improves MIMO performance.",
+                    "correction": (
+                        "Excessively large ground slots degrade front-to-back ratio (FBR), radiate backward into "
+                        "RF shielding cans or user hands, and shift the patch resonant frequency."
+                    ),
+                },
+            ],
+        },
+        "equations": [
+            {
+                "id": "eq1",
+                "step_number": 1,
+                "title": "DGS Equivalent Parallel LC Stopband Resonance",
+                "latex": r"f_{0} = \frac{1}{2\pi \sqrt{L_d C_d}}, \quad Z_{\mathrm{DGS}}(\omega) = \frac{j \omega L_d}{1 - \omega^2 L_d C_d}",
+                "derivation_notes": (
+                    "Deflecting ground currents around the etched dumbbell heads adds series inductance L_d, "
+                    "while electric fields across the narrow connecting slot add parallel capacitance C_d. "
+                    "At resonance f_0, Z_DGS spikes toward infinity, blocking surface currents between ports."
+                ),
+                "variables": [
+                    {"symbol": "f_0", "meaning": "DGS stopband center frequency", "unit": "Hz"},
+                    {"symbol": "L_d", "meaning": "Equivalent etched-head inductance", "unit": "H"},
+                    {"symbol": "C_d", "meaning": "Equivalent narrow-slot capacitance", "unit": "F"},
+                    {"symbol": "Z_DGS", "meaning": "Effective surface impedance of the DGS slot", "unit": "Ω"},
+                ],
+                "typical_value_example": (
+                    "For L_d = 2.58 nH and C_d = 0.80 pF, the DGS stopband centers cleanly at f_0 = 3.50 GHz "
+                    "(mid-band of 5G NR n78, 3.3–3.8 GHz)."
+                ),
+            },
+            {
+                "id": "eq2",
+                "step_number": 2,
+                "title": "Port-to-Port Isolation Improvement in Decibels",
+                "latex": r"\mathrm{Isolation}_{\mathrm{dB}} = -20 \log_{10} |S_{21}|, \quad |S_{21}|_{\mathrm{dB}}^{\mathrm{DGS}} = |S_{21}|_{\mathrm{dB}}^{\mathrm{ref}} - \Delta S_{21}",
+                "derivation_notes": (
+                    "Mutual coupling is quantified by transmission coefficient S21 between Antenna 1 and Antenna 2. "
+                    "Adding a resonant DGS adds stopband suppression ΔS21 (typically 12–20 dB) around the n78 target band."
+                ),
+                "variables": [
+                    {"symbol": "S_21", "meaning": "Mutual coupling transmission coefficient between ports", "unit": "dimensionless"},
+                    {"symbol": "ΔS_21", "meaning": "Additional isolation depth contributed by DGS", "unit": "dB"},
+                ],
+                "typical_value_example": (
+                    "At spacing d = 0.45 λ (38.5 mm at 3.5 GHz), baseline coupling |S21| = -12.0 dB improves by "
+                    "ΔS_21 = 16.0 dB with DGS to |S21| = -28.0 dB (only 0.16% power coupled)."
+                ),
+            },
+            {
+                "id": "eq3",
+                "step_number": 3,
+                "title": "Envelope Correlation Coefficient (ECC) From S-Parameters",
+                "latex": r"\rho_e = \frac{\left| S_{11}^* S_{12} + S_{21}^* S_{22} \right|^2}{\left(1 - |S_{11}|^2 - |S_{21}|^2\right)\left(1 - |S_{22}|^2 - |S_{12}|^2\right)}",
+                "derivation_notes": (
+                    "Under the uniform isotropic propagation environment and high-efficiency lossless assumption, "
+                    "pattern correlation reduces directly to port S-parameters. Both good matching (|S11| < -10 dB) "
+                    "and strong isolation (|S21| < -20 dB) are needed for ultra-low ECC."
+                ),
+                "variables": [
+                    {"symbol": "ρ_e", "meaning": "Envelope Correlation Coefficient (target < 0.05)", "unit": "dimensionless"},
+                    {"symbol": "S_11", "meaning": "Port 1 input reflection coefficient", "unit": "dimensionless"},
+                    {"symbol": "S_21", "meaning": "Mutual coupling from Port 1 to Port 2", "unit": "dimensionless"},
+                ],
+                "typical_value_example": (
+                    "With |S11| = |S22| = -18 dB (0.126) and DGS-isolated |S21| = -28 dB (0.040), worst-case "
+                    "S-parameter ECC <= 0.00010, well below the 5G MIMO benchmark ECC < 0.05."
+                ),
+            },
+            {
+                "id": "eq4",
+                "step_number": 4,
+                "title": "MIMO Diversity Gain (DG)",
+                "latex": r"\mathrm{DG}_{\mathrm{dB}} = 10 \sqrt{1 - \rho_e^2}",
+                "derivation_notes": (
+                    "Diversity Gain measures the effective SNR boost obtained from uncorrelated MIMO branches "
+                    "in a Rayleigh fading channel, approaching the theoretical maximum of 10.0 dB as ρ_e -> 0."
+                ),
+                "variables": [
+                    {"symbol": "DG_dB", "meaning": "Apparent MIMO diversity gain", "unit": "dB"},
+                    {"symbol": "ρ_e", "meaning": "Envelope Correlation Coefficient", "unit": "dimensionless"},
+                ],
+                "typical_value_example": (
+                    "With ρ_e = 0.00010 after DGS decoupling, DG = 9.999 dB (essentially full 10 dB diversity gain)."
+                ),
+            },
+        ],
+        "physical_parameters": [
+            {
+                "name": "dgs_depth_db",
+                "label": "DGS Suppression Depth",
+                "symbol": "ΔS_21",
+                "unit": "dB",
+                "min": 0.0,
+                "max": 25.0,
+                "default": 16.0,
+                "step": 0.5,
+                "description": "Additional stopband isolation provided by the etched DGS slot at 3.5 GHz.",
+                "interactive_slider": True,
+            },
+            {
+                "name": "spacing_lambda",
+                "label": "Element Spacing",
+                "symbol": "d/λ",
+                "unit": "λ",
+                "min": 0.2,
+                "max": 1.0,
+                "default": 0.45,
+                "step": 0.05,
+                "description": "Center-to-center spacing between adjacent 5G MIMO patches in wavelengths.",
+                "interactive_slider": True,
+            },
+            {
+                "name": "frequency_ghz",
+                "label": "5G n78 Frequency",
+                "symbol": "f",
+                "unit": "GHz",
+                "min": 3.3,
+                "max": 3.8,
+                "default": 3.5,
+                "step": 0.05,
+                "description": "Operating frequency inside the 5G NR n78 sub-6 GHz band (3.3–3.8 GHz).",
+                "interactive_slider": True,
+            },
+            {
+                "name": "eps_r",
+                "label": "Substrate Permittivity",
+                "symbol": "ε_r",
+                "unit": "dimensionless",
+                "min": 2.2,
+                "max": 4.4,
+                "default": 4.4,
+                "step": 0.1,
+                "description": "PCB dielectric constant (4.4 = standard FR-4; 3.55 = Rogers RO4003C).",
+                "interactive_slider": False,
+            },
+        ],
+        "summary_table": {
+            "caption": "5G n78 (3.5 GHz) 2-Element MIMO Patch Comparison: Reference vs. DGS Decoupled (d = 0.45 λ)",
+            "headers": ["Metric", "Without DGS (Ref)", "With Dumbbell DGS", "5G MIMO Target", "Impact"],
+            "rows": [
+                ["|S11| at 3.5 GHz", "-16.5 dB", "-18.0 dB", "< -10 dB", "Maintained impedance match"],
+                ["|S21| Isolation", "-12.0 dB", "-28.0 dB", "< -20 dB", "+16.0 dB coupling suppression"],
+                ["Coupled Power", "6.31%", "0.16%", "< 1.0%", "40x lower port leakage"],
+                ["ECC (ρ_e)", "0.048", "< 0.001", "< 0.05", "Near-orthogonal MIMO channels"],
+                ["Diversity Gain", "9.99 dB", "10.00 dB", "> 9.95 dB", "Full Rayleigh fading margin"],
+            ],
+        },
+        "hfss_lab_insights": {
+            "ansys_hfss_setup": [
+                "Plot Surface Current J_surf on the bottom ground plane with Port 1 excited (1 W) and Port 2 terminated in 50 Ω to confirm currents concentrate along the DGS perimeter instead of reaching Port 2.",
+                "Always compute ECC from 3D far-field radiation patterns in HFSS Fields Calculator (not S-parameters alone) and verify Radiation Efficiency stays > 75% (to ensure isolation is not fake dielectric loss!).",
+                "Check the Front-to-Back Ratio (FBR) after etching the DGS; keep slot widths narrow (< λ_g / 20) so the ground defect acts as a reactive choke rather than a backward-radiating slot antenna.",
+            ],
+            "hardware_vna_tips": [
+                "Use a calibrated 2-port SOLT VNA setup with ferrite beads or quarter-wave sleeves on the coax cables, because stray outer-shield currents on small MIMO PCBs can artificially couple ports by -18 dB.",
+                "Measure in an anechoic or reverberation chamber (or clear wooden fixture > 2 λ from metallic benches), since placing a DGS board flat on a metal lab bench shorts out the ground slot!",
+                "Check all 4 S-parameters (S11, S22, S21, S12) for reciprocity (S21 ≈ S12) and symmetry across 3.3–3.8 GHz before computing TARC and ECC.",
+            ],
+            "debugging_checklist": [
+                {
+                    "symptom": "Measured |S21| drops nicely to -28 dB, but measured antenna gain drops by 3 dB",
+                    "likely_cause": "DGS slot is acting as a lossy or backward-radiating slot antenna, stealing power from the front beam.",
+                    "fix": "Narrow the DGS slot width, switch to a meandered slow-wave DGS, or verify radiation efficiency in HFSS.",
+                },
+                {
+                    "symptom": "DGS isolation notch misses 3.5 GHz and lands at 3.1 GHz",
+                    "likely_cause": "Actual PCB ε_r is higher than modeled or dumbbell head area (L_d) is oversized.",
+                    "fix": "Trim dumbbell head dimensions (reduces L_d) or slightly widen the central slot gap (reduces C_d) to shift f_0 upward.",
+                },
+                {
+                    "symptom": "Adding DGS detunes patch S11 resonance upward by 150 MHz",
+                    "likely_cause": "DGS cutout sits too close under the patch radiating edge, disturbing fringing capacitance.",
+                    "fix": "Center the DGS symmetrically in the inter-element gap away from patch edges and re-tune inset feed length.",
+                },
+            ],
+        },
+        "motion_storyboard": {
+            "engine_type": "mimo_dgs_isolation",
+            "render_mode": "canvas_2d",
+            "title": "5G n78 MIMO Surface-Wave Suppression via DGS Stopband",
+            "subtitle": "Port 1 excitation, coupled ground current attenuation across etched DGS moat, and live |S21|/ECC telemetry",
+            "duration_sec": 2.0,
+            "fps": 50,
+            "total_frames": 100,
+            "visual_elements": [
+                {
+                    "id": "patch1_field",
+                    "label": "Driven Patch (Port 1)",
+                    "color_hex": "#2563EB",
+                    "description": "Active 3.5 GHz MIMO patch radiating main energy and launching surface waves.",
+                },
+                {
+                    "id": "dgs_slot",
+                    "label": "DGS Stopband Moat",
+                    "color_hex": "#DC2626",
+                    "description": "Etched dumbbell ground defect creating a resonant high-impedance barrier at 3.5 GHz.",
+                },
+                {
+                    "id": "patch2_coupled",
+                    "label": "Victim Patch (Port 2)",
+                    "color_hex": "#059669",
+                    "description": "Adjacent MIMO element showing dramatically reduced coupled current when DGS is active.",
+                },
+            ],
+            "readout_metrics": [
+                {"key": "s21_db", "label": "Mutual Coupling |S21|", "unit": "dB", "formula_note": "Ref coupling - ΔS_21"},
+                {"key": "isolation_db", "label": "Port Isolation", "unit": "dB", "formula_note": "-20 log10(|S21|)"},
+                {"key": "ecc", "label": "MIMO ECC (ρ_e)", "unit": "dimensionless", "formula_note": "S-param correlation"},
+                {"key": "diversity_gain_db", "label": "Diversity Gain", "unit": "dB", "formula_note": "10 sqrt(1 - ρ_e^2)"},
+            ],
+            "keyframe_timestamps": {
+                "frame_start": {
+                    "filename": "frame_start.png",
+                    "t_norm": 0.0,
+                    "caption": "Excitation onset: Port 1 radiates at 3.5 GHz and launches outward substrate surface waves toward Port 2.",
+                    "annotation": "ωt = 0° | Port 1 Launch & Ground Current Wavefront",
+                },
+                "frame_mid": {
+                    "filename": "frame_mid.png",
+                    "t_norm": 0.4,
+                    "caption": "DGS interaction: surface currents encounter the resonant dumbbell slot, circulating locally and reflecting back.",
+                    "annotation": "ωt = 144° | DGS LC Stopband Blocks Surface Currents",
+                },
+                "frame_peak": {
+                    "filename": "frame_peak.png",
+                    "t_norm": 0.8,
+                    "caption": "Steady-state isolation: coupled field at Port 2 drops to -28 dB with ECC < 0.001 and 10.0 dB diversity gain.",
+                    "annotation": "ωt = 288° | -28 dB Isolation & Quiet Port 2",
+                },
+            },
+            "beats": [
+                {
+                    "t_start": 0.0,
+                    "t_end": 0.34,
+                    "narration": "Exciting Port 1 at 3.5 GHz drives strong ground-plane surface currents toward the neighboring MIMO element.",
+                    "highlight": "Surface-wave coupling from Port 1",
+                },
+                {
+                    "t_start": 0.34,
+                    "t_end": 0.67,
+                    "narration": "The resonant DGS dumbbell slot acts as an LC band-stop barrier, trapping and attenuating surface waves by 16 dB.",
+                    "highlight": "DGS resonant stopband choking",
+                },
+                {
+                    "t_start": 0.67,
+                    "t_end": 1.0,
+                    "narration": "Port 2 stays quiet below -28 dB |S21|, driving Envelope Correlation Coefficient below 0.001 for clean 5G MIMO.",
+                    "highlight": "Low ECC and high diversity gain",
+                },
+            ],
+        },
+        "cue_cards": [
+            {
+                "id": "Q1",
+                "question": "What are the two physical mechanisms causing mutual coupling |S21| between closely spaced microstrip MIMO patches?",
+                "answer": "Near-field space-wave radiation above the substrate and surface-wave / shared ground-plane currents traveling through the dielectric and copper ground.",
+                "tags": ["mimo", "mutual_coupling", "surface_waves"],
+                "difficulty": "core",
+            },
+            {
+                "id": "Q2",
+                "question": "How is a dumbbell Defected Ground Structure (DGS) modeled as a lumped circuit, and what sets its stopband frequency?",
+                "answer": "As a parallel LC tank in series with the ground current path: etched heads provide inductance L_d and the narrow gap provides capacitance C_d, resonating at f_0 = 1 / (2π sqrt(L_d C_d)).",
+                "tags": ["dgs", "equivalent_circuit"],
+                "difficulty": "core",
+            },
+            {
+                "id": "Q3",
+                "question": "What typical |S21| and ECC values are targeted for 5G NR n78 (3.3–3.8 GHz) MIMO antenna arrays?",
+                "answer": "Typically |S21| < -20 dB (ideally < -25 dB), |S11| < -10 dB across 3.3–3.8 GHz, and ECC < 0.05 (hard minimum spec < 0.5).",
+                "tags": ["5g_n78", "ecc", "mimo_specs"],
+                "difficulty": "applied",
+            },
+            {
+                "id": "Q4",
+                "question": "Why can S-parameter ECC give misleadingly optimistic results on a lossy FR-4 DGS antenna?",
+                "answer": "S-parameter ECC ignores dielectric and ohmic dissipation; a lossy decoupler absorbs power (making |S21| look small) while ruining radiation efficiency. Always verify ECC from 3D far-field patterns.",
+                "tags": ["ecc", "radiation_efficiency", "hfss"],
+                "difficulty": "applied",
+            },
+            {
+                "id": "Q5",
+                "question": "What happens if you place a PCB containing a DGS ground slot flat on a metallic workbench while measuring S21 on a VNA?",
+                "answer": "The metal bench electrically shorts across the etched ground slot, destroying the DGS stopband and reverting |S21| back to poor baseline coupling.",
+                "tags": ["vna", "dgs", "lab_debug"],
+                "difficulty": "lab_debug",
+            },
+            {
+                "id": "Q6",
+                "question": "What trade-off must be monitored in HFSS when enlarging a DGS slot to widen the isolation bandwidth?",
+                "answer": "Monitor Front-to-Back Ratio (FBR) and backward radiation; an overly wide DGS behaves like a slot antenna radiating energy behind the ground plane.",
+                "tags": ["hfss", "fbr", "lab_debug"],
+                "difficulty": "lab_debug",
+            },
+        ],
+        "units_glossary": [
+            {"symbol": "dB", "name": "Decibel", "convention": "Logarithmic scale for S11, S21 isolation, and diversity gain; always dB."},
+            {"symbol": "ECC", "name": "Envelope Correlation Coefficient", "convention": "Dimensionless correlation metric ρ_e in [0, 1]; lower indicates better MIMO independence."},
+            {"symbol": "GHz", "name": "Gigahertz", "convention": "5G NR n78 carrier frequency unit (3.3–3.8 GHz)."},
+            {"symbol": "λ", "name": "Free-Space Wavelength", "convention": "85.65 mm at 3.5 GHz, used to normalize MIMO inter-element spacing."},
+            {"symbol": "Ω", "name": "Ohm", "convention": "Port reference impedance (50 Ω) and DGS stopband impedance."},
+            {"symbol": "dBi", "name": "Decibels Isotropic", "convention": "Realized MIMO element gain reference."},
+        ],
+    }
+
+
+def _build_gpr_monocycle_pulse(topic_title: str, topic_slug: str) -> dict[str, Any]:
+    """Preset 6: Ground Penetrating Radar (GPR) Gaussian Monocycle Pulse."""
+    return {
+        "schema_version": "1.0.0",
+        "topic_title": topic_title,
+        "topic_slug": topic_slug,
+        "domain_category": "radar_gpr_pulses",
+        "difficulty_level": "practitioner",
+        "keywords": [
+            "GPR",
+            "Gaussian monocycle",
+            "UWB pulse",
+            "soil permittivity",
+            "two-way travel time",
+            "attenuation",
+            "range resolution",
+        ],
+        "intuition": {
+            "summary_30s": (
+                "Ground Penetrating Radar (GPR) fires ultra-short, zero-DC Gaussian monocycle pulses "
+                "(the first time derivative of a Gaussian bell curve) into the earth to image buried pipes, "
+                "rebar, or cavities without digging. Soil relative permittivity ε_r slows the electromagnetic "
+                "pulse to v = c / sqrt(ε_r), while soil conductivity σ attenuates it exponentially with depth. "
+                "Whenever the pulse hits a buried dielectric contrast, an echo bounces back to the receiver "
+                "after a two-way travel time t_twt = 2d / v, letting engineers pinpoint target depth d to "
+                "centimeter precision."
+            ),
+            "physical_analogy": (
+                "GPR works like shouting a single crisp hand-clap into a foggy underground canyon: the sharper "
+                "your clap (higher center frequency f_c), the finer the details you resolve, but thicker fog "
+                "(wet conductive clay) muffles high-pitched claps much faster than a low booming thump."
+            ),
+            "key_takeaways": [
+                "A Gaussian monocycle has zero DC spectral content, allowing UWB bowtie or Vivaldi antennas to radiate it efficiently without ringing.",
+                "Subsurface propagation speed drops sharply in wet soil: from ~0.15 m/ns in dry sand (ε_r = 4) to ~0.06 m/ns in saturated clay (ε_r = 25).",
+                "Target depth follows directly from two-way travel time: d = v * t_twt / 2 = c * t_twt / (2 sqrt(ε_r)).",
+                "Vertical range resolution ΔR ≈ v / (2 B) improves with higher center frequency f_c, creating a strict trade-off against conductive attenuation α.",
+                "Echo polarity flips (phase inversion) when transitioning from lower-ε_r soil into a higher-ε_r target (e.g., water pipe or metal rebar, Γ < 0).",
+            ],
+            "common_misconceptions": [
+                {
+                    "misconception": "Higher GPR frequency always lets you see deeper underground.",
+                    "correction": (
+                        "Higher frequency improves spatial resolution ΔR, but dielectric relaxation and scattering "
+                        "losses increase sharply with frequency, severely reducing penetration depth."
+                    ),
+                },
+                {
+                    "misconception": "A raw Gaussian pulse can be radiated cleanly by a practical GPR antenna.",
+                    "correction": (
+                        "A unipolar Gaussian pulse peaks at DC (0 Hz), which no antenna can radiate; differentiating "
+                        "it once yields the zero-DC Gaussian monocycle matched to real UWB antenna passbands."
+                    ),
+                },
+            ],
+        },
+        "equations": [
+            {
+                "id": "eq1",
+                "step_number": 1,
+                "title": "First-Derivative Gaussian Monocycle Waveform",
+                "latex": r"s(t) = -A \left(\frac{t}{\tau}\right) \exp\left( \frac{1}{2} - \frac{t^2}{2 \tau^2} \right), \quad f_c = \frac{1}{2\pi \tau}",
+                "derivation_notes": (
+                    "Differentiating a Gaussian envelope exp(-t^2 / 2τ^2) creates a symmetric bipolar wavelet "
+                    "normalized to unit peak ±A at t = ±τ. Its Fourier spectrum |S(f)| vanishes at DC and peaks "
+                    "at center frequency f_c = 1 / (2π τ) with ~100% fractional bandwidth."
+                ),
+                "variables": [
+                    {"symbol": "s(t)", "meaning": "Instantaneous transmitted monocycle electric field", "unit": "V/m"},
+                    {"symbol": "τ", "meaning": "Pulse width scaling constant", "unit": "s"},
+                    {"symbol": "f_c", "meaning": "Peak spectral center frequency", "unit": "Hz"},
+                ],
+                "typical_value_example": (
+                    "For a 1.0 GHz concrete-inspection GPR monocycle, τ = 1 / (2π × 10^9) = 0.159 ns, giving "
+                    "peak-to-peak lobe separation 2τ = 0.318 ns."
+                ),
+            },
+            {
+                "id": "eq2",
+                "step_number": 2,
+                "title": "Soil Wave Velocity and Two-Way Target Travel Time",
+                "latex": r"v = \frac{c}{\sqrt{\varepsilon_r}}, \quad t_{\mathrm{twt}} = \frac{2 d}{v} = \frac{2 d \sqrt{\varepsilon_r}}{c}",
+                "derivation_notes": (
+                    "In low-loss non-magnetic soils (μ_r = 1), phase velocity slows by sqrt(ε_r). Because the "
+                    "pulse travels down to depth d and reflects back to the surface receiver, total delay is "
+                    "twice the one-way transit time."
+                ),
+                "variables": [
+                    {"symbol": "v", "meaning": "Electromagnetic pulse velocity in soil", "unit": "m/s"},
+                    {"symbol": "ε_r", "meaning": "Soil relative permittivity", "unit": "dimensionless"},
+                    {"symbol": "d", "meaning": "Buried target depth below ground surface", "unit": "m"},
+                    {"symbol": "t_twt", "meaning": "Measured two-way echo arrival time", "unit": "s"},
+                ],
+                "typical_value_example": (
+                    "In moist loam (ε_r = 9.0), v = 0.100 m/ns; a target buried at d = 1.20 m returns its echo "
+                    "at t_twt = 2 × 1.20 / 0.100 = 24.0 ns."
+                ),
+            },
+            {
+                "id": "eq3",
+                "step_number": 3,
+                "title": "Low-Loss Soil Attenuation Constant",
+                "latex": r"\alpha \approx \frac{\sigma}{2} \sqrt{\frac{\mu_0}{\varepsilon_0 \varepsilon_r}} = \frac{\sigma \eta_0}{2 \sqrt{\varepsilon_r}}, \quad \alpha_{\mathrm{dB}} = 8.686 \, \alpha",
+                "derivation_notes": (
+                    "Ohmic soil conductivity σ dissipates pulse energy as exp(-α z) along the path. Converting "
+                    "from Np/m to dB/m via 20 log10(e) = 8.686 quantifies two-way conductive loss 2 α_dB d "
+                    "in addition to 1/r^2 geometric spreading."
+                ),
+                "variables": [
+                    {"symbol": "α", "meaning": "Attenuation constant in Nepers per meter", "unit": "Np/m"},
+                    {"symbol": "α_dB", "meaning": "Attenuation rate in dB per meter", "unit": "dB/m"},
+                    {"symbol": "σ", "meaning": "Bulk soil electrical conductivity", "unit": "S/m"},
+                ],
+                "typical_value_example": (
+                    "For σ = 5.0 mS/m (0.005 S/m) and ε_r = 9.0: α = 0.314 Np/m = 2.73 dB/m, producing "
+                    "6.55 dB of two-way conductive attenuation to a 1.20 m target."
+                ),
+            },
+            {
+                "id": "eq4",
+                "step_number": 4,
+                "title": "Subsurface Fresnel Reflection and Range Resolution",
+                "latex": r"\Gamma_{\mathrm{target}} = \frac{\sqrt{\varepsilon_{r1}} - \sqrt{\varepsilon_{r2}}}{\sqrt{\varepsilon_{r1}} + \sqrt{\varepsilon_{r2}}}, \quad \Delta R \approx \frac{v}{2 B}",
+                "derivation_notes": (
+                    "Normal-incidence reflection strength depends on dielectric contrast between host soil ε_r1 "
+                    "and target ε_r2 (metallic targets give Γ = -1). Vertical resolution ΔR narrows as soil "
+                    "velocity decreases or usable monocycle bandwidth B ≈ f_c increases."
+                ),
+                "variables": [
+                    {"symbol": "Γ_target", "meaning": "Normal-incidence reflection coefficient at target", "unit": "dimensionless"},
+                    {"symbol": "ΔR", "meaning": "Minimum resolvable vertical target separation", "unit": "m"},
+                    {"symbol": "B", "meaning": "Effective UWB pulse bandwidth", "unit": "Hz"},
+                ],
+                "typical_value_example": (
+                    "A hollow air void (ε_r2 = 1) in ε_r1 = 9 soil gives Γ = +0.50 (-6.02 dB). At f_c ≈ B = 1.0 GHz "
+                    "and v = 0.100 m/ns, range resolution is ΔR = 0.050 m (5.0 cm)."
+                ),
+            },
+        ],
+        "physical_parameters": [
+            {
+                "name": "soil_eps_r",
+                "label": "Soil Permittivity",
+                "symbol": "ε_r",
+                "unit": "dimensionless",
+                "min": 2.0,
+                "max": 25.0,
+                "default": 9.0,
+                "step": 0.5,
+                "description": "Relative permittivity of host soil (4 = dry sand, 9 = moist loam, 25 = wet clay).",
+                "interactive_slider": True,
+            },
+            {
+                "name": "target_depth_m",
+                "label": "Target Depth",
+                "symbol": "d",
+                "unit": "m",
+                "min": 0.2,
+                "max": 3.0,
+                "default": 1.2,
+                "step": 0.1,
+                "description": "Burial depth of subsurface reflector determining two-way echo delay t_twt.",
+                "interactive_slider": True,
+            },
+            {
+                "name": "center_freq_ghz",
+                "label": "Pulse Center Freq",
+                "symbol": "f_c",
+                "unit": "GHz",
+                "min": 0.2,
+                "max": 2.5,
+                "default": 1.0,
+                "step": 0.1,
+                "description": "Peak spectral frequency of Gaussian monocycle controlling resolution vs. penetration.",
+                "interactive_slider": True,
+            },
+            {
+                "name": "soil_conductivity_ms_m",
+                "label": "Soil Conductivity",
+                "symbol": "σ",
+                "unit": "mS/m",
+                "min": 0.1,
+                "max": 50.0,
+                "default": 5.0,
+                "step": 0.5,
+                "description": "Bulk electrical conductivity governing subsurface attenuation α_dB.",
+                "interactive_slider": False,
+            },
+        ],
+        "summary_table": {
+            "caption": "Typical GPR Subsurface Media Parameters (at d = 1.20 m, f_c = 1.0 GHz)",
+            "headers": ["Medium", "ε_r", "Velocity v (m/ns)", "t_twt at 1.2 m (ns)", "Typical σ (mS/m)", "Attenuation (dB/m)"],
+            "rows": [
+                ["Dry Sand", "4.0", "0.150", "16.0 ns", "0.5", "0.41 dB/m"],
+                ["Dry Concrete", "6.0", "0.122", "19.6 ns", "2.0", "1.34 dB/m"],
+                ["Moist Loam (Default)", "9.0", "0.100", "24.0 ns", "5.0", "2.73 dB/m"],
+                ["Wet Silt", "16.0", "0.075", "32.0 ns", "15.0", "6.14 dB/m"],
+                ["Saturated Clay", "25.0", "0.060", "40.0 ns", "40.0", "13.09 dB/m"],
+            ],
+        },
+        "hfss_lab_insights": {
+            "ansys_hfss_setup": [
+                "Simulate GPR antennas (resistively loaded bowtie or tapered slot) using HFSS Transient Solver with an explicit Gaussian monocycle excitation so late-time antenna ringing is visible directly in the time domain.",
+                "Place the antenna within 1–2 cm of a dispersive dielectric soil half-space (Debye or Cole-Cole ε_r(f) model) bounded by PMLs, because soil loading lowers the antenna's resonant frequency and broadens impedance match.",
+                "Evaluate pulse fidelity factor (normalized cross-correlation between transmitted E-field and ideal monocycle derivative) across bore-sight angles to confirm minimal waveform dispersion.",
+            ],
+            "hardware_vna_tips": [
+                "When building a stepped-frequency SFCW GPR on a VNA, verify the frequency step Δf satisfies unambiguous range R_max = v / (2 Δf) so deep echoes do not alias onto shallow targets.",
+                "Apply background subtraction (averaging A-scans across a clear patch of soil) to strip out the huge direct air/ground-coupled Tx-to-Rx wave before looking for weak buried echoes.",
+                "Calibrate true soil ε_r on-site by fitting the hyperbolic B-scan diffraction tail over a pipe of known diameter rather than guessing permittivity from textbooks.",
+            ],
+            "debugging_checklist": [
+                {
+                    "symptom": "Late-time oscillatory tail ('ringing') obscures shallow buried targets right after t = 0",
+                    "likely_cause": "End reflections on an unloaded dipole/bowtie antenna bouncing back and forth along the arms.",
+                    "fix": "Apply Wu-King resistive tapering (chip resistors along bowtie arms) and add an absorber-backed shield cavity.",
+                },
+                {
+                    "symptom": "Estimated pipe depth is off by 30–40% compared to ground truth",
+                    "likely_cause": "Assumed dry-soil ε_r = 4 when actual moisture raised ε_r to ~9, slowing wave velocity v.",
+                    "fix": "Extract actual velocity v directly via hyperbola fitting in B-scan or CMP (Common Mid-Point) measurement.",
+                },
+                {
+                    "symptom": "Zero target echo visible past 0.5 m in wet clay",
+                    "likely_cause": "Severe conductive attenuation (> 12 dB/m) at 1.0 GHz exceeding system dynamic range.",
+                    "fix": "Switch to a lower-frequency GPR antenna (200–400 MHz) and increase coherent stack averaging.",
+                },
+            ],
+        },
+        "motion_storyboard": {
+            "engine_type": "gpr_monocycle_pulse",
+            "render_mode": "canvas_2d",
+            "title": "GPR Gaussian Monocycle Subsurface Propagation & Target Echo",
+            "subtitle": "Downward UWB monocycle pulse entering dielectric soil (ε_r), attenuating, and returning target echo at t_twt",
+            "duration_sec": 2.0,
+            "fps": 50,
+            "total_frames": 100,
+            "visual_elements": [
+                {
+                    "id": "tx_pulse",
+                    "label": "Downward Monocycle Pulse",
+                    "color_hex": "#2563EB",
+                    "description": "Zero-DC first-derivative Gaussian wavelet propagating down into soil at v = c/sqrt(ε_r).",
+                },
+                {
+                    "id": "rx_echo",
+                    "label": "Reflected Target Echo",
+                    "color_hex": "#DC2626",
+                    "description": "Attenuated return echo bouncing upward from buried reflector at depth d.",
+                },
+                {
+                    "id": "soil_target",
+                    "label": "Buried Dielectric Target",
+                    "color_hex": "#D97706",
+                    "description": "Subsurface interface generating Fresnel reflection Γ_target.",
+                },
+            ],
+            "readout_metrics": [
+                {"key": "velocity_m_ns", "label": "Soil Velocity v", "unit": "m/ns", "formula_note": "0.2998 / sqrt(ε_r)"},
+                {"key": "twt_ns", "label": "Two-Way Time", "unit": "ns", "formula_note": "2 d / v"},
+                {"key": "atten_db_m", "label": "Soil Loss α_dB", "unit": "dB/m", "formula_note": "8.686 σ η_0 / (2 sqrt(ε_r))"},
+                {"key": "range_res_cm", "label": "Resolution ΔR", "unit": "cm", "formula_note": "100 v / (2 f_c)"},
+            ],
+            "keyframe_timestamps": {
+                "frame_start": {
+                    "filename": "frame_start.png",
+                    "t_norm": 0.05,
+                    "caption": "Pulse launch: bipolar Gaussian monocycle exits the surface Tx antenna and slows to v = 0.100 m/ns in soil.",
+                    "annotation": "t = 1.2 ns | Zero-DC Monocycle Enters Soil (ε_r = 9)",
+                },
+                "frame_mid": {
+                    "filename": "frame_mid.png",
+                    "t_norm": 0.5,
+                    "caption": "Target strike (t = 12.0 ns): attenuated monocycle hits buried target at d = 1.20 m and launches reflected echo.",
+                    "annotation": "t = 12.0 ns | Buried Target Impact & Reflection",
+                },
+                "frame_peak": {
+                    "filename": "frame_peak.png",
+                    "t_norm": 0.92,
+                    "caption": "Echo arrival (t_twt = 24.0 ns): reflected monocycle reaches surface Rx A-scan trace with two-way delay marker.",
+                    "annotation": "t = 24.0 ns | A-Scan Echo Detection at t_twt",
+                },
+            },
+            "beats": [
+                {
+                    "t_start": 0.0,
+                    "t_end": 0.45,
+                    "narration": "A crisp bipolar Gaussian monocycle penetrates the soil at reduced speed v = c / sqrt(ε_r) while attenuating by α_dB.",
+                    "highlight": "Downward monocycle propagation and loss",
+                },
+                {
+                    "t_start": 0.45,
+                    "t_end": 0.72,
+                    "narration": "At buried depth d, the dielectric contrast reflects a scaled (or inverted) monocycle echo back toward the surface.",
+                    "highlight": "Fresnel target reflection",
+                },
+                {
+                    "t_start": 0.72,
+                    "t_end": 1.0,
+                    "narration": "The surface Rx records the echo peak at two-way time t_twt = 2d/v, resolving depth to ΔR ≈ v / (2 f_c).",
+                    "highlight": "A-scan echo timing and range resolution",
+                },
+            ],
+        },
+        "cue_cards": [
+            {
+                "id": "Q1",
+                "question": "Why does GPR transmit a Gaussian monocycle (1st derivative) instead of a standard Gaussian bell pulse?",
+                "answer": "A Gaussian pulse contains peak energy at DC (0 Hz), which antennas cannot radiate; taking the first derivative yields a zero-DC bipolar monocycle matching UWB antenna passbands.",
+                "tags": ["gpr", "monocycle", "uwb"],
+                "difficulty": "core",
+            },
+            {
+                "id": "Q2",
+                "question": "A GPR echo arrives at t_twt = 24.0 ns in moist loam (ε_r = 9.0). How deep is the buried pipe?",
+                "answer": "v = c / sqrt(9) = 0.100 m/ns; depth d = v * t_twt / 2 = 0.100 × 24.0 / 2 = 1.20 m.",
+                "tags": ["gpr", "two_way_time", "velocity"],
+                "difficulty": "core",
+            },
+            {
+                "id": "Q3",
+                "question": "How does doubling soil conductivity σ affect low-loss attenuation in dB/m?",
+                "answer": "Since α_dB ≈ 8.686 × (σ η_0) / (2 sqrt(ε_r)), doubling soil conductivity doubles attenuation in dB/m, sharply limiting maximum penetration depth.",
+                "tags": ["attenuation", "soil_loss"],
+                "difficulty": "applied",
+            },
+            {
+                "id": "Q4",
+                "question": "What happens to the polarity of the reflected GPR monocycle when hitting a buried metallic pipe compared to a dry air void?",
+                "answer": "A metallic pipe acts as a short circuit (Γ = -1), inverting the monocycle polarity, whereas an air void (ε_r2 < ε_r1) gives Γ > 0 with non-inverted polarity.",
+                "tags": ["fresnel_reflection", "polarity"],
+                "difficulty": "applied",
+            },
+            {
+                "id": "Q5",
+                "question": "In a GPR bowtie antenna, how do engineers suppress late-time ringing that masks shallow targets?",
+                "answer": "By applying Wu-King resistive loading along the antenna arms (and absorber-backed shielding) to dissipate end reflections instead of letting them bounce back to the feed.",
+                "tags": ["hfss", "bowtie", "lab_debug"],
+                "difficulty": "lab_debug",
+            },
+            {
+                "id": "Q6",
+                "question": "When using a VNA for stepped-frequency GPR, why must the frequency step Δf be kept sufficiently small?",
+                "answer": "Unambiguous depth range is R_max = v / (2 Δf); too coarse a Δf causes deep target echoes to alias back into the shallow time window.",
+                "tags": ["vna", "sfcw_gpr", "lab_debug"],
+                "difficulty": "lab_debug",
+            },
+        ],
+        "units_glossary": [
+            {"symbol": "ns", "name": "Nanosecond", "convention": "10^-9 s time scale for GPR pulse width τ and two-way travel time t_twt."},
+            {"symbol": "GHz", "name": "Gigahertz", "convention": "GPR monocycle peak spectral frequency f_c (e.g., 0.2–2.5 GHz)."},
+            {"symbol": "dB", "name": "Decibel", "convention": "Attenuation (dB/m) and dynamic range unit; always dB."},
+            {"symbol": "mS/m", "name": "Millisiemens per Meter", "convention": "Soil bulk electrical conductivity σ (1 mS/m = 0.001 S/m)."},
+            {"symbol": "ε_r", "name": "Relative Permittivity", "convention": "Dimensionless dielectric constant controlling subsurface speed v = c / sqrt(ε_r)."},
+            {"symbol": "Ω", "name": "Ohm", "convention": "Wave impedance η = η_0 / sqrt(ε_r) and UWB antenna feed impedance."},
+        ],
+    }
+
+
+def _build_generic_rf_wave(topic_title: str, topic_slug: str) -> dict[str, Any]:
+    """Smart domain-aware synthesizer for ANY arbitrary RF, antenna, microwave, or telecom concept."""
+    t = topic_title.lower()
+
+    # Detect specialized sub-flavor so arbitrary topics read like bespoke graduate notes
+    is_patch_or_antenna = any(
+        k in t
+        for k in (
+            "patch",
+            "microstrip",
+            "antenna",
+            "dipole",
+            "horn",
+            "bandwidth",
+            "radiation",
+            "gain",
+            "polariz",
+            "monopole",
+            "yagi",
+            "slot",
+        )
+    )
+    is_filter_or_passive = any(
+        k in t
+        for k in (
+            "filter",
+            "coupler",
+            "wilkinson",
+            "divider",
+            "balun",
+            "resonator",
+            "cavity",
+            "hybrid",
+            "circulator",
+        )
+    )
+
+    if is_patch_or_antenna:
+        domain_cat = "antennas_arrays"
+        default_freq = 2.45
+        default_eps_r = 4.4
+        default_h_mm = 1.6
+        # Compute verified microstrip patch / resonant antenna metrics at defaults
+        c0 = 2.99792458e8
+        f_hz = default_freq * 1e9
+        lam0_mm = (c0 / f_hz) * 1e3  # 122.36 mm
+        w_mm = (c0 / (2.0 * f_hz)) * math.sqrt(2.0 / (default_eps_r + 1.0)) * 1e3  # 37.26 mm
+        eps_eff = (default_eps_r + 1.0) / 2.0 + ((default_eps_r - 1.0) / 2.0) / math.sqrt(
+            1.0 + 12.0 * (default_h_mm / w_mm)
+        )  # ~4.08
+        l_eff_mm = (c0 / (2.0 * f_hz * math.sqrt(eps_eff))) * 1e3  # ~30.28 mm
+        h_over_lam0 = default_h_mm / lam0_mm  # 0.0131
+        # Typical fractional bandwidth approximation for patch: FBW ≈ 3.77 * ((eps_r - 1)/eps_r^2) * (W/L) * (h/lam0)
+        fbw_pct = 3.77 * ((default_eps_r - 1.0) / (default_eps_r**2)) * (w_mm / l_eff_mm) * h_over_lam0 * 100.0
+        q_total = (2.0 - 1.0) / (math.sqrt(2.0) * (fbw_pct / 100.0))  # VSWR=2:1 relation FBW = (S-1)/(Q sqrt(S))
+        bw_mhz = default_freq * 1000.0 * (fbw_pct / 100.0)
+
+        return {
+            "schema_version": "1.0.0",
+            "topic_title": topic_title,
+            "topic_slug": topic_slug,
+            "domain_category": domain_cat,
+            "difficulty_level": "graduate",
+            "keywords": [
+                topic_title.lower()[:32].strip(),
+                "impedance bandwidth",
+                "quality factor Q",
+                "VSWR 2:1",
+                "return loss",
+                "microstrip cavity",
+                "substrate permittivity",
+            ],
+            "intuition": {
+                "summary_30s": (
+                    f"{topic_title} is governed by how tightly electromagnetic energy is stored inside a "
+                    "resonant radiating cavity versus how rapidly it escapes into free space. A thin, "
+                    "high-permittivity dielectric traps fields tightly beneath the copper radiator (high total "
+                    "quality factor Q_t), producing a sharp, narrow 10 dB Return Loss notch. Thickening the "
+                    "substrate (increasing h/λ_0) or lowering ε_r loosens field confinement, dropping Q_t and "
+                    "directly expanding the usable VSWR <= 2:1 impedance bandwidth."
+                ),
+                "physical_analogy": (
+                    "Think of a tuning fork ringing in air versus a wooden drumhead: a dense, rigid metal fork "
+                    "(high-Q thin high-ε_r substrate) rings purely at one razor-sharp pitch with narrow bandwidth, "
+                    "while a thicker, looser drumhead (low-Q thick low-ε_r substrate) responds strongly across a "
+                    "much wider band of frequencies."
+                ),
+                "key_takeaways": [
+                    "Impedance bandwidth is inversely proportional to total quality factor Q_t: FBW = (VSWR - 1) / (Q_t sqrt(VSWR)).",
+                    "Increasing substrate height h/λ_0 and lowering relative permittivity ε_r are the two primary physical levers to widen resonant bandwidth.",
+                    "A classic 10 dB Return Loss spec corresponds to VSWR = 1.92:1 (approx. 2:1), where 90% of incident RF power enters the radiator.",
+                    "Thickening the substrate beyond h ≈ 0.05 λ_0 excites dielectric surface waves that lower radiation efficiency and distort patterns.",
+                    "Wideband techniques such as U-slots, stacked parasitic patches, or L-probe feeds couple two adjacent resonances to double or triple fractional bandwidth.",
+                ],
+                "common_misconceptions": [
+                    {
+                        "misconception": "High dielectric loss (tanδ) is a good way to get wider antenna impedance bandwidth.",
+                        "correction": (
+                            "Although dielectric loss lowers Q_t and widens the S11 < -10 dB curve, it turns RF "
+                            "power into heat instead of radiation, severely degrading realized gain and efficiency."
+                        ),
+                    },
+                    {
+                        "misconception": "Impedance bandwidth guarantees constant radiation pattern and gain across the entire band.",
+                        "correction": (
+                            "Good S11 only guarantees power enters the port; engineers must independently verify "
+                            "pattern bandwidth, cross-polarization, and realized gain (dBi) over the band."
+                        ),
+                    },
+                ],
+            },
+            "equations": [
+                {
+                    "id": "eq1",
+                    "step_number": 1,
+                    "title": "Fractional Impedance Bandwidth vs. Quality Factor and VSWR",
+                    "latex": r"\mathrm{FBW} = \frac{f_H - f_L}{f_0} = \frac{\mathrm{VSWR} - 1}{Q_t \sqrt{\mathrm{VSWR}}}",
+                    "derivation_notes": (
+                        "Modeling the resonant radiator near f_0 as a series/parallel RLC tank with total quality "
+                        "factor Q_t directly links the VSWR <= S bandwidth to Q_t. At the standard VSWR = 2:1 "
+                        "threshold, FBW = 0.707 / Q_t."
+                    ),
+                    "variables": [
+                        {"symbol": "FBW", "meaning": "Fractional impedance bandwidth (Δf / f_0)", "unit": "dimensionless"},
+                        {"symbol": "Q_t", "meaning": "Total loaded quality factor of the resonant radiator", "unit": "dimensionless"},
+                        {"symbol": "VSWR", "meaning": "Maximum allowable Voltage Standing Wave Ratio", "unit": "dimensionless"},
+                    ],
+                    "typical_value_example": (
+                        f"At f_0 = {default_freq:.2f} GHz with Q_t = {q_total:.1f} and VSWR <= 2.0:1, "
+                        f"FBW = {fbw_pct:.2f}% (absolute bandwidth Δf = {bw_mhz:.1f} MHz)."
+                    ),
+                },
+                {
+                    "id": "eq2",
+                    "step_number": 2,
+                    "title": "Total Quality Factor Decomposition",
+                    "latex": r"\frac{1}{Q_t} = \frac{1}{Q_{\mathrm{rad}}} + \frac{1}{Q_c} + \frac{1}{Q_d} + \frac{1}{Q_{\mathrm{sw}}}",
+                    "derivation_notes": (
+                        "Total Q combines useful radiation damping (Q_rad) with unwanted conductor loss (Q_c), "
+                        "dielectric loss (Q_d = 1 / tanδ), and surface-wave loss (Q_sw). Radiation efficiency equals "
+                        "Q_t / Q_rad, so high-efficiency wideband designs lower Q_rad rather than Q_d."
+                    ),
+                    "variables": [
+                        {"symbol": "Q_rad", "meaning": "Radiation quality factor", "unit": "dimensionless"},
+                        {"symbol": "Q_c", "meaning": "Conductor ohmic loss quality factor", "unit": "dimensionless"},
+                        {"symbol": "Q_d", "meaning": "Dielectric loss quality factor (1 / tanδ)", "unit": "dimensionless"},
+                        {"symbol": "Q_sw", "meaning": "Surface-wave loss quality factor", "unit": "dimensionless"},
+                    ],
+                    "typical_value_example": (
+                        "For Q_rad = 32, Q_c = 400, and FR-4 Q_d = 50 (tanδ = 0.02), Q_t = 18.6 and radiation "
+                        "efficiency drops to 18.6 / 32 = 58% (-2.36 dB loss)."
+                    ),
+                },
+                {
+                    "id": "eq3",
+                    "step_number": 3,
+                    "title": "Effective Permittivity and Half-Wave Resonant Length",
+                    "latex": r"\varepsilon_{\mathrm{eff}} = \frac{\varepsilon_r + 1}{2} + \frac{\varepsilon_r - 1}{2}\left(1 + 12 \frac{h}{W}\right)^{-1/2}, \quad L_{\mathrm{eff}} = \frac{c}{2 f_0 \sqrt{\varepsilon_{\mathrm{eff}}}}",
+                    "derivation_notes": (
+                        "Fringing electric fields partially travel through air above the dielectric, producing "
+                        "an effective permittivity ε_eff between 1 and ε_r that sets the half-wavelength cavity "
+                        "resonance."
+                    ),
+                    "variables": [
+                        {"symbol": "ε_eff", "meaning": "Effective microstrip relative permittivity", "unit": "dimensionless"},
+                        {"symbol": "h", "meaning": "Dielectric substrate thickness", "unit": "m"},
+                        {"symbol": "W", "meaning": "Radiating patch width", "unit": "m"},
+                        {"symbol": "L_eff", "meaning": "Effective electrical resonant length", "unit": "m"},
+                    ],
+                    "typical_value_example": (
+                        f"At {default_freq:.2f} GHz on {default_h_mm:.1f} mm FR-4 (ε_r = {default_eps_r:.1f}, W = {w_mm:.1f} mm), "
+                        f"ε_eff = {eps_eff:.2f} and L_eff = {l_eff_mm:.2f} mm."
+                    ),
+                },
+                {
+                    "id": "eq4",
+                    "step_number": 4,
+                    "title": "Substrate Geometry Scaling of Patch Bandwidth",
+                    "latex": r"\mathrm{FBW} \propto \frac{\varepsilon_r - 1}{\varepsilon_r^2} \left(\frac{W}{L}\right) \left(\frac{h}{\lambda_0}\right)",
+                    "derivation_notes": (
+                        "Cavity-model perturbation reveals why low-permittivity foam/Rogers substrates (ε_r ≈ 2.2) "
+                        "and thicker boards (larger h/λ_0) dramatically widen impedance bandwidth compared to thin "
+                        "high-ε_r ceramics."
+                    ),
+                    "variables": [
+                        {"symbol": "h/λ_0", "meaning": "Electrical thickness of substrate in free-space wavelengths", "unit": "λ"},
+                        {"symbol": "ε_r", "meaning": "Substrate relative permittivity", "unit": "dimensionless"},
+                        {"symbol": "W/L", "meaning": "Radiator width-to-length aspect ratio", "unit": "dimensionless"},
+                    ],
+                    "typical_value_example": (
+                        "Doubling substrate thickness from 1.6 mm (0.013 λ) to 3.2 mm (0.026 λ) at 2.45 GHz "
+                        "roughly doubles the 10 dB Return Loss bandwidth from ~2.1% to ~4.3%."
+                    ),
+                },
+            ],
+            "physical_parameters": [
+                {
+                    "name": "frequency_ghz",
+                    "label": "Resonant Frequency",
+                    "symbol": "f_0",
+                    "unit": "GHz",
+                    "min": 0.8,
+                    "max": 10.0,
+                    "default": default_freq,
+                    "step": 0.05,
+                    "description": "Target resonant center frequency of the radiator.",
+                    "interactive_slider": True,
+                },
+                {
+                    "name": "eps_r",
+                    "label": "Substrate Permittivity",
+                    "symbol": "ε_r",
+                    "unit": "dimensionless",
+                    "min": 1.2,
+                    "max": 10.2,
+                    "default": default_eps_r,
+                    "step": 0.1,
+                    "description": "Relative permittivity controlling field confinement, patch size, and Q_rad.",
+                    "interactive_slider": True,
+                },
+                {
+                    "name": "substrate_h_mm",
+                    "label": "Substrate Thickness",
+                    "symbol": "h",
+                    "unit": "mm",
+                    "min": 0.4,
+                    "max": 6.0,
+                    "default": default_h_mm,
+                    "step": 0.2,
+                    "description": "Dielectric height h; thicker substrates lower Q_t and widen impedance bandwidth.",
+                    "interactive_slider": True,
+                },
+                {
+                    "name": "z0_ohm",
+                    "label": "Feed Impedance",
+                    "symbol": "Z_0",
+                    "unit": "Ω",
+                    "min": 25,
+                    "max": 100,
+                    "default": 50,
+                    "step": 1,
+                    "description": "Reference transmission-line impedance at the antenna feed port.",
+                    "interactive_slider": False,
+                },
+            ],
+            "summary_table": {
+                "caption": f"{topic_title}: Substrate Trade-Off Benchmarks at 2.45 GHz",
+                "headers": ["Substrate", "ε_r", "Height h (mm)", "Est. Q_t", "VSWR 2:1 FBW (%)", "Typical Gain (dBi)"],
+                "rows": [
+                    ["Thin FR-4", "4.4", "0.8 mm", "~65", "~1.1%", "4.5 dBi"],
+                    ["Standard FR-4", "4.4", "1.6 mm", "~33", "~2.1%", "5.5 dBi"],
+                    ["Rogers RO4003C", "3.55", "1.52 mm", "~29", "~2.5%", "6.5 dBi"],
+                    ["Rogers RT5880", "2.2", "3.17 mm", "~12", "~6.0%", "7.4 dBi"],
+                    ["Air/Foam Stacked", "1.1", "6.0 mm", "~6", "~12.0%", "8.5 dBi"],
+                ],
+            },
+            "hfss_lab_insights": {
+                "ansys_hfss_setup": [
+                    "Extend the Radiation or PML airbox at least λ_0/4 away from every radiating face and verify mesh convergence at f_0 with Max Delta S <= 0.01 before reading 10 dB Return Loss bandwidth.",
+                    "Always include substrate loss tangent tanδ and finite copper conductivity (σ = 5.8e7 S/m) so HFSS does not overestimate Q_t or hide efficiency drops.",
+                    "Use an inset feed or coaxial probe sweep in Optimetrics to center the impedance loop squarely around 50 Ω on the Smith chart, maximizing symmetric VSWR <= 2:1 bandwidth.",
+                ],
+                "hardware_vna_tips": [
+                    "Measure S11 on a 1-port SOL-calibrated VNA with the antenna suspended away from metal desks and hands, because nearby dielectrics detune narrowband high-Q patches immediately.",
+                    "Inspect the Smith chart resonance loop size: an over-coupled loop crossing slightly to the right of center often gives wider 10 dB Return Loss bandwidth than a critically matched tangent loop.",
+                    "Pair VNA S11 bandwidth tests with an anechoic gain sweep to ensure efficiency and realized gain (dBi) stay flat across the full matched band.",
+                ],
+                "debugging_checklist": [
+                    {
+                        "symptom": "Measured resonant frequency is 4–6% lower than HFSS simulation on FR-4",
+                        "likely_cause": "Batch-to-batch FR-4 ε_r variation (often 4.6–4.8 instead of 4.4) or etched patch oversize.",
+                        "fix": "Measure actual substrate ε_r with a ring resonator coupon and trim patch length L proportionally.",
+                    },
+                    {
+                        "symptom": "Probe-fed thick patch (> 3 mm) never reaches S11 < -10 dB on the Smith chart",
+                        "likely_cause": "Long coaxial feed pin introduces excess series inductance (+jωL_probe), shifting the loop into the upper inductive hemisphere.",
+                        "fix": "Add a series capacitive annular gap around the probe pad or switch to an L-probe / aperture-coupled feed.",
+                    },
+                    {
+                        "symptom": "S11 bandwidth looks wide (6%), yet measured realized gain is 3 dB below expectation",
+                        "likely_cause": "High substrate tanδ or thin oxidized copper artificially lowering Q_t via thermal dissipation.",
+                        "fix": "Switch from FR-4 (tanδ ≈ 0.02) to low-loss PTFE/hydrocarbon laminate (tanδ <= 0.0027).",
+                    },
+                ],
+            },
+            "motion_storyboard": {
+                "engine_type": "generic_rf_wave",
+                "render_mode": "canvas_2d",
+                "title": f"{topic_title} — Coupled E/H Field & Resonance Dynamics",
+                "subtitle": "Propagating electromagnetic wave, cavity dispersion, phasor rotation, and live bandwidth/wavelength telemetry",
+                "duration_sec": 2.0,
+                "fps": 50,
+                "total_frames": 100,
+                "visual_elements": [
+                    {
+                        "id": "e_wave",
+                        "label": "Electric Field E(z,t)",
+                        "color_hex": "#2563EB",
+                        "description": "Primary oscillating electric field wave governed by f_0 and substrate ε_r.",
+                    },
+                    {
+                        "id": "h_wave",
+                        "label": "Magnetic Field H(z,t)",
+                        "color_hex": "#DC2626",
+                        "description": "Coupled orthogonal magnetic field wave scaling with wave impedance η.",
+                    },
+                    {
+                        "id": "envelope",
+                        "label": "Resonant Envelope",
+                        "color_hex": "#059669",
+                        "description": "Field confinement envelope illustrating Q-factor and radiation coupling.",
+                    },
+                ],
+                "readout_metrics": [
+                    {"key": "frequency_ghz", "label": "Center Freq f_0", "unit": "GHz", "formula_note": "Resonant carrier frequency"},
+                    {"key": "lambda_g_mm", "label": "Guided λ_g", "unit": "mm", "formula_note": "c / (f_0 sqrt(ε_r))"},
+                    {"key": "fbw_pct", "label": "Est. Bandwidth", "unit": "%", "formula_note": "(VSWR - 1) / (Q_t sqrt(VSWR))"},
+                    {"key": "eta_ohm", "label": "Medium η", "unit": "Ω", "formula_note": "376.73 / sqrt(ε_r)"},
+                ],
+                "keyframe_timestamps": {
+                    "frame_start": {
+                        "filename": "frame_start.png",
+                        "t_norm": 0.0,
+                        "caption": f"Cycle start (ωt = 0): coupled E and H fields establish resonant phase along the {topic_title} structure.",
+                        "annotation": "ωt = 0° | Coupled E/H Field & Phasor Reference",
+                    },
+                    "frame_mid": {
+                        "filename": "frame_mid.png",
+                        "t_norm": 0.25,
+                        "caption": "Quarter-cycle (ωt = 90°): phase advances by λ_g/4 as stored electric energy exchanges with magnetic flux.",
+                        "annotation": "ωt = 90° | Quarter-Wave Phase Progression",
+                    },
+                    "frame_peak": {
+                        "filename": "frame_peak.png",
+                        "t_norm": 0.5,
+                        "caption": "Half-cycle (ωt = 180°): full polarity reversal highlighting guided wavelength λ_g and bandwidth scaling.",
+                        "annotation": "ωt = 180° | Peak Field Inversion & Telemetry",
+                    },
+                },
+                "beats": [
+                    {
+                        "t_start": 0.0,
+                        "t_end": 0.34,
+                        "narration": "Electromagnetic E and H waves propagate in phase at reduced dielectric velocity v_p = c / sqrt(ε_r).",
+                        "highlight": "Coupled E(z,t) and H(z,t) wave propagation",
+                    },
+                    {
+                        "t_start": 0.34,
+                        "t_end": 0.67,
+                        "narration": "Lower ε_r and greater substrate thickness h/λ_0 reduce cavity Q_t, directly expanding VSWR <= 2:1 bandwidth.",
+                        "highlight": "Permittivity and substrate height trade-off",
+                    },
+                    {
+                        "t_start": 0.67,
+                        "t_end": 1.0,
+                        "narration": "Live phasor rotation and telemetry connect guided wavelength λ_g, wave impedance, and Return Loss bandwidth.",
+                        "highlight": "Rotating phasor and RF telemetry readouts",
+                    },
+                ],
+            },
+            "cue_cards": [
+                {
+                    "id": "Q1",
+                    "question": "Write the exact relationship between fractional impedance bandwidth (FBW), total quality factor Q_t, and maximum VSWR.",
+                    "answer": "FBW = (VSWR - 1) / (Q_t * sqrt(VSWR)). For VSWR = 2:1, FBW = 0.707 / Q_t.",
+                    "tags": ["impedance_bandwidth", "quality_factor", "vswr"],
+                    "difficulty": "core",
+                },
+                {
+                    "id": "Q2",
+                    "question": "What are the two fastest substrate changes to widen a microstrip patch antenna's impedance bandwidth?",
+                    "answer": "Increase substrate thickness h (raising h/λ_0) and decrease substrate relative permittivity ε_r (e.g., switching from FR-4 ε_r = 4.4 to Rogers ε_r = 2.2 or foam).",
+                    "tags": ["microstrip_patch", "substrate", "bandwidth"],
+                    "difficulty": "core",
+                },
+                {
+                    "id": "Q3",
+                    "question": "Why does a lossy FR-4 substrate make S11 bandwidth look wider than on Rogers RT5880 of the same thickness, and what is the catch?",
+                    "answer": "High dielectric loss tanδ lowers Q_d and therefore total Q_t, widening the S11 < -10 dB notch, but the extra bandwidth comes from heat dissipation—severely cutting radiation efficiency and realized gain.",
+                    "tags": ["efficiency", "fr4", "loss_tangent"],
+                    "difficulty": "applied",
+                },
+                {
+                    "id": "Q4",
+                    "question": "What happens if a patch antenna substrate is made too thick (h > 0.05 λ_0) with a coaxial probe feed?",
+                    "answer": "Two issues occur: dielectric surface waves degrade efficiency/patterns, and the long coaxial probe pin adds large series inductance that prevents matching unless compensated.",
+                    "tags": ["surface_waves", "probe_inductance"],
+                    "difficulty": "applied",
+                },
+                {
+                    "id": "Q5",
+                    "question": "How can you double or triple a patch's impedance bandwidth without making the board unreasonably thick?",
+                    "answer": "Introduce a second tightly coupled resonance—such as cutting a U-slot in the patch, adding a stacked parasitic patch, or using an L-probe / aperture-coupled feed.",
+                    "tags": ["wideband_patch", "hfss"],
+                    "difficulty": "lab_debug",
+                },
+                {
+                    "id": "Q6",
+                    "question": "On a VNA Smith chart, why is a slightly over-coupled impedance loop sometimes preferred over a single point touching exact 50 Ω?",
+                    "answer": "Looping tightly around the VSWR = 2:1 circle center keeps |S11| < -10 dB across a wider continuous frequency span than a critically coupled trace that only dips below -10 dB briefly.",
+                    "tags": ["vna", "smith_chart", "lab_debug"],
+                    "difficulty": "lab_debug",
+                },
+            ],
+            "units_glossary": [
+                {"symbol": "GHz", "name": "Gigahertz", "convention": "Carrier resonant frequency unit (10^9 Hz)."},
+                {"symbol": "MHz", "name": "Megahertz", "convention": "Absolute impedance bandwidth unit Δf = f_H - f_L."},
+                {"symbol": "dB", "name": "Decibel", "convention": "Return Loss and S11 magnitude unit; always dB."},
+                {"symbol": "dBi", "name": "Decibels Isotropic", "convention": "Realized antenna gain referenced to an isotropic radiator."},
+                {"symbol": "λ", "name": "Wavelength", "convention": "Free-space or guided wavelength used to normalize substrate thickness h/λ."},
+                {"symbol": "Ω", "name": "Ohm", "convention": "Antenna feed port characteristic impedance (50 Ω)."},
+            ],
+        }
+
+    # General RF / Microwave / Telecom fallback synthesizer (covers filters, couplers, links, EM waves, etc.)
+    domain_cat = "rf_systems_general" if not is_filter_or_passive else "impedance_matching"
+    return {
+        "schema_version": "1.0.0",
+        "topic_title": topic_title,
+        "topic_slug": topic_slug,
+        "domain_category": domain_cat,
+        "difficulty_level": "graduate",
+        "keywords": [
+            topic_title.lower()[:36].strip(),
+            "electromagnetic propagation",
+            "S-parameters",
+            "phase velocity",
+            "wave impedance",
+            "RF engineering",
+        ],
+        "intuition": {
+            "summary_30s": (
+                f"{topic_title} operates in the distributed electromagnetic regime where physical dimensions "
+                "are a significant fraction of the guided wavelength λ = c / (f sqrt(ε_r)). Instead of lumped "
+                "voltages and currents, RF engineers analyze coupled E(z,t) and H(z,t) waves, phase delay βz, "
+                "attenuation α, and scattering parameters (S11, S21) referenced to 50 Ω ports to ensure low "
+                "insertion loss, clean phase linearity, and strong impedance matching across the target band."
+            ),
+            "physical_analogy": (
+                "Think of guiding ripples through a tuned acoustic channel: smooth impedance transitions let "
+                "sound flow forward with minimal echo (low |S11|, high |S21|), whereas abrupt steps or lossy "
+                "walls reflect energy back and dampen the signal before it reaches the output."
+            ),
+            "key_takeaways": [
+                "Once circuit dimensions exceed roughly λ/10, distributed wave propagation and phase constant β = 2π/λ must replace lumped assumptions.",
+                "Complex propagation constant γ = α + jβ captures both exponential amplitude decay (α in Np/m or dB/m) and spatial phase delay (β in rad/m).",
+                "Intrinsic wave impedance η = η_0 / sqrt(ε_r) fixes the E/H field ratio and sets boundary reflection strength at material interfaces.",
+                "Scattering parameters S11 (return loss) and S21 (insertion loss/gain) provide complete black-box characterization on a 50 Ω VNA.",
+            ],
+            "common_misconceptions": [
+                {
+                    "misconception": "A 3 dB drop in S21 means the signal voltage has dropped by half.",
+                    "correction": (
+                        "3 dB corresponds to half the POWER (50% power, 0.707 voltage ratio); half the voltage "
+                        "amplitude corresponds to a 6.02 dB power drop."
+                    ),
+                },
+                {
+                    "misconception": "Signal speed in a PCB dielectric equals the free-space speed of light c.",
+                    "correction": (
+                        "Dielectric polarization slows phase velocity to v_p = c / sqrt(ε_eff)—roughly 0.48 c on "
+                        "FR-4 (ε_r = 4.4) and 0.67 c on Rogers RT/duroid 5880 (ε_r = 2.2)."
+                    ),
+                },
+            ],
+        },
+        "equations": [
+            {
+                "id": "eq1",
+                "step_number": 1,
+                "title": "Lossy Time-Harmonic Wave Propagation",
+                "latex": r"E(z, t) = E_0 e^{-\alpha z} \cos(\omega t - \beta z), \quad H(z, t) = \frac{E_0}{\eta} e^{-\alpha z} \cos(\omega t - \beta z)",
+                "derivation_notes": (
+                    "Solving Maxwell's curl equations in a homogeneous medium with permittivity ε_r and loss "
+                    "attenuation α gives coupled orthogonal E and H waves propagating along +z at phase velocity "
+                    "v_p = ω / β."
+                ),
+                "variables": [
+                    {"symbol": "E(z,t)", "meaning": "Instantaneous electric field amplitude", "unit": "V/m"},
+                    {"symbol": "H(z,t)", "meaning": "Instantaneous magnetic field amplitude", "unit": "A/m"},
+                    {"symbol": "α", "meaning": "Attenuation constant", "unit": "Np/m"},
+                    {"symbol": "β", "meaning": "Phase constant (2π / λ)", "unit": "rad/m"},
+                    {"symbol": "η", "meaning": "Medium intrinsic wave impedance", "unit": "Ω"},
+                ],
+                "typical_value_example": (
+                    "At f = 2.4 GHz in ε_r = 2.2, λ = 84.22 mm, β = 74.60 rad/m, and η = 376.73 / sqrt(2.2) = 254.0 Ω."
+                ),
+            },
+            {
+                "id": "eq2",
+                "step_number": 2,
+                "title": "Guided Wavelength and Phase Velocity",
+                "latex": r"v_p = \frac{c}{\sqrt{\varepsilon_r}}, \quad \lambda = \frac{v_p}{f} = \frac{c}{f \sqrt{\varepsilon_r}}",
+                "derivation_notes": (
+                    "Higher relative permittivity shortens physical wavelength by 1/sqrt(ε_r), enabling compact "
+                    "distributed microwave circuits while simultaneously tightening mechanical fabrication tolerances."
+                ),
+                "variables": [
+                    {"symbol": "v_p", "meaning": "Electromagnetic phase velocity", "unit": "m/s"},
+                    {"symbol": "λ", "meaning": "Guided wavelength", "unit": "m"},
+                    {"symbol": "f", "meaning": "RF operating frequency", "unit": "Hz"},
+                    {"symbol": "ε_r", "meaning": "Effective relative permittivity", "unit": "dimensionless"},
+                ],
+                "typical_value_example": (
+                    "At 2.4 GHz on ε_r = 2.2, v_p = 2.021e8 m/s (0.674 c) and λ = 84.22 mm (quarter-wave = 21.05 mm)."
+                ),
+            },
+            {
+                "id": "eq3",
+                "step_number": 3,
+                "title": "Two-Port Insertion Loss and Return Loss in dB",
+                "latex": r"\mathrm{IL}_{\mathrm{dB}} = -20 \log_{10} |S_{21}|, \quad \mathrm{RL}_{\mathrm{dB}} = -20 \log_{10} |S_{11}|",
+                "derivation_notes": (
+                    "In 50 Ω RF systems, Insertion Loss quantifies throughput attenuation from Port 1 to Port 2 "
+                    "while Return Loss quantifies reflected echo suppression at Port 1."
+                ),
+                "variables": [
+                    {"symbol": "IL_dB", "meaning": "Insertion Loss in decibels", "unit": "dB"},
+                    {"symbol": "RL_dB", "meaning": "Return Loss in decibels", "unit": "dB"},
+                    {"symbol": "S_21", "meaning": "Forward transmission scattering parameter", "unit": "dimensionless"},
+                    {"symbol": "S_11", "meaning": "Input reflection scattering parameter", "unit": "dimensionless"},
+                ],
+                "typical_value_example": (
+                    "A low-loss microwave network with |S21| = 0.891 and |S11| = 0.100 exhibits IL = 1.00 dB and RL = 20.0 dB."
+                ),
+            },
+            {
+                "id": "eq4",
+                "step_number": 4,
+                "title": "Attenuation Rate Conversion (Np/m to dB/m)",
+                "latex": r"\alpha_{\mathrm{dB}} = 20 \log_{10}(e) \, \alpha \approx 8.686 \, \alpha",
+                "derivation_notes": (
+                    "Converting exponential decay e^{-αz} into decibels per meter makes cascade link budgets "
+                    "purely additive across cables, traces, filters, and connectors."
+                ),
+                "variables": [
+                    {"symbol": "α_dB", "meaning": "Attenuation constant in dB per meter", "unit": "dB/m"},
+                    {"symbol": "α", "meaning": "Attenuation constant in Nepers per meter", "unit": "Np/m"},
+                ],
+                "typical_value_example": (
+                    "An attenuation rate α = 0.25 Np/m equals 2.17 dB/m, yielding 0.43 dB loss over a 20 cm trace."
+                ),
+            },
+        ],
+        "physical_parameters": [
+            {
+                "name": "frequency_ghz",
+                "label": "Operating Frequency",
+                "symbol": "f",
+                "unit": "GHz",
+                "min": 0.5,
+                "max": 12.0,
+                "default": 2.4,
+                "step": 0.1,
+                "description": "RF signal frequency governing wavelength λ and phase constant β.",
+                "interactive_slider": True,
+            },
+            {
+                "name": "eps_r",
+                "label": "Effective Permittivity",
+                "symbol": "ε_r",
+                "unit": "dimensionless",
+                "min": 1.0,
+                "max": 10.2,
+                "default": 2.2,
+                "step": 0.1,
+                "description": "Relative permittivity controlling wave speed v_p and intrinsic impedance η.",
+                "interactive_slider": True,
+            },
+            {
+                "name": "attenuation_db_m",
+                "label": "Attenuation Rate",
+                "symbol": "α_dB",
+                "unit": "dB/m",
+                "min": 0.0,
+                "max": 12.0,
+                "default": 2.0,
+                "step": 0.2,
+                "description": "Propagation loss in dB/m damping wave amplitude along z.",
+                "interactive_slider": True,
+            },
+            {
+                "name": "z0_ohm",
+                "label": "System Impedance",
+                "symbol": "Z_0",
+                "unit": "Ω",
+                "min": 25,
+                "max": 100,
+                "default": 50,
+                "step": 1,
+                "description": "Reference port impedance for S-parameter characterization.",
+                "interactive_slider": False,
+            },
+        ],
+        "summary_table": {
+            "caption": f"{topic_title}: Key RF Propagation Benchmarks at 2.4 GHz",
+            "headers": ["Dielectric", "ε_r", "Phase Speed v_p / c", "Guided λ (mm)", "Quarter-Wave λ/4 (mm)", "Intrinsic η (Ω)"],
+            "rows": [
+                ["Air / Vacuum", "1.0", "1.000", "124.9 mm", "31.2 mm", "376.7 Ω"],
+                ["Rogers RT5880", "2.2", "0.674", "84.2 mm", "21.1 mm", "254.0 Ω"],
+                ["Rogers RO4003C", "3.55", "0.531", "66.3 mm", "16.6 mm", "199.9 Ω"],
+                ["Standard FR-4", "4.4", "0.477", "59.6 mm", "14.9 mm", "179.6 Ω"],
+                ["Alumina Ceramic", "9.8", "0.319", "39.9 mm", "10.0 mm", "120.3 Ω"],
+            ],
+        },
+        "hfss_lab_insights": {
+            "ansys_hfss_setup": [
+                "Confirm Wave Port or Lumped Port reference impedance matches 50 Ω and de-embed feed launch extensions before comparing S11/S21 against analytical models.",
+                "Include finite metal conductivity (plus surface roughness Groisse/Huray model above 10 GHz) and substrate tanδ for realistic insertion loss predictions.",
+                "Verify passivity (|S11|^2 + |S21|^2 <= 1) and adaptive convergence (Max Delta S <= 0.01 over 2+ passes) before finalizing sweeps.",
+            ],
+            "hardware_vna_tips": [
+                "Run a full 2-port SOLT or TRL calibration at the exact test-fixture reference plane using calibrated torque wrenches.",
+                "Verify IF bandwidth (1 kHz or lower) and port power (-10 dBm to 0 dBm) so noise floor stays well below -80 dB without saturating active stages.",
+                "Use VNA Time-Domain mode to pinpoint which physical connector, via, or stub causes unexpected reflections.",
+            ],
+            "debugging_checklist": [
+                {
+                    "symptom": "Measured insertion loss is higher than simulated S21 across the band",
+                    "likely_cause": "Copper foil surface roughness, solder-mask dielectric loss, or underestimated connector launch loss.",
+                    "fix": "Add Huray roughness and solder-mask layer to the HFSS stackup and measure a thru-line coupon to de-embed SMA launches.",
+                },
+                {
+                    "symptom": "S11 shows unexpected resonance dips outside the intended passband",
+                    "likely_cause": "Unintended ground-plane cavity or enclosure box modes excited by loose via stitching.",
+                    "fix": "Add ground-stitching vias spaced <= λ_g / 10 along RF traces and check enclosure cutoff frequencies.",
+                },
+                {
+                    "symptom": "Phase response deviates linearly from simulation with frequency",
+                    "likely_cause": "Effective substrate ε_r differs slightly from datasheet nominal value.",
+                    "fix": "Extract true ε_eff from a reference transmission line's unwrapped ∠S21 slope and update the design model.",
+                },
+            ],
+        },
+        "motion_storyboard": {
+            "engine_type": "generic_rf_wave",
+            "render_mode": "canvas_2d",
+            "title": f"{topic_title} — Electromagnetic Wave & Phasor Dynamics",
+            "subtitle": "Coupled E(z,t) and H(z,t) traveling waves, attenuation envelope, and rotating RF phasor",
+            "duration_sec": 2.0,
+            "fps": 50,
+            "total_frames": 100,
+            "visual_elements": [
+                {
+                    "id": "e_wave",
+                    "label": "Electric Field E(z,t)",
+                    "color_hex": "#2563EB",
+                    "description": "Primary traveling electric field damped by α_dB along z.",
+                },
+                {
+                    "id": "h_wave",
+                    "label": "Magnetic Field H(z,t)",
+                    "color_hex": "#DC2626",
+                    "description": "In-phase orthogonal magnetic field scaled by intrinsic impedance η.",
+                },
+                {
+                    "id": "atten_env",
+                    "label": "Attenuation Envelope",
+                    "color_hex": "#059669",
+                    "description": "Exponential decay envelope exp(-αz) bounding wave amplitude over distance.",
+                },
+            ],
+            "readout_metrics": [
+                {"key": "frequency_ghz", "label": "Frequency f", "unit": "GHz", "formula_note": "RF carrier frequency"},
+                {"key": "lambda_g_mm", "label": "Guided λ", "unit": "mm", "formula_note": "c / (f sqrt(ε_r))"},
+                {"key": "vp_over_c", "label": "Speed v_p / c", "unit": "dimensionless", "formula_note": "1 / sqrt(ε_r)"},
+                {"key": "eta_ohm", "label": "Impedance η", "unit": "Ω", "formula_note": "376.73 / sqrt(ε_r)"},
+            ],
+            "keyframe_timestamps": {
+                "frame_start": {
+                    "filename": "frame_start.png",
+                    "t_norm": 0.0,
+                    "caption": f"Cycle start (ωt = 0): coupled E and H waves launch into the medium at speed v_p = c / sqrt(ε_r).",
+                    "annotation": "ωt = 0° | Coupled E & H Wave Launch",
+                },
+                "frame_mid": {
+                    "filename": "frame_mid.png",
+                    "t_norm": 0.25,
+                    "caption": "Quarter-cycle (ωt = 90°): crests translate forward by λ/4 while exponential envelope exp(-αz) bounds peak amplitude.",
+                    "annotation": "ωt = 90° | λ/4 Forward Phase Translation",
+                },
+                "frame_peak": {
+                    "filename": "frame_peak.png",
+                    "t_norm": 0.5,
+                    "caption": "Half-cycle (ωt = 180°): inverted waveform highlights guided wavelength λ and intrinsic impedance telemetry.",
+                    "annotation": "ωt = 180° | Full Wavelength & Attenuation Profile",
+                },
+            },
+            "beats": [
+                {
+                    "t_start": 0.0,
+                    "t_end": 0.34,
+                    "narration": "Electric and magnetic waves travel together at phase speed v_p = c / sqrt(ε_r) with fixed ratio E/H = η.",
+                    "highlight": "Coupled E and H wave propagation",
+                },
+                {
+                    "t_start": 0.34,
+                    "t_end": 0.67,
+                    "narration": "Increasing permittivity ε_r compresses guided wavelength λ and lowers wave impedance η.",
+                    "highlight": "Dielectric wavelength compression",
+                },
+                {
+                    "t_start": 0.67,
+                    "t_end": 1.0,
+                    "narration": "Attenuation α_dB damps wave peaks exponentially along distance while the phasor tracks instantaneous phase.",
+                    "highlight": "Attenuation envelope and rotating phasor",
+                },
+            ],
+        },
+        "cue_cards": [
+            {
+                "id": "Q1",
+                "question": "How does substrate relative permittivity ε_r affect guided wavelength λ and phase velocity v_p?",
+                "answer": "Both scale inversely with sqrt(ε_r): v_p = c / sqrt(ε_r) and λ = λ_0 / sqrt(ε_r).",
+                "tags": ["wavelength", "permittivity"],
+                "difficulty": "core",
+            },
+            {
+                "id": "Q2",
+                "question": "How do you convert attenuation α in Np/m to α_dB in dB/m?",
+                "answer": "Multiply by 20 log10(e) ≈ 8.686, so α_dB = 8.686 α.",
+                "tags": ["attenuation", "decibels"],
+                "difficulty": "core",
+            },
+            {
+                "id": "Q3",
+                "question": "What power ratio corresponds to 3 dB, 10 dB, and 20 dB?",
+                "answer": "3 dB ≈ 2x (half power for -3 dB), 10 dB = 10x (10% power for -10 dB), and 20 dB = 100x (1% power for -20 dB).",
+                "tags": ["decibels", "rf_fundamentals"],
+                "difficulty": "core",
+            },
+            {
+                "id": "Q4",
+                "question": "Why are S-parameters preferred over Z- or Y-parameters at microwave frequencies?",
+                "answer": "Open and short circuits are hard to realize cleanly at GHz frequencies and can make active devices oscillate; S-parameters use broadband 50 Ω matched terminations.",
+                "tags": ["s_parameters", "microwave"],
+                "difficulty": "applied",
+            },
+            {
+                "id": "Q5",
+                "question": "What is the passivity check for a lossless or lossy 2-port passive RF network in HFSS?",
+                "answer": "|S11|^2 + |S21|^2 <= 1 across all frequencies (strictly equal to 1 only if completely lossless and non-radiating).",
+                "tags": ["hfss", "passivity", "lab_debug"],
+                "difficulty": "lab_debug",
+            },
+            {
+                "id": "Q6",
+                "question": "How can you separate SMA connector launch reflections from DUT reflections during a VNA test?",
+                "answer": "Use a thru-line calibration coupon (TRL/de-embedding) or VNA Time-Domain Reflectometry / Time Gating to isolate the launch plane.",
+                "tags": ["vna", "tdr", "lab_debug"],
+                "difficulty": "lab_debug",
+            },
+        ],
+        "units_glossary": [
+            {"symbol": "GHz", "name": "Gigahertz", "convention": "10^9 Hz RF carrier frequency unit."},
+            {"symbol": "dB", "name": "Decibel", "convention": "Logarithmic power/S-parameter ratio; always dB."},
+            {"symbol": "Ω", "name": "Ohm", "convention": "Characteristic and intrinsic wave impedance unit (e.g., 50 Ω, 376.73 Ω)."},
+            {"symbol": "λ", "name": "Wavelength", "convention": "Spatial period of the RF wave in m or mm."},
+            {"symbol": "rad/m", "name": "Radians per Meter", "convention": "Unit of phase constant β = 2π / λ."},
+            {"symbol": "dB/m", "name": "Decibels per Meter", "convention": "Distributed transmission attenuation rate α_dB."},
+        ],
+    }
+
+
+PRESET_BUILDERS = {
+    "standing_wave_tline": _build_standing_wave_tline,
+    "waveguide_te10": _build_waveguide_te10,
+    "smith_stub_matching": _build_smith_stub_matching,
+    "phased_array_steering": _build_phased_array_steering,
+    "mimo_dgs_isolation": _build_mimo_dgs_isolation,
+    "gpr_monocycle_pulse": _build_gpr_monocycle_pulse,
+    "generic_rf_wave": _build_generic_rf_wave,
+}
+
+
+def build_concept_for_topic(topic: str, topic_slug: str) -> dict[str, Any]:
+    """Select the matching canonical preset or generic RF synthesizer and build the concept dict."""
+    cleaned_title = re.sub(r"\s+", " ", topic.strip())
+    if len(cleaned_title) < 5:
+        cleaned_title = f"RF Concept: {cleaned_title}"
+    engine_type = classify_topic(cleaned_title)
+    builder = PRESET_BUILDERS[engine_type]
+    return builder(cleaned_title, topic_slug)

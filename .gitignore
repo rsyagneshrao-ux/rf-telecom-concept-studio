@@ -1,0 +1,13 @@
+# Secrets and local environment overrides
+.env
+.env.local
+.env.*.local
+
+# Generated bundles, Touchstone analyses, and Pro Skill runs
+outputs/
+
+# Python caches and virtual environments
+__pycache__/
+*.py[cod]
+.venv/
+venv/

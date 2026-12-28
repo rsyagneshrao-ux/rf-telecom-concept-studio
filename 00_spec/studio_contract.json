@@ -1,0 +1,262 @@
+{
+  "contract_version": "2.0.0",
+  "project_root": "C:\\Users\\yagne\\.gemini\\antigravity\\scratch\\rf_telecom_agent",
+  "python_executable": "C:\\Users\\yagne\\AppData\\Local\\Python\\pythoncore-3.14-64\\python.exe",
+  "invariants": {
+    "zero_cdn_in_static": true,
+    "no_auto_export_on_chat": true,
+    "digit_prefixed_imports_use_importlib": true,
+    "matplotlib_lock_required": true,
+    "no_browser_checks_in_swarm_workers": true
+  },
+  "env_vars": {
+    "GEMINI_API_KEY": "Primary Gemini API key (google-genai SDK, Thinking Mode + Search Grounding)",
+    "GEMINI_MODEL": "Optional override (default: gemini-2.5-pro, fallback: gemini-2.5-flash)",
+    "GROQ_API_KEY": "Optional free fast cue fallback (OpenAI-compatible Groq endpoint)",
+    "GROQ_MODEL": "Optional override (default: llama-3.3-70b-versatile)",
+    "OPENROUTER_API_KEY": "Optional free reasoning fallback (OpenRouter endpoint)",
+    "OPENROUTER_MODEL": "Optional override (default: google/gemini-2.0-flash-exp:free)",
+    "SUPABASE_URL": "Optional free Supabase project URL for cloud storage",
+    "SUPABASE_KEY": "Optional Supabase anon/service key",
+    "SUPABASE_BUCKET": "Optional bucket name (default: rf-studio-bundles)",
+    "DEV_MODE": "true enables local Dev Tier Switcher and defaults active tier to rf_pro",
+    "STUDENT_PLUS_PRICE_INR": "Editable Student Plus quarterly price in INR (default: 49, range 30-50)",
+    "FREE_DAILY_LIMIT": "Daily Deep Research / chat quota on Free tier without BYOK (default: 5)",
+    "RAZORPAY_KEY_ID": "Optional Razorpay checkout placeholder key",
+    "RAZORPAY_WEBHOOK_SECRET": "Optional Razorpay webhook HMAC secret placeholder"
+  },
+  "tiers": {
+    "free": {
+      "id": "free",
+      "name": "Free",
+      "price_inr": 0,
+      "billing_period": "forever",
+      "daily_deep_limit": 5,
+      "features": {
+        "fast_chat": true,
+        "deep_research_limited": true,
+        "deep_research_unlimited": false,
+        "motion_60fps": true,
+        "byok": true,
+        "touchstone_analyzer": false,
+        "exports": false,
+        "cloud_storage": false,
+        "pro_skills": false
+      }
+    },
+    "student_plus": {
+      "id": "student_plus",
+      "name": "Student Plus",
+      "price_inr_default": 49,
+      "price_inr_range": [30, 50],
+      "billing_period": "3 months",
+      "features": {
+        "fast_chat": true,
+        "deep_research_limited": true,
+        "deep_research_unlimited": true,
+        "motion_60fps": true,
+        "byok": true,
+        "touchstone_analyzer": true,
+        "exports": true,
+        "cloud_storage": true,
+        "pro_skills": false
+      }
+    },
+    "rf_pro": {
+      "id": "rf_pro",
+      "name": "RF Pro & Automation",
+      "price_inr": 100,
+      "billing_period": "3 months",
+      "features": {
+        "fast_chat": true,
+        "deep_research_limited": true,
+        "deep_research_unlimited": true,
+        "motion_60fps": true,
+        "byok": true,
+        "touchstone_analyzer": true,
+        "exports": true,
+        "cloud_storage": true,
+        "pro_skills": true
+      }
+    }
+  },
+  "modules": {
+    "01_explainer.model_router": {
+      "functions": {
+        "get_provider_status(byok_keys=None)": {
+          "returns": {
+            "active_provider": "gemini | groq | openrouter | offline",
+            "configured": "bool",
+            "has_api_key": "bool",
+            "sdk_installed": "bool",
+            "model": "str",
+            "providers": {
+              "gemini": "bool",
+              "groq": "bool",
+              "openrouter": "bool"
+            },
+            "env_path": "str",
+            "example_path": "str"
+          }
+        },
+        "route_chat(message, *, mode='fast', concept=None, history=None, is_followup=False, byok_keys=None, extra_context='')": {
+          "modes": ["fast", "deep_research", "pro_skills"],
+          "returns": {
+            "mode": "gemini_thinking | groq_fast | openrouter_reasoning | offline_fallback",
+            "provider": "gemini | groq | openrouter | offline",
+            "model": "str",
+            "thinking_summary": "str",
+            "answer_markdown": "str",
+            "citations": [{"title": "str", "url": "str"}],
+            "error": "str | None"
+          }
+        },
+        "detect_requested_exports(message)": {
+          "returns": "list[str] subset of ['pdf', 'docx', 'video', 'gif', 'csv']"
+        },
+        "is_export_only_request(message, formats)": {
+          "returns": "bool"
+        }
+      }
+    },
+    "06_storage.cloud_store": {
+      "class": "StudioStorage(local_root: Path)",
+      "methods": {
+        "get_status()": {"backend": "supabase | local", "configured": "bool", "bucket": "str", "local_root": "str"},
+        "save_json(slug, filename, data)": "Path",
+        "load_json(slug, filename)": "Any | None",
+        "sync_file(slug, file_path, content_type='application/octet-stream')": {"local_path": "str", "remote_url": "str | None", "synced": "bool"},
+        "list_saved_slugs()": "list[str]"
+      }
+    },
+    "07_rf_analyzer": {
+      "samples_dir": "07_rf_analyzer/samples",
+      "sample_files": ["patch_2p4ghz_mismatched.s1p", "mimo_3p5ghz_2port.s2p"],
+      "touchstone_parser": {
+        "parse_touchstone(text, filename='upload.s1p')": {
+          "returns": {
+            "filename": "str",
+            "n_ports": "1 | 2",
+            "z0_ohm": "float",
+            "freq_unit": "Hz | kHz | MHz | GHz",
+            "fmt": "RI | MA | DB",
+            "freqs_ghz": "list[float]",
+            "s11": "list[complex]",
+            "s21": "list[complex] | None",
+            "s12": "list[complex] | None",
+            "s22": "list[complex] | None"
+          }
+        },
+        "load_sample_touchstone(sample_name)": "(filename, raw_text)",
+        "list_samples()": "[{id, filename, label, description, n_ports}]"
+      },
+      "lmatch_solver": {
+        "analyze_touchstone(text, filename='upload.s1p')": {
+          "returns": {
+            "analysis_id": "str",
+            "filename": "str",
+            "n_ports": "1 | 2",
+            "z0_ohm": "float",
+            "kpis": {
+              "f0_ghz": "float",
+              "min_s11_db": "float",
+              "vswr_at_f0": "float",
+              "bw_10db_mhz": "float",
+              "bw_10db_pct": "float",
+              "z_in_real_ohm": "float",
+              "z_in_imag_ohm": "float",
+              "gamma_real": "float",
+              "gamma_imag": "float",
+              "min_s21_db": "float | None",
+              "isolation_at_f0_db": "float | None",
+              "ecc_at_f0": "float | None"
+            },
+            "l_match": {
+              "needed": "bool",
+              "topology": "str",
+              "topology_code": "str",
+              "series_component": {"type": "L | C", "value": "float", "unit": "nH | pF"},
+              "shunt_component": {"type": "C | L", "value": "float", "unit": "pF | nH"},
+              "l_nh": "float",
+              "c_pf": "float",
+              "q_factor": "float",
+              "matched_s11_db_at_f0": "float",
+              "matched_vswr_at_f0": "float",
+              "smith_trajectory": [{"re": "float", "im": "float", "label": "str"}],
+              "matched_s11_db_sweep": "list[float]"
+            },
+            "sweeps": {
+              "freqs_ghz": "list[float]",
+              "s11_db": "list[float]",
+              "vswr": "list[float]",
+              "s21_db": "list[float] | None",
+              "smith_raw": [{"f_ghz": "float", "re": "float", "im": "float", "z_re": "float", "z_im": "float", "s11_db": "float", "vswr": "float"}]
+            },
+            "matching_advice": "list[str]",
+            "summary_markdown": "str"
+          }
+        }
+      },
+      "report_pdf": {
+        "build_touchstone_pdf_report(analysis, output_path)": "Path"
+      }
+    },
+    "08_skills": {
+      "skill_registry": {
+        "list_skills()": "[{id, name, category, tier_required, description, downloadable_ext}]",
+        "get_skill(skill_id)": "BaseRFSkill | None",
+        "match_skill(query)": "'hfss_pyaedt' | 'deep_research'",
+        "run_skill(skill_id, query, params=None)": {
+          "returns": {
+            "skill_id": "str",
+            "skill_name": "str",
+            "title": "str",
+            "thinking_summary": "str",
+            "markdown": "str",
+            "artifact_filename": "str | None",
+            "artifact_content": "str | None",
+            "artifact_media_type": "str | None",
+            "parameters": "dict",
+            "checklist": "list[str]"
+          }
+        }
+      },
+      "builtin_skills": ["hfss_pyaedt", "deep_research"]
+    }
+  },
+  "rest_api": {
+    "headers": {
+      "X-Gemini-Key": "Optional BYOK Gemini API key",
+      "X-Groq-Key": "Optional BYOK Groq API key",
+      "X-OpenRouter-Key": "Optional BYOK OpenRouter API key",
+      "X-Studio-Tier": "Optional tier override when DEV_MODE=true ('free' | 'student_plus' | 'rf_pro')"
+    },
+    "endpoints": [
+      "GET /",
+      "GET /favicon.ico",
+      "GET /api/health",
+      "GET /api/status",
+      "GET /api/plans",
+      "POST /api/dev/tier",
+      "POST /api/billing/checkout",
+      "POST /api/billing/webhook/razorpay",
+      "GET /api/topics",
+      "GET /api/topic/{slug}",
+      "POST /api/generate",
+      "POST /api/chat",
+      "POST /api/export/{slug}/{fmt}",
+      "GET /api/download/{slug}/{fmt}",
+      "GET /api/motion/{slug}",
+      "GET /api/equation/{slug}/{eq_id}.png",
+      "GET /api/keyframe/{slug}/{name}",
+      "GET /api/rf/samples",
+      "GET /api/rf/sample/{sample_name}",
+      "POST /api/rf/analyze",
+      "POST /api/rf/report/{analysis_id}/pdf",
+      "GET /api/rf/report/{analysis_id}/download",
+      "GET /api/skills",
+      "POST /api/skills/run",
+      "GET /api/skills/download/{run_id}"
+    ]
+  }
+}

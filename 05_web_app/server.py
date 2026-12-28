@@ -1,0 +1,1556 @@
+"""FastAPI web dashboard backend for the RF & Telecom Concept Studio.
+
+Key capabilities:
+- Fast Chat First: ``POST /api/chat`` and ``POST /api/generate`` create ONLY
+  ``concept.json``, ``motion_interactive.html``, and ``chat_history.json`` by default —
+  never building PDF, DOCX, video, GIF, or Anki CSV unless explicitly requested.
+- Multi-Provider Free AI Router & BYOK: Delegates reasoning to ``01_explainer/model_router.py``
+  (Gemini Thinking + Google Search Grounding, Groq fast fallback, OpenRouter fallback, or
+  transparent offline synthesis), honoring optional ``X-Gemini-Key``, ``X-Groq-Key``, and
+  ``X-OpenRouter-Key`` headers without ever logging or persisting user keys.
+- Tiered Access & Rate Limiting: Quarterly INR plans (Free ₹0, Student Plus ₹49, RF Pro ₹100)
+  with ``DEV_MODE`` tier switching, IP/session daily quota on Free without BYOK, and
+  Razorpay/UPI checkout & webhook placeholders.
+- Touchstone (.s1p/.s2p) Analyzer & Pro Skills (PyAEDT / Deep Research): Wired cleanly via
+  ``importlib.import_module`` with graceful handling for parallel sibling modules.
+"""
+
+from __future__ import annotations
+
+import asyncio
+import email.parser
+import email.policy
+import importlib
+import json
+import os
+import re
+import sys
+import threading
+import uuid
+from datetime import datetime, timezone
+from functools import lru_cache
+from pathlib import Path
+from typing import Any
+
+from fastapi import FastAPI, HTTPException, Query, Request
+from fastapi.responses import FileResponse, JSONResponse, Response
+from fastapi.staticfiles import StaticFiles
+from pydantic import BaseModel, Field
+
+from . import plans
+from .rate_limiter import rate_limiter
+
+WEB_APP_DIR = Path(__file__).resolve().parent
+PROJECT_ROOT = WEB_APP_DIR.parent
+STATIC_DIR = WEB_APP_DIR / "static"
+OUTPUTS_DIR = PROJECT_ROOT / "outputs"
+RF_ANALYSES_DIR = OUTPUTS_DIR / "_rf_analyses"
+SKILL_RUNS_DIR = OUTPUTS_DIR / "_skill_runs"
+
+STATIC_DIR.mkdir(parents=True, exist_ok=True)
+OUTPUTS_DIR.mkdir(parents=True, exist_ok=True)
+RF_ANALYSES_DIR.mkdir(parents=True, exist_ok=True)
+SKILL_RUNS_DIR.mkdir(parents=True, exist_ok=True)
+
+if str(PROJECT_ROOT) not in sys.path:
+    sys.path.insert(0, str(PROJECT_ROOT))
+
+
+def _load_env_file() -> None:
+    """Load <project_root>/.env into os.environ via python-dotenv or stdlib fallback."""
+    env_path = PROJECT_ROOT / ".env"
+    if not env_path.is_file():
+        return
+    try:
+        dotenv_mod = importlib.import_module("dotenv")
+        dotenv_mod.load_dotenv(dotenv_path=env_path, override=False)
+        return
+    except Exception:
+        pass
+
+    try:
+        for raw_line in env_path.read_text(encoding="utf-8").splitlines():
+            line = raw_line.strip()
+            if not line or line.startswith("#") or "=" not in line:
+                continue
+            key, val = line.split("=", 1)
+            key = key.strip()
+            val = val.strip().strip('"').strip("'")
+            if key and key not in os.environ:
+                os.environ[key] = val
+    except Exception:
+        pass
+
+
+_load_env_file()
+
+schema_utils = importlib.import_module("00_spec.schema_utils")
+explainer = importlib.import_module("01_explainer.explainer")
+gemini_engine = importlib.import_module("01_explainer.gemini_engine")
+html_generator = importlib.import_module("02_motion.html_generator")
+plot_renderer = importlib.import_module("02_motion.plot_renderer")
+artifact_builder = importlib.import_module("03_artifacts.artifact_builder")
+math_renderer = importlib.import_module("03_artifacts.math_renderer")
+
+_OPTIONAL_MODULES: dict[str, Any] = {}
+
+
+def _optional_import(module_name: str) -> Any | None:
+    """Safely import a sibling module, retrying if not yet created during parallel builds."""
+    cached = _OPTIONAL_MODULES.get(module_name)
+    if cached is not None:
+        return cached
+    try:
+        importlib.invalidate_caches()
+        mod = importlib.import_module(module_name)
+        _OPTIONAL_MODULES[module_name] = mod
+        return mod
+    except Exception:
+        return None
+
+
+def _require_optional(module_name: str, friendly_label: str) -> Any:
+    mod = _optional_import(module_name)
+    if mod is None:
+        raise HTTPException(
+            status_code=503,
+            detail=f"{friendly_label} ({module_name}) is currently unavailable or initializing.",
+        )
+    return mod
+
+
+# Matplotlib is not thread-safe; serialize equation renders and export builds.
+_RENDER_LOCK = threading.Lock()
+_ANALYSIS_LOCK = threading.Lock()
+_RF_ANALYSES: dict[str, dict[str, Any]] = {}
+_SKILL_RUNS: dict[str, dict[str, Any]] = {}
+
+_SLUG_RE = re.compile(r"^[a-z0-9]+(?:_[a-z0-9]+)*$")
+_EQ_ID_RE = re.compile(r"^eq[0-9]+$")
+_ID_RE = re.compile(r"^[a-zA-Z0-9_-]{4,64}$")
+
+ALLOWED_KEYFRAMES = frozenset({"frame_start.png", "frame_mid.png", "frame_peak.png"})
+
+RF_PRESETS: tuple[dict[str, str], ...] = (
+    {
+        "label": "TE10 Waveguide",
+        "query": "TE10 rectangular waveguide mode",
+        "engine_type": "waveguide_te10",
+    },
+    {
+        "label": "Smith Chart Stub Matching",
+        "query": "Smith chart stub matching",
+        "engine_type": "smith_stub_matching",
+    },
+    {
+        "label": "5G MIMO DGS Isolation",
+        "query": "5G MIMO DGS isolation",
+        "engine_type": "mimo_dgs_isolation",
+    },
+    {
+        "label": "Phased Array Beam Steering",
+        "query": "Phased array beam steering",
+        "engine_type": "phased_array_steering",
+    },
+    {
+        "label": "GPR Gaussian Monocycle",
+        "query": "GPR Gaussian monocycle pulse",
+        "engine_type": "gpr_monocycle_pulse",
+    },
+)
+
+DOWNLOAD_FORMATS: dict[str, tuple[str, str, str]] = {
+    "pdf": ("study_guide.pdf", "application/pdf", "PDF"),
+    "docx": (
+        "study_guide.docx",
+        "application/vnd.openxmlformats-officedocument.wordprocessingml.document",
+        "DOCX",
+    ),
+    "video": ("motion_clip.mp4", "video/mp4", "60fps Video"),
+    "gif": ("motion_clip.gif", "image/gif", "GIF"),
+    "md": ("explanation.md", "text/markdown; charset=utf-8", "MD"),
+    "csv": ("cue_cards.csv", "text/csv; charset=utf-8", "Anki CSV"),
+}
+
+DOWNLOAD_ALIASES: dict[str, str] = {
+    "anki": "csv",
+    "anki_csv": "csv",
+    "word": "docx",
+    "markdown": "md",
+    "mp4": "video",
+}
+
+EXPORTABLE_FORMATS = frozenset({"pdf", "docx", "video", "gif", "csv", "md"})
+
+
+class GenerateRequest(BaseModel):
+    topic: str = Field(..., min_length=2, max_length=300)
+    mode: str = Field(default="fast")
+    generate_mp4: bool = False
+    force: bool = False
+
+
+class ChatRequest(BaseModel):
+    message: str = Field(..., min_length=1, max_length=4000)
+    slug: str | None = None
+    mode: str = Field(default="fast")
+
+
+class DevTierRequest(BaseModel):
+    tier: str = Field(..., min_length=2, max_length=32)
+
+
+class CheckoutRequest(BaseModel):
+    tier_id: str = Field(..., min_length=2, max_length=32)
+    email: str | None = None
+    upi_id: str | None = None
+
+
+class SkillRunRequest(BaseModel):
+    query: str = Field(..., min_length=2, max_length=2000)
+    skill_id: str | None = None
+    params: dict[str, Any] | None = None
+
+
+def _utc_now_iso() -> str:
+    return datetime.now(timezone.utc).isoformat()
+
+
+def _normalize_format(fmt: str) -> str:
+    cleaned = (fmt or "").strip().lower()
+    return DOWNLOAD_ALIASES.get(cleaned, cleaned)
+
+
+def _normalize_mode(mode: str | None) -> str:
+    cleaned = (mode or "fast").strip().lower()
+    if cleaned in ("fast", "deep_research", "pro_skills"):
+        return cleaned
+    return "fast"
+
+
+def _extract_byok_keys(request: Request | None) -> dict[str, str]:
+    """Read optional BYOK headers without ever logging or storing them."""
+    if request is None:
+        return {}
+    out: dict[str, str] = {}
+    mapping = (
+        ("gemini", "X-Gemini-Key"),
+        ("groq", "X-Groq-Key"),
+        ("openrouter", "X-OpenRouter-Key"),
+    )
+    for k, hdr in mapping:
+        val = (request.headers.get(hdr) or "").strip()
+        if val:
+            out[k] = val
+    return out
+
+
+def _client_key(request: Request) -> str:
+    forwarded = (request.headers.get("X-Forwarded-For") or "").split(",")[0].strip()
+    if forwarded:
+        return forwarded
+    if request.client and request.client.host:
+        return request.client.host
+    return "local"
+
+
+def _active_tier(request: Request) -> str:
+    return plans.resolve_request_tier(request.headers.get("X-Studio-Tier"))
+
+
+def _upgrade_response(tier_id: str, feature_key: str, msg: str | None = None, status_code: int = 402) -> JSONResponse:
+    return JSONResponse(
+        status_code=status_code,
+        content=plans.build_upgrade_payload(tier_id, feature_key, custom_message=msg),
+    )
+
+
+def _get_storage() -> Any | None:
+    cloud_mod = _optional_import("06_storage.cloud_store")
+    if cloud_mod is None or not hasattr(cloud_mod, "StudioStorage"):
+        return None
+    try:
+        return cloud_mod.StudioStorage(OUTPUTS_DIR)
+    except Exception:
+        return None
+
+
+def _get_provider_status(byok_keys: dict[str, str] | None = None) -> dict[str, Any]:
+    router = _optional_import("01_explainer.model_router")
+    if router is not None and hasattr(router, "get_provider_status"):
+        try:
+            return router.get_provider_status(byok_keys=byok_keys or None)
+        except Exception:
+            pass
+    base = gemini_engine.get_gemini_status()
+    return {
+        "active_provider": "gemini" if base.get("configured") else "offline",
+        "configured": bool(base.get("configured")),
+        "has_api_key": bool(base.get("has_api_key")),
+        "sdk_installed": bool(base.get("sdk_installed")),
+        "model": base.get("model", "gemini-2.5-pro"),
+        "providers": {
+            "gemini": bool(base.get("configured")),
+            "groq": False,
+            "openrouter": False,
+        },
+        "env_path": base.get("env_path", str(PROJECT_ROOT / ".env")),
+        "example_path": base.get("example_path", str(PROJECT_ROOT / ".env.example")),
+    }
+
+
+def _detect_exports(message: str) -> list[str]:
+    router = _optional_import("01_explainer.model_router")
+    if router is not None and hasattr(router, "detect_requested_exports"):
+        return list(router.detect_requested_exports(message))
+    return list(gemini_engine.detect_requested_exports(message))
+
+
+def _is_export_only(message: str, formats: list[str]) -> bool:
+    router = _optional_import("01_explainer.model_router")
+    if router is not None and hasattr(router, "is_export_only_request"):
+        return bool(router.is_export_only_request(message, formats))
+    return bool(gemini_engine.is_export_only_request(message, formats))
+
+
+def _route_ai_chat(
+    message: str,
+    *,
+    mode: str,
+    concept: dict[str, Any] | None,
+    history: list[dict[str, Any]],
+    is_followup: bool,
+    byok_keys: dict[str, str],
+) -> dict[str, Any]:
+    router = _optional_import("01_explainer.model_router")
+    if router is not None and hasattr(router, "route_chat"):
+        res = router.route_chat(
+            message,
+            mode=mode,
+            concept=concept,
+            history=history,
+            is_followup=is_followup,
+            byok_keys=byok_keys or None,
+        )
+        res.setdefault("citations", [])
+        return res
+
+    res = gemini_engine.generate_deep_response(
+        message,
+        concept,
+        history,
+        is_followup,
+    )
+    res.setdefault("citations", [])
+    res.setdefault("provider", "gemini" if res.get("mode") == "gemini_thinking" else "offline")
+    return res
+
+
+def _resolve_bundle_dir(slug: str) -> Path:
+    """Validate slug and return resolved bundle directory inside OUTPUTS_DIR."""
+    if not slug or not _SLUG_RE.match(slug):
+        raise HTTPException(status_code=404, detail=f"Invalid or unknown topic slug: {slug!r}")
+    root_resolved = OUTPUTS_DIR.resolve()
+    candidate = (root_resolved / slug).resolve()
+    if candidate.parent != root_resolved or not candidate.is_dir():
+        raise HTTPException(status_code=404, detail=f"Topic bundle not found: {slug!r}")
+    return candidate
+
+
+def _load_concept(bundle_dir: Path) -> tuple[dict[str, Any], int]:
+    concept_path = bundle_dir / "concept.json"
+    if not concept_path.is_file():
+        raise HTTPException(status_code=404, detail=f"concept.json missing in {bundle_dir.name}")
+    try:
+        stat = concept_path.stat()
+        data = json.loads(concept_path.read_text(encoding="utf-8"))
+        return data, stat.st_mtime_ns
+    except Exception as exc:
+        raise HTTPException(status_code=500, detail=f"Failed to read concept.json: {exc}") from exc
+
+
+def _load_chat_history(bundle_dir: Path) -> list[dict[str, Any]]:
+    history_path = bundle_dir / "chat_history.json"
+    if not history_path.is_file():
+        return []
+    try:
+        data = json.loads(history_path.read_text(encoding="utf-8"))
+        return data if isinstance(data, list) else []
+    except Exception:
+        return []
+
+
+def _save_chat_history(bundle_dir: Path, history: list[dict[str, Any]]) -> None:
+    history_path = bundle_dir / "chat_history.json"
+    history_path.write_text(
+        json.dumps(history, indent=2, ensure_ascii=False) + "\n",
+        encoding="utf-8",
+    )
+
+
+def _collect_downloads(slug: str, bundle_dir: Path) -> dict[str, dict[str, Any]]:
+    """Build metadata for all supported download formats in a bundle."""
+    downloads: dict[str, dict[str, Any]] = {}
+    for fmt, (filename, media_type, label) in DOWNLOAD_FORMATS.items():
+        if fmt == "video":
+            mp4_path = bundle_dir / "motion_clip.mp4"
+            gif_path = bundle_dir / "motion_clip.gif"
+            if mp4_path.is_file() and mp4_path.stat().st_size > 0:
+                downloads[fmt] = {
+                    "format": "video",
+                    "label": "60fps Video",
+                    "filename": "motion_clip.mp4",
+                    "media_type": "video/mp4",
+                    "url": f"/api/download/{slug}/video",
+                    "size_bytes": mp4_path.stat().st_size,
+                    "available": True,
+                }
+            elif gif_path.is_file() and gif_path.stat().st_size > 0:
+                downloads[fmt] = {
+                    "format": "video",
+                    "label": "60fps Video (GIF)",
+                    "filename": "motion_clip.gif",
+                    "media_type": "image/gif",
+                    "url": f"/api/download/{slug}/video",
+                    "size_bytes": gif_path.stat().st_size,
+                    "available": True,
+                }
+            else:
+                downloads[fmt] = {
+                    "format": "video",
+                    "label": "60fps Video",
+                    "filename": filename,
+                    "media_type": media_type,
+                    "url": f"/api/download/{slug}/video",
+                    "size_bytes": 0,
+                    "available": False,
+                }
+            continue
+
+        fpath = bundle_dir / filename
+        available = fpath.is_file() and fpath.stat().st_size > 0
+        downloads[fmt] = {
+            "format": fmt,
+            "label": label,
+            "filename": filename,
+            "media_type": media_type,
+            "url": f"/api/download/{slug}/{fmt}",
+            "size_bytes": fpath.stat().st_size if available else 0,
+            "available": available,
+        }
+    return downloads
+
+
+def _collect_keyframes(slug: str, bundle_dir: Path, concept: dict[str, Any]) -> list[dict[str, Any]]:
+    kf_meta = concept.get("motion_storyboard", {}).get("keyframe_timestamps", {})
+    kf_dir = bundle_dir / "keyframes"
+    result: list[dict[str, Any]] = []
+    for key in ("frame_start", "frame_mid", "frame_peak"):
+        spec = kf_meta.get(key, {})
+        filename = spec.get("filename", f"{key}.png")
+        if filename not in ALLOWED_KEYFRAMES:
+            continue
+        fpath = kf_dir / filename
+        if fpath.is_file() and fpath.stat().st_size > 0:
+            result.append(
+                {
+                    "key": key,
+                    "filename": filename,
+                    "url": f"/api/keyframe/{slug}/{filename}",
+                    "caption": spec.get("caption", ""),
+                    "annotation": spec.get("annotation", ""),
+                    "t_norm": spec.get("t_norm", 0.0),
+                }
+            )
+    return result
+
+
+def _get_markdown_text(bundle_dir: Path, concept: dict[str, Any]) -> str:
+    md_path = bundle_dir / "explanation.md"
+    if md_path.is_file() and md_path.stat().st_size > 0:
+        try:
+            return md_path.read_text(encoding="utf-8")
+        except Exception:
+            pass
+    return explainer.render_explanation_markdown(concept)
+
+
+def _build_topic_summary(bundle_dir: Path) -> dict[str, Any] | None:
+    concept_path = bundle_dir / "concept.json"
+    if not concept_path.is_file():
+        return None
+    try:
+        stat = concept_path.stat()
+        concept = json.loads(concept_path.read_text(encoding="utf-8"))
+    except Exception:
+        return None
+
+    slug = bundle_dir.name
+    updated_iso = datetime.fromtimestamp(stat.st_mtime, tz=timezone.utc).isoformat()
+    return {
+        "slug": slug,
+        "topic_title": concept.get("topic_title", slug),
+        "domain_category": concept.get("domain_category", "rf_systems_general"),
+        "difficulty_level": concept.get("difficulty_level", "graduate"),
+        "engine_type": concept.get("motion_storyboard", {}).get("engine_type", "generic_rf_wave"),
+        "keywords": concept.get("keywords", []),
+        "updated_at": updated_iso,
+        "_mtime_ns": stat.st_mtime_ns,
+        "available_downloads": _collect_downloads(slug, bundle_dir),
+    }
+
+
+def _list_saved_topics() -> list[dict[str, Any]]:
+    if not OUTPUTS_DIR.is_dir():
+        return []
+    entries: list[dict[str, Any]] = []
+    for child in OUTPUTS_DIR.iterdir():
+        if not child.is_dir() or not _SLUG_RE.match(child.name):
+            continue
+        summary = _build_topic_summary(child)
+        if summary is not None:
+            entries.append(summary)
+    entries.sort(key=lambda item: item["_mtime_ns"], reverse=True)
+    for item in entries:
+        item.pop("_mtime_ns", None)
+    return entries
+
+
+def _build_topic_detail(slug: str, byok_keys: dict[str, str] | None = None) -> dict[str, Any]:
+    bundle_dir = _resolve_bundle_dir(slug)
+    concept, mtime_ns = _load_concept(bundle_dir)
+    updated_iso = datetime.fromtimestamp(mtime_ns / 1e9, tz=timezone.utc).isoformat()
+    return {
+        "slug": slug,
+        "concept": concept,
+        "downloads": _collect_downloads(slug, bundle_dir),
+        "motion_url": f"/api/motion/{slug}",
+        "keyframes": _collect_keyframes(slug, bundle_dir, concept),
+        "chat_history": _load_chat_history(bundle_dir),
+        "markdown_text": _get_markdown_text(bundle_dir, concept),
+        "gemini_status": _get_provider_status(byok_keys),
+        "updated_at": updated_iso,
+    }
+
+
+def _ensure_fast_bundle(topic_text: str, force: bool = False) -> tuple[str, Path, dict[str, Any], bool]:
+    """Fast-chat-first bundle creator: writes ONLY concept.json and motion_interactive.html."""
+    slug = schema_utils.slugify_topic(topic_text)
+    bundle_dir = (OUTPUTS_DIR / slug).resolve()
+    concept_path = bundle_dir / "concept.json"
+    motion_path = bundle_dir / "motion_interactive.html"
+
+    if not force and concept_path.is_file() and motion_path.is_file():
+        concept, _ = _load_concept(bundle_dir)
+        return slug, bundle_dir, concept, True
+
+    concept = explainer.generate_concept(topic_text)
+    actual_slug = concept.get("topic_slug") or slug
+    bundle_dir = (OUTPUTS_DIR / actual_slug).resolve()
+    bundle_dir.mkdir(parents=True, exist_ok=True)
+
+    (bundle_dir / "concept.json").write_text(
+        json.dumps(concept, indent=2, ensure_ascii=False) + "\n",
+        encoding="utf-8",
+    )
+
+    html_content = html_generator.generate_interactive_html(concept)
+    (bundle_dir / "motion_interactive.html").write_text(html_content, encoding="utf-8")
+
+    return actual_slug, bundle_dir, concept, False
+
+
+def _ensure_keyframes_locked(concept: dict[str, Any], bundle_dir: Path) -> None:
+    kf_dir = bundle_dir / "keyframes"
+    if all((kf_dir / fn).is_file() and (kf_dir / fn).stat().st_size > 0 for fn in ALLOWED_KEYFRAMES):
+        return
+    plot_renderer.render_keyframes_only(concept, bundle_dir)
+
+
+def _sync_bundle_to_cloud(slug: str, file_path: Path, content_type: str, tier_id: str) -> None:
+    if not plans.has_feature(tier_id, "cloud_storage"):
+        return
+    storage = _get_storage()
+    if storage is None:
+        return
+    try:
+        storage.sync_file(slug, file_path, content_type=content_type)
+    except Exception:
+        pass
+
+
+def _build_single_artifact_locked(slug: str, normalized_fmt: str, tier_id: str = "rf_pro") -> dict[str, Any]:
+    """Build ONLY the requested artifact format on demand and return its metadata."""
+    if normalized_fmt not in EXPORTABLE_FORMATS:
+        raise HTTPException(
+            status_code=400,
+            detail=f"Unsupported export format {normalized_fmt!r}. Expected: pdf, docx, video, gif, csv, md.",
+        )
+
+    bundle_dir = _resolve_bundle_dir(slug)
+    concept, _ = _load_concept(bundle_dir)
+
+    if normalized_fmt == "video":
+        mp4_path = bundle_dir / "motion_clip.mp4"
+        gif_path = bundle_dir / "motion_clip.gif"
+        built = False
+        with _RENDER_LOCK:
+            if not (mp4_path.is_file() and mp4_path.stat().st_size > 0):
+                plot_renderer.render_animation_and_keyframes(
+                    concept=concept,
+                    output_dir=bundle_dir,
+                    generate_mp4=True,
+                )
+                built = True
+
+        if mp4_path.is_file() and mp4_path.stat().st_size > 0:
+            _sync_bundle_to_cloud(slug, mp4_path, "video/mp4", tier_id)
+            return {
+                "slug": slug,
+                "format": "video",
+                "label": "60fps Video (MP4)",
+                "built": built,
+                "filename": mp4_path.name,
+                "media_type": "video/mp4",
+                "size_bytes": mp4_path.stat().st_size,
+                "download_url": f"/api/download/{slug}/video",
+            }
+        if gif_path.is_file() and gif_path.stat().st_size > 0:
+            _sync_bundle_to_cloud(slug, gif_path, "image/gif", tier_id)
+            return {
+                "slug": slug,
+                "format": "video",
+                "label": "60fps Video (GIF)",
+                "built": built,
+                "filename": gif_path.name,
+                "media_type": "image/gif",
+                "size_bytes": gif_path.stat().st_size,
+                "download_url": f"/api/download/{slug}/video",
+            }
+        raise HTTPException(
+            status_code=500,
+            detail=f"Failed to build 60fps video or GIF fallback for topic {slug!r}.",
+        )
+
+    filename, media_type, label = DOWNLOAD_FORMATS[normalized_fmt]
+    target_path = bundle_dir / filename
+
+    if target_path.is_file() and target_path.stat().st_size > 0:
+        res: dict[str, Any] = {
+            "slug": slug,
+            "format": normalized_fmt,
+            "label": label,
+            "built": False,
+            "filename": filename,
+            "media_type": media_type,
+            "size_bytes": target_path.stat().st_size,
+            "download_url": f"/api/download/{slug}/{normalized_fmt}",
+        }
+        if normalized_fmt == "md":
+            res["markdown_text"] = target_path.read_text(encoding="utf-8")
+        return res
+
+    with _RENDER_LOCK:
+        if not (target_path.is_file() and target_path.stat().st_size > 0):
+            if normalized_fmt == "pdf":
+                _ensure_keyframes_locked(concept, bundle_dir)
+                rendered_eqs = artifact_builder._pre_render_equations(concept, dpi=260)
+                keyframes = artifact_builder._resolve_keyframes(concept, bundle_dir, None)
+                artifact_builder._build_study_guide_pdf(concept, target_path, rendered_eqs, keyframes)
+            elif normalized_fmt == "docx":
+                _ensure_keyframes_locked(concept, bundle_dir)
+                rendered_eqs = artifact_builder._pre_render_equations(concept, dpi=260)
+                keyframes = artifact_builder._resolve_keyframes(concept, bundle_dir, None)
+                artifact_builder._build_study_guide_docx(concept, target_path, rendered_eqs, keyframes)
+            elif normalized_fmt == "gif":
+                plot_renderer.render_animation_and_keyframes(
+                    concept=concept,
+                    output_dir=bundle_dir,
+                    generate_mp4=False,
+                )
+            elif normalized_fmt == "csv":
+                csv_text = explainer.render_cue_cards_csv(concept)
+                target_path.write_text(csv_text, encoding="utf-8", newline="")
+            elif normalized_fmt == "md":
+                md_text = explainer.render_explanation_markdown(concept)
+                target_path.write_text(md_text, encoding="utf-8")
+
+    if not target_path.is_file() or target_path.stat().st_size == 0:
+        raise HTTPException(
+            status_code=500,
+            detail=f"Failed to build artifact '{filename}' for topic {slug!r}.",
+        )
+
+    _sync_bundle_to_cloud(slug, target_path, media_type, tier_id)
+
+    out: dict[str, Any] = {
+        "slug": slug,
+        "format": normalized_fmt,
+        "label": label,
+        "built": True,
+        "filename": filename,
+        "media_type": media_type,
+        "size_bytes": target_path.stat().st_size,
+        "download_url": f"/api/download/{slug}/{normalized_fmt}",
+    }
+    if normalized_fmt == "md":
+        out["markdown_text"] = target_path.read_text(encoding="utf-8")
+    return out
+
+
+@lru_cache(maxsize=256)
+def _render_equation_cached(
+    slug: str,
+    eq_id: str,
+    theme: str,
+    mtime_ns: int,
+    latex: str,
+) -> bytes:
+    del slug, eq_id, mtime_ns
+    color = "#E2E8F0" if theme == "dark" else "#0F2942"
+    with _RENDER_LOCK:
+        png_bytes, _, _ = math_renderer.render_latex_to_png(
+            latex,
+            dpi=240,
+            fontsize=16,
+            color=color,
+            background="transparent",
+            pad_inches=0.06,
+        )
+    return png_bytes
+
+
+def _make_turn(
+    role: str,
+    text: str,
+    *,
+    thinking_summary: str = "",
+    ai_mode: str = "offline_fallback",
+    provider: str = "offline",
+    model: str = "",
+    citations: list[dict[str, str]] | None = None,
+    is_initial_concept: bool = False,
+    generated_downloads: list[dict[str, Any]] | None = None,
+) -> dict[str, Any]:
+    return {
+        "id": uuid.uuid4().hex[:12],
+        "role": role,
+        "text": text,
+        "thinking_summary": thinking_summary,
+        "ai_mode": ai_mode,
+        "provider": provider,
+        "model": model,
+        "citations": citations or [],
+        "is_initial_concept": is_initial_concept,
+        "generated_downloads": generated_downloads or [],
+        "timestamp": _utc_now_iso(),
+    }
+
+
+def _parse_multipart_upload(content_type: str, body: bytes) -> tuple[str, str] | None:
+    """Parse multipart/form-data cleanly using Python stdlib email parser (no python-multipart needed)."""
+    if "multipart/form-data" not in content_type.lower():
+        return None
+    raw_msg = b"Content-Type: " + content_type.encode("latin-1", errors="ignore") + b"\r\nMIME-Version: 1.0\r\n\r\n" + body
+    msg = email.parser.BytesParser(policy=email.policy.default).parsebytes(raw_msg)
+    if not msg.is_multipart():
+        return None
+
+    filename = "upload.s1p"
+    file_text: str | None = None
+    for part in msg.iter_parts():
+        disp = part.get("Content-Disposition", "")
+        name = part.get_param("name", header="content-disposition")
+        part_fn = part.get_filename()
+        payload = part.get_payload(decode=True)
+        if payload is None:
+            continue
+        decoded = payload.decode("utf-8", errors="replace")
+        if part_fn or name == "file":
+            if part_fn:
+                filename = Path(part_fn).name
+            file_text = decoded
+        elif name == "filename" and decoded.strip():
+            filename = Path(decoded.strip()).name
+        elif name == "content" and file_text is None:
+            file_text = decoded
+    if file_text is None:
+        return None
+    return filename, file_text
+
+
+def _save_rf_analysis(analysis: dict[str, Any]) -> None:
+    aid = analysis["analysis_id"]
+    with _ANALYSIS_LOCK:
+        _RF_ANALYSES[aid] = analysis
+    try:
+        (RF_ANALYSES_DIR / f"{aid}.json").write_text(
+            json.dumps(analysis, indent=2, ensure_ascii=False),
+            encoding="utf-8",
+        )
+    except Exception:
+        pass
+
+
+def _load_rf_analysis(analysis_id: str) -> dict[str, Any]:
+    if not _ID_RE.match(analysis_id):
+        raise HTTPException(status_code=404, detail=f"Invalid analysis id: {analysis_id!r}")
+    with _ANALYSIS_LOCK:
+        cached = _RF_ANALYSES.get(analysis_id)
+    if cached is not None:
+        return cached
+    fpath = RF_ANALYSES_DIR / f"{analysis_id}.json"
+    if not fpath.is_file():
+        raise HTTPException(status_code=404, detail=f"Touchstone analysis {analysis_id!r} not found.")
+    try:
+        data = json.loads(fpath.read_text(encoding="utf-8"))
+        with _ANALYSIS_LOCK:
+            _RF_ANALYSES[analysis_id] = data
+        return data
+    except Exception as exc:
+        raise HTTPException(status_code=500, detail=f"Failed to load analysis {analysis_id!r}: {exc}") from exc
+
+
+app = FastAPI(
+    title="RF & Telecom Concept Studio",
+    description="Fast chat-first RF & Telecom learning studio with Multi-Provider AI, Touchstone Analyzer, Pro PyAEDT Skills, and on-demand exports.",
+    version="2.0.0",
+)
+
+app.mount("/static", StaticFiles(directory=str(STATIC_DIR)), name="static")
+
+
+@app.get("/", include_in_schema=False)
+def serve_index() -> FileResponse:
+    index_path = STATIC_DIR / "index.html"
+    if not index_path.is_file():
+        raise HTTPException(status_code=500, detail="Frontend index.html is missing.")
+    return FileResponse(index_path, media_type="text/html; charset=utf-8")
+
+
+@app.get("/favicon.ico", include_in_schema=False)
+def serve_favicon() -> Response:
+    return Response(status_code=204)
+
+
+@app.get("/api/health")
+def health_check() -> dict[str, str]:
+    return {"status": "ok"}
+
+
+@app.get("/api/status")
+def api_status(request: Request) -> dict[str, Any]:
+    byok = _extract_byok_keys(request)
+    tier = _active_tier(request)
+    has_byok = bool(byok)
+    provider = _get_provider_status(byok)
+    storage = _get_storage()
+    storage_status = (
+        storage.get_status()
+        if storage is not None
+        else {"backend": "local", "configured": False, "bucket": "rf-studio-bundles", "local_root": str(OUTPUTS_DIR)}
+    )
+    quota = rate_limiter.peek_usage(_client_key(request), tier, has_byok=has_byok)
+    return {
+        **provider,
+        "dev_mode": plans.is_dev_mode(),
+        "active_tier": tier,
+        "has_byok": has_byok,
+        "quota": quota,
+        "storage_status": storage_status,
+        "tiers": plans.get_tiers_catalog(),
+    }
+
+
+@app.get("/api/plans")
+def get_plans(request: Request) -> dict[str, Any]:
+    byok = _extract_byok_keys(request)
+    tier = _active_tier(request)
+    quota = rate_limiter.peek_usage(_client_key(request), tier, has_byok=bool(byok))
+    rzp_key = os.getenv("RAZORPAY_KEY_ID", "").strip()
+    return {
+        "tiers": plans.get_tiers_catalog(),
+        "active_tier": tier,
+        "dev_mode": plans.is_dev_mode(),
+        "student_plus_price_inr": plans.get_student_plus_price_inr(),
+        "razorpay_configured": bool(rzp_key and not rzp_key.startswith("your_")),
+        "quota": quota,
+    }
+
+
+@app.post("/api/dev/tier")
+def switch_dev_tier(req: DevTierRequest) -> dict[str, Any]:
+    if not plans.is_dev_mode():
+        raise HTTPException(
+            status_code=403,
+            detail="Dev tier switching is disabled when DEV_MODE=false.",
+        )
+    try:
+        active = plans.set_dev_tier(req.tier)
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
+    return {
+        "active_tier": active,
+        "dev_mode": True,
+        "tiers": plans.get_tiers_catalog(),
+    }
+
+
+@app.post("/api/billing/checkout")
+def billing_checkout(req: CheckoutRequest) -> dict[str, Any]:
+    try:
+        return plans.create_razorpay_checkout(
+            req.tier_id,
+            customer_email=req.email,
+            upi_id=req.upi_id,
+        )
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
+
+
+@app.post("/api/billing/webhook/razorpay")
+async def razorpay_webhook(request: Request) -> dict[str, Any]:
+    body = await request.body()
+    sig = request.headers.get("X-Razorpay-Signature")
+    result = plans.verify_razorpay_webhook(body, sig)
+    if result["configured"] and not result["verified"]:
+        raise HTTPException(status_code=400, detail=result["message"])
+    return result
+
+
+@app.get("/api/topics")
+def list_topics(request: Request) -> dict[str, Any]:
+    byok = _extract_byok_keys(request)
+    saved = _list_saved_topics()
+    saved_slugs = {t["slug"] for t in saved}
+    presets = []
+    for preset in RF_PRESETS:
+        preset_slug = schema_utils.slugify_topic(preset["query"])
+        presets.append(
+            {
+                **preset,
+                "slug": preset_slug,
+                "saved": preset_slug in saved_slugs,
+            }
+        )
+    return {
+        "topics": saved,
+        "presets": presets,
+        "gemini_status": _get_provider_status(byok),
+        "active_tier": _active_tier(request),
+        "dev_mode": plans.is_dev_mode(),
+    }
+
+
+@app.get("/api/topic/{slug}")
+def get_topic_detail(slug: str, request: Request) -> dict[str, Any]:
+    byok = _extract_byok_keys(request)
+    return _build_topic_detail(slug, byok_keys=byok)
+
+
+async def _handle_new_concept(
+    message: str,
+    *,
+    mode: str,
+    force: bool,
+    tier_id: str,
+    byok_keys: dict[str, str],
+) -> dict[str, Any]:
+    """Shared fast-chat-first pipeline for POST /api/generate and new POST /api/chat threads."""
+    requested_exports = _detect_exports(message)
+    if requested_exports and not plans.has_feature(tier_id, "exports"):
+        return JSONResponse(
+            status_code=402,
+            content=plans.build_upgrade_payload(
+                tier_id,
+                "exports",
+                "On-demand PDF, DOCX, 60fps Video & Anki exports require Student Plus (₹49 / 3 months) or RF Pro.",
+            ),
+        )  # type: ignore[return-value]
+
+    try:
+        slug, bundle_dir, concept, cached = await asyncio.to_thread(
+            _ensure_fast_bundle,
+            message,
+            force,
+        )
+    except Exception as exc:
+        raise HTTPException(status_code=500, detail=f"Concept bootstrap failed: {exc}") from exc
+
+    generated_downloads: list[dict[str, Any]] = []
+    for fmt in requested_exports:
+        exported = await asyncio.to_thread(_build_single_artifact_locked, slug, fmt, tier_id)
+        generated_downloads.append(exported)
+
+    history = _load_chat_history(bundle_dir)
+
+    if not cached or not history or requested_exports or mode == "deep_research":
+        ai_res = await asyncio.to_thread(
+            _route_ai_chat,
+            message,
+            mode=mode,
+            concept=concept,
+            history=[],
+            is_followup=False,
+            byok_keys=byok_keys,
+        )
+        user_turn = _make_turn("user", message, is_initial_concept=True)
+        assistant_turn = _make_turn(
+            "assistant",
+            ai_res.get("answer_markdown", ""),
+            thinking_summary=ai_res.get("thinking_summary", ""),
+            ai_mode=ai_res.get("mode", "offline_fallback"),
+            provider=ai_res.get("provider", "offline"),
+            model=ai_res.get("model", ""),
+            citations=ai_res.get("citations", []),
+            is_initial_concept=True,
+            generated_downloads=generated_downloads,
+        )
+        if not history:
+            history = [user_turn, assistant_turn]
+        else:
+            history.extend([user_turn, assistant_turn])
+        _save_chat_history(bundle_dir, history)
+    else:
+        assistant_turn = history[-1]
+
+    if plans.has_feature(tier_id, "cloud_storage"):
+        _sync_bundle_to_cloud(slug, bundle_dir / "concept.json", "application/json", tier_id)
+        _sync_bundle_to_cloud(slug, bundle_dir / "chat_history.json", "application/json", tier_id)
+
+    detail = _build_topic_detail(slug, byok_keys=byok_keys)
+    return {
+        "slug": slug,
+        "cached": cached,
+        "topic": detail,
+        "assistant_turn": assistant_turn,
+        "generated_downloads": generated_downloads,
+        "gemini_status": _get_provider_status(byok_keys),
+        "active_tier": tier_id,
+    }
+
+
+@app.post("/api/generate")
+async def generate_topic(req: GenerateRequest, request: Request) -> Any:
+    topic_clean = req.topic.strip()
+    if len(topic_clean) < 2:
+        raise HTTPException(status_code=400, detail="Topic query must be at least 2 characters.")
+
+    tier = _active_tier(request)
+    byok = _extract_byok_keys(request)
+    mode = _normalize_mode(req.mode)
+
+    if mode == "pro_skills" and not plans.has_feature(tier, "pro_skills"):
+        return _upgrade_response(tier, "pro_skills")
+
+    quota = rate_limiter.check_and_consume(_client_key(request), tier, has_byok=bool(byok))
+    if not quota["allowed"]:
+        return JSONResponse(
+            status_code=429,
+            content={
+                **plans.build_upgrade_payload(
+                    tier,
+                    "deep_research_unlimited",
+                    f"Free daily limit ({quota['limit']}/day) reached. Upgrade to Student Plus (₹49 / 3 months) or add your own API key (BYOK) for unlimited queries.",
+                ),
+                "quota": quota,
+            },
+        )
+
+    res = await _handle_new_concept(
+        topic_clean,
+        mode=mode,
+        force=req.force,
+        tier_id=tier,
+        byok_keys=byok,
+    )
+    if isinstance(res, dict):
+        res["quota"] = quota
+    return res
+
+
+@app.post("/api/chat")
+async def chat_endpoint(req: ChatRequest, request: Request) -> Any:
+    msg = req.message.strip()
+    if not msg:
+        raise HTTPException(status_code=400, detail="Message cannot be empty.")
+
+    tier = _active_tier(request)
+    byok = _extract_byok_keys(request)
+    mode = _normalize_mode(req.mode)
+
+    if mode == "pro_skills" and not plans.has_feature(tier, "pro_skills"):
+        return _upgrade_response(tier, "pro_skills")
+
+    quota = rate_limiter.check_and_consume(_client_key(request), tier, has_byok=bool(byok))
+    if not quota["allowed"]:
+        return JSONResponse(
+            status_code=429,
+            content={
+                **plans.build_upgrade_payload(
+                    tier,
+                    "deep_research_unlimited",
+                    f"Free daily limit ({quota['limit']}/day) reached. Upgrade to Student Plus (₹49 / 3 months) or add your own API key (BYOK) for unlimited queries.",
+                ),
+                "quota": quota,
+            },
+        )
+
+    if not req.slug:
+        if len(msg) < 2:
+            raise HTTPException(status_code=400, detail="Please enter at least 2 characters.")
+        res = await _handle_new_concept(
+            msg,
+            mode=mode,
+            force=False,
+            tier_id=tier,
+            byok_keys=byok,
+        )
+        if isinstance(res, dict):
+            res["quota"] = quota
+        return res
+
+    slug = req.slug.strip()
+    bundle_dir = _resolve_bundle_dir(slug)
+    concept, _ = _load_concept(bundle_dir)
+    history = _load_chat_history(bundle_dir)
+
+    requested_exports = _detect_exports(msg)
+    if requested_exports and not plans.has_feature(tier, "exports"):
+        return _upgrade_response(
+            tier,
+            "exports",
+            "On-demand PDF, DOCX, 60fps Video & Anki exports require Student Plus (₹49 / 3 months) or RF Pro.",
+        )
+
+    generated_downloads: list[dict[str, Any]] = []
+    for fmt in requested_exports:
+        exported = await asyncio.to_thread(_build_single_artifact_locked, slug, fmt, tier)
+        generated_downloads.append(exported)
+
+    user_turn = _make_turn("user", msg, is_initial_concept=False)
+
+    if requested_exports and _is_export_only(msg, requested_exports):
+        labels = ", ".join(item["label"] for item in generated_downloads)
+        assistant_turn = _make_turn(
+            "assistant",
+            f"Your requested export (**{labels}**) for **{concept['topic_title']}** is ready. Click below to download.",
+            thinking_summary=(
+                f"Detected explicit export request ({labels}) for active bundle `{slug}`. "
+                "Built only the requested artifact format(s) on demand without running unnecessary exports."
+            ),
+            ai_mode="export_action",
+            provider="local",
+            model="on_demand_exporter",
+            is_initial_concept=False,
+            generated_downloads=generated_downloads,
+        )
+    else:
+        ai_res = await asyncio.to_thread(
+            _route_ai_chat,
+            msg,
+            mode=mode,
+            concept=concept,
+            history=history,
+            is_followup=True,
+            byok_keys=byok,
+        )
+        assistant_turn = _make_turn(
+            "assistant",
+            ai_res.get("answer_markdown", ""),
+            thinking_summary=ai_res.get("thinking_summary", ""),
+            ai_mode=ai_res.get("mode", "offline_fallback"),
+            provider=ai_res.get("provider", "offline"),
+            model=ai_res.get("model", ""),
+            citations=ai_res.get("citations", []),
+            is_initial_concept=False,
+            generated_downloads=generated_downloads,
+        )
+
+    history.extend([user_turn, assistant_turn])
+    _save_chat_history(bundle_dir, history)
+    _sync_bundle_to_cloud(slug, bundle_dir / "chat_history.json", "application/json", tier)
+
+    return {
+        "slug": slug,
+        "user_turn": user_turn,
+        "assistant_turn": assistant_turn,
+        "generated_downloads": generated_downloads,
+        "downloads": _collect_downloads(slug, bundle_dir),
+        "chat_history": history,
+        "gemini_status": _get_provider_status(byok),
+        "active_tier": tier,
+        "quota": quota,
+    }
+
+
+@app.post("/api/export/{slug}/{fmt}")
+async def export_artifact_on_demand(slug: str, fmt: str, request: Request) -> Any:
+    tier = _active_tier(request)
+    if not plans.has_feature(tier, "exports"):
+        return _upgrade_response(
+            tier,
+            "exports",
+            "On-demand PDF, DOCX, 60fps Video & Anki CSV exports require Student Plus (₹49 / 3 months) or RF Pro.",
+        )
+
+    normalized = _normalize_format(fmt)
+    if normalized not in EXPORTABLE_FORMATS:
+        raise HTTPException(
+            status_code=404,
+            detail=f"Unsupported export format {fmt!r}. Expected one of: pdf, docx, video, gif, csv, md.",
+        )
+    return await asyncio.to_thread(_build_single_artifact_locked, slug, normalized, tier)
+
+
+@app.get("/api/motion/{slug}")
+def serve_motion_html(slug: str) -> FileResponse:
+    bundle_dir = _resolve_bundle_dir(slug)
+    motion_path = bundle_dir / "motion_interactive.html"
+    if not motion_path.is_file():
+        raise HTTPException(status_code=404, detail=f"motion_interactive.html not found for {slug!r}")
+    return FileResponse(motion_path, media_type="text/html; charset=utf-8")
+
+
+@app.get("/api/download/{slug}/{fmt}")
+def download_artifact(slug: str, fmt: str) -> FileResponse:
+    bundle_dir = _resolve_bundle_dir(slug)
+    normalized = _normalize_format(fmt)
+    spec = DOWNLOAD_FORMATS.get(normalized)
+    if spec is None:
+        raise HTTPException(
+            status_code=404,
+            detail=f"Unsupported download format {fmt!r}. Expected one of: pdf, docx, video, gif, md, csv.",
+        )
+
+    if normalized == "video":
+        mp4_path = bundle_dir / "motion_clip.mp4"
+        gif_path = bundle_dir / "motion_clip.gif"
+        if mp4_path.is_file() and mp4_path.stat().st_size > 0:
+            file_path, media_type, filename = mp4_path, "video/mp4", "motion_clip.mp4"
+        elif gif_path.is_file() and gif_path.stat().st_size > 0:
+            file_path, media_type, filename = gif_path, "image/gif", "motion_clip.gif"
+        else:
+            raise HTTPException(
+                status_code=404,
+                detail=f"Video/GIF not built yet for topic {slug!r}. Use POST /api/export/{slug}/video first.",
+            )
+        return FileResponse(
+            path=file_path,
+            media_type=media_type,
+            filename=f"{slug}_{filename}",
+            content_disposition_type="attachment",
+        )
+
+    filename, media_type, _ = spec
+    file_path = bundle_dir / filename
+    if not file_path.is_file() or file_path.stat().st_size == 0:
+        raise HTTPException(
+            status_code=404,
+            detail=f"Artifact '{filename}' not built yet for topic {slug!r}. Use POST /api/export/{slug}/{normalized} first.",
+        )
+
+    return FileResponse(
+        path=file_path,
+        media_type=media_type,
+        filename=f"{slug}_{filename}",
+        content_disposition_type="attachment",
+    )
+
+
+@app.get("/api/equation/{slug}/{eq_id}.png")
+def render_equation_image(
+    slug: str,
+    eq_id: str,
+    theme: str = Query(default="light", pattern="^(light|dark)$"),
+) -> Response:
+    if not _EQ_ID_RE.match(eq_id):
+        raise HTTPException(status_code=404, detail=f"Invalid equation id: {eq_id!r}")
+
+    bundle_dir = _resolve_bundle_dir(slug)
+    concept, mtime_ns = _load_concept(bundle_dir)
+
+    target_eq = next((eq for eq in concept.get("equations", []) if eq.get("id") == eq_id), None)
+    if target_eq is None:
+        raise HTTPException(status_code=404, detail=f"Equation {eq_id!r} not found in {slug!r}")
+
+    try:
+        png_bytes = _render_equation_cached(slug, eq_id, theme, mtime_ns, target_eq["latex"])
+    except Exception as exc:
+        raise HTTPException(status_code=500, detail=f"Equation rendering failed: {exc}") from exc
+
+    return Response(
+        content=png_bytes,
+        media_type="image/png",
+        headers={"Cache-Control": "public, max-age=3600"},
+    )
+
+
+@app.get("/api/keyframe/{slug}/{name}")
+def serve_keyframe_image(slug: str, name: str) -> FileResponse:
+    if name not in ALLOWED_KEYFRAMES:
+        raise HTTPException(status_code=404, detail=f"Unknown keyframe: {name!r}")
+    bundle_dir = _resolve_bundle_dir(slug)
+    kf_path = bundle_dir / "keyframes" / name
+    if not kf_path.is_file():
+        raise HTTPException(status_code=404, detail=f"Keyframe '{name}' not found for {slug!r}")
+    return FileResponse(kf_path, media_type="image/png")
+
+
+# ---------------------------------------------------------------------------
+# Touchstone (.s1p / .s2p) Analyzer & Smith Chart Matching Endpoints
+# ---------------------------------------------------------------------------
+@app.get("/api/rf/samples")
+def list_rf_samples(request: Request) -> dict[str, Any]:
+    parser_mod = _optional_import("07_rf_analyzer.touchstone_parser")
+    tier = _active_tier(request)
+    if parser_mod is None:
+        samples = [
+            {
+                "id": "patch",
+                "filename": "patch_2p4ghz_mismatched.s1p",
+                "label": "2.4 GHz Mismatched Patch (.s1p)",
+                "description": "1-port microstrip patch antenna sample",
+                "n_ports": 1,
+            },
+            {
+                "id": "mimo",
+                "filename": "mimo_3p5ghz_2port.s2p",
+                "label": "3.5 GHz 5G MIMO 2-Port (.s2p)",
+                "description": "2-port 5G n78 MIMO array sample",
+                "n_ports": 2,
+            },
+        ]
+    else:
+        samples = parser_mod.list_samples()
+    return {
+        "samples": samples,
+        "unlocked": plans.has_feature(tier, "touchstone_analyzer"),
+        "tier_required": "student_plus",
+    }
+
+
+@app.get("/api/rf/sample/{sample_name}")
+def get_rf_sample(sample_name: str, request: Request) -> Any:
+    tier = _active_tier(request)
+    if not plans.has_feature(tier, "touchstone_analyzer"):
+        return _upgrade_response(tier, "touchstone_analyzer")
+
+    parser_mod = _require_optional("07_rf_analyzer.touchstone_parser", "Touchstone Parser")
+    try:
+        filename, raw_text = parser_mod.load_sample_touchstone(sample_name)
+    except FileNotFoundError as exc:
+        raise HTTPException(status_code=404, detail=str(exc)) from exc
+    except Exception as exc:
+        raise HTTPException(status_code=400, detail=f"Failed to load sample {sample_name!r}: {exc}") from exc
+
+    return {
+        "sample_name": sample_name,
+        "filename": filename,
+        "content": raw_text,
+    }
+
+
+@app.post("/api/rf/analyze")
+async def analyze_touchstone_endpoint(request: Request) -> Any:
+    tier = _active_tier(request)
+    if not plans.has_feature(tier, "touchstone_analyzer"):
+        return _upgrade_response(tier, "touchstone_analyzer")
+
+    solver_mod = _require_optional("07_rf_analyzer.lmatch_solver", "Touchstone L-Match Solver")
+    content_type = (request.headers.get("content-type") or "").lower()
+    raw_body = await request.body()
+    if not raw_body:
+        raise HTTPException(status_code=400, detail="Empty request body; upload a .s1p/.s2p file or JSON {filename, content}.")
+
+    filename = request.query_params.get("filename") or "upload.s1p"
+    text_content: str | None = None
+
+    if "application/json" in content_type:
+        try:
+            payload = json.loads(raw_body.decode("utf-8"))
+        except Exception as exc:
+            raise HTTPException(status_code=400, detail=f"Invalid JSON payload: {exc}") from exc
+        if not isinstance(payload, dict) or not payload.get("content"):
+            raise HTTPException(status_code=400, detail="JSON body must include non-empty 'content' field.")
+        filename = Path(str(payload.get("filename") or filename)).name
+        text_content = str(payload["content"])
+    elif "multipart/form-data" in content_type:
+        parsed = _parse_multipart_upload(request.headers.get("content-type") or "", raw_body)
+        if parsed is None:
+            raise HTTPException(status_code=400, detail="Could not extract Touchstone file from multipart form data.")
+        filename, text_content = parsed
+    else:
+        text_content = raw_body.decode("utf-8", errors="replace")
+
+    try:
+        analysis = await asyncio.to_thread(solver_mod.analyze_touchstone, text_content, filename)
+    except Exception as exc:
+        raise HTTPException(status_code=400, detail=f"Touchstone analysis failed: {exc}") from exc
+
+    _save_rf_analysis(analysis)
+    return analysis
+
+
+@app.post("/api/rf/report/{analysis_id}/pdf")
+async def build_rf_pdf_report(analysis_id: str, request: Request) -> Any:
+    tier = _active_tier(request)
+    if not plans.has_feature(tier, "touchstone_analyzer"):
+        return _upgrade_response(tier, "touchstone_analyzer")
+
+    report_mod = _require_optional("07_rf_analyzer.report_pdf", "Touchstone PDF Report Builder")
+    analysis = _load_rf_analysis(analysis_id)
+    pdf_path = RF_ANALYSES_DIR / f"{analysis_id}_report.pdf"
+
+    if not (pdf_path.is_file() and pdf_path.stat().st_size > 0):
+        with _RENDER_LOCK:
+            if not (pdf_path.is_file() and pdf_path.stat().st_size > 0):
+                await asyncio.to_thread(report_mod.build_touchstone_pdf_report, analysis, pdf_path)
+
+    if not pdf_path.is_file() or pdf_path.stat().st_size == 0:
+        raise HTTPException(status_code=500, detail="Failed to build Touchstone PDF report.")
+
+    return {
+        "analysis_id": analysis_id,
+        "filename": pdf_path.name,
+        "size_bytes": pdf_path.stat().st_size,
+        "download_url": f"/api/rf/report/{analysis_id}/download",
+    }
+
+
+@app.get("/api/rf/report/{analysis_id}/download")
+def download_rf_pdf_report(analysis_id: str, request: Request) -> Any:
+    tier = _active_tier(request)
+    if not plans.has_feature(tier, "touchstone_analyzer"):
+        return _upgrade_response(tier, "touchstone_analyzer")
+
+    if not _ID_RE.match(analysis_id):
+        raise HTTPException(status_code=404, detail=f"Invalid analysis id: {analysis_id!r}")
+    pdf_path = RF_ANALYSES_DIR / f"{analysis_id}_report.pdf"
+    if not pdf_path.is_file() or pdf_path.stat().st_size == 0:
+        raise HTTPException(
+            status_code=404,
+            detail=f"PDF report not built yet for analysis {analysis_id!r}. Call POST /api/rf/report/{analysis_id}/pdf first.",
+        )
+    return FileResponse(
+        path=pdf_path,
+        media_type="application/pdf",
+        filename=f"rf_touchstone_report_{analysis_id}.pdf",
+        content_disposition_type="attachment",
+    )
+
+
+# ---------------------------------------------------------------------------
+# Pro RF & Telecom Skills Endpoints (RF Pro tier)
+# ---------------------------------------------------------------------------
+@app.get("/api/skills")
+def list_pro_skills(request: Request) -> dict[str, Any]:
+    tier = _active_tier(request)
+    reg = _optional_import("08_skills.skill_registry")
+    if reg is None:
+        skills = [
+            {
+                "id": "hfss_pyaedt",
+                "name": "Ansys HFSS & PyAEDT Automation",
+                "category": "em_automation",
+                "tier_required": "rf_pro",
+                "description": "Generates parameterized PyAEDT Hfss Python scripts with Optimetrics and PSO optimization hooks.",
+                "downloadable_ext": ".py",
+            },
+            {
+                "id": "deep_research",
+                "name": "Deep RF Research & Substrate Trade-Off",
+                "category": "research",
+                "tier_required": "rf_pro",
+                "description": "Multi-step RF trade-off matrices, tolerance sensitivity & VNA lab debugging playbooks.",
+                "downloadable_ext": ".md",
+            },
+        ]
+    else:
+        skills = reg.list_skills()
+    return {
+        "skills": skills,
+        "tier_required": "rf_pro",
+        "unlocked": plans.has_feature(tier, "pro_skills"),
+    }
+
+
+@app.post("/api/skills/run")
+async def run_pro_skill(req: SkillRunRequest, request: Request) -> Any:
+    tier = _active_tier(request)
+    if not plans.has_feature(tier, "pro_skills"):
+        return _upgrade_response(
+            tier,
+            "pro_skills",
+            "Ansys HFSS PyAEDT Automation and Deep RF Research skills require the RF Pro plan (₹100 / 3 months).",
+        )
+
+    reg = _require_optional("08_skills.skill_registry", "RF Pro Skill Registry")
+    skill_id = (req.skill_id or "").strip() or reg.match_skill(req.query)
+
+    try:
+        result = await asyncio.to_thread(reg.run_skill, skill_id, req.query, req.params)
+    except KeyError as exc:
+        raise HTTPException(status_code=404, detail=str(exc)) from exc
+    except Exception as exc:
+        raise HTTPException(status_code=500, detail=f"Skill execution failed: {exc}") from exc
+
+    run_id = uuid.uuid4().hex[:12]
+    run_dir = SKILL_RUNS_DIR / run_id
+    run_dir.mkdir(parents=True, exist_ok=True)
+
+    artifact_filename = result.get("artifact_filename")
+    artifact_content = result.get("artifact_content")
+    artifact_media_type = result.get("artifact_media_type") or "text/plain; charset=utf-8"
+
+    saved_artifact_path: Path | None = None
+    if artifact_filename and artifact_content:
+        safe_name = Path(str(artifact_filename)).name
+        saved_artifact_path = run_dir / safe_name
+        saved_artifact_path.write_text(str(artifact_content), encoding="utf-8")
+
+    record = {
+        "run_id": run_id,
+        "skill_id": result.get("skill_id", skill_id),
+        "artifact_filename": saved_artifact_path.name if saved_artifact_path else None,
+        "artifact_media_type": artifact_media_type,
+        "artifact_path": str(saved_artifact_path) if saved_artifact_path else None,
+    }
+    _SKILL_RUNS[run_id] = record
+    (run_dir / "meta.json").write_text(json.dumps(record, indent=2), encoding="utf-8")
+
+    return {
+        "run_id": run_id,
+        **result,
+        "download_url": f"/api/skills/download/{run_id}" if saved_artifact_path else None,
+    }
+
+
+@app.get("/api/skills/download/{run_id}")
+def download_pro_skill_artifact(run_id: str, request: Request) -> Any:
+    tier = _active_tier(request)
+    if not plans.has_feature(tier, "pro_skills"):
+        return _upgrade_response(tier, "pro_skills")
+
+    if not _ID_RE.match(run_id):
+        raise HTTPException(status_code=404, detail=f"Invalid run id: {run_id!r}")
+
+    rec = _SKILL_RUNS.get(run_id)
+    if rec is None:
+        meta_path = SKILL_RUNS_DIR / run_id / "meta.json"
+        if meta_path.is_file():
+            rec = json.loads(meta_path.read_text(encoding="utf-8"))
+            _SKILL_RUNS[run_id] = rec
+    if rec is None or not rec.get("artifact_path"):
+        raise HTTPException(status_code=404, detail=f"No downloadable artifact found for skill run {run_id!r}.")
+
+    fpath = Path(rec["artifact_path"])
+    if not fpath.is_file():
+        raise HTTPException(status_code=404, detail=f"Artifact file missing for skill run {run_id!r}.")
+
+    return FileResponse(
+        path=fpath,
+        media_type=rec.get("artifact_media_type") or "text/plain; charset=utf-8",
+        filename=rec.get("artifact_filename") or fpath.name,
+        content_disposition_type="attachment",
+    )

@@ -1,0 +1,2733 @@
+/* RF & Telecom Concept Studio — Fast Chat, Touchstone Smith Analyzer, Pro PyAEDT Skills & BYOK (Zero-CDN) */
+
+(() => {
+  "use strict";
+
+  const THEME_STORAGE_KEY = "rf_studio_theme";
+  const SIDEBAR_STORAGE_KEY = "rf_studio_sidebar_collapsed";
+  const BYOK_STORAGE_KEY = "rf_studio_byok_keys";
+  const CANVAS_WIDTH_STORAGE_KEY = "rf_studio_canvas_width_pct";
+
+  const SUGGESTION_CARDS = [
+    {
+      title: "TE10 Rectangular Waveguide Mode",
+      query: "TE10 rectangular waveguide mode",
+      subtitle: "WR-90 cutoff frequency, guide wavelength λ_g, wave impedance Z_TE & E_y field",
+      tag: "waveguide_te10",
+      icon: "waveguide",
+    },
+    {
+      title: "Smith Chart Stub Matching",
+      query: "Smith chart stub matching",
+      subtitle: "Γ-plane trajectory, g=1 admittance circle rotation & shunt stub length",
+      tag: "smith_stub_matching",
+      icon: "smith",
+    },
+    {
+      title: "5G MIMO DGS Isolation",
+      query: "5G MIMO DGS isolation",
+      subtitle: "3.5 GHz n78 dual-patch mutual coupling |S21|, DGS stopband & ECC",
+      tag: "mimo_dgs_isolation",
+      icon: "mimo",
+    },
+    {
+      title: "Phased Array Beam Steering",
+      query: "Phased array beam steering",
+      subtitle: "Uniform linear array factor, progressive phase shift Δφ & grating lobes",
+      tag: "phased_array_steering",
+      icon: "array",
+    },
+  ];
+
+  const EXPORT_BUTTONS = [
+    { key: "pdf", label: "Export PDF", building: "Building PDF...", aria: "Export study guide as PDF" },
+    { key: "docx", label: "Export DOCX", building: "Building DOCX...", aria: "Export study guide as Word DOCX" },
+    { key: "video", label: "Export 60fps Video", building: "Rendering 60fps Video...", aria: "Export 60fps animated motion video" },
+    { key: "csv", label: "Export Anki CSV", building: "Building Anki CSV...", aria: "Export cue cards as Anki CSV" },
+    { key: "copy_md", label: "Copy Markdown", building: "Copying...", aria: "Copy Markdown notes to clipboard" },
+  ];
+
+  const TIER_LABELS = {
+    free: "Free",
+    student_plus: "Student Plus",
+    rf_pro: "RF Pro",
+  };
+
+  const state = {
+    theme: "dark",
+    sidebarCollapsed: false,
+    devMode: false,
+    activeTier: "rf_pro",
+    tiers: {},
+    quota: null,
+    byokKeys: { gemini: "", groq: "", openrouter: "" },
+    geminiStatus: { configured: false, active_provider: "offline", model: "gemini-2.5-pro" },
+    noticeDismissed: false,
+    mobileBannerDismissed: false,
+    aiMode: "fast",
+    topics: [],
+    activeSlug: null,
+    activeDetail: null,
+    chatHistory: [],
+    canvasOpen: false,
+    canvasTab: "motion",
+    canvasFullscreen: false,
+    canvasWidthPct: 54,
+    generating: false,
+    buildingFormats: new Set(),
+    progressTimer: null,
+    toastTimer: null,
+    cueFilter: "all",
+    flippedCards: new Set(),
+    rfAnalysis: null,
+    rfHoverIdx: -1,
+    lmatchAnimPhase: 0,
+    lmatchAnimRaf: null,
+    skillRun: null,
+  };
+
+  const el = {
+    sidebar: document.getElementById("sidebar"),
+    sidebarToggleBtn: document.getElementById("sidebarToggleBtn"),
+    sidebarBackdrop: document.getElementById("sidebarBackdrop"),
+    mobileMenuBtn: document.getElementById("mobileMenuBtn"),
+    newConceptBtn: document.getElementById("newConceptBtn"),
+    recentCount: document.getElementById("recentCount"),
+    recentList: document.getElementById("recentList"),
+    plansBtn: document.getElementById("plansBtn"),
+    sidebarTierPill: document.getElementById("sidebarTierPill"),
+    byokSettingsBtn: document.getElementById("byokSettingsBtn"),
+    byokStatusDot: document.getElementById("byokStatusDot"),
+    themeToggleBtn: document.getElementById("themeToggleBtn"),
+    themeIcon: document.getElementById("themeIcon"),
+    themeLabel: document.getElementById("themeLabel"),
+    modeBadge: document.getElementById("modeBadge"),
+    quotaBadge: document.getElementById("quotaBadge"),
+    devTierSwitcher: document.getElementById("devTierSwitcher"),
+    devTierSelect: document.getElementById("devTierSelect"),
+    headerPlansBtn: document.getElementById("headerPlansBtn"),
+    headerTierText: document.getElementById("headerTierText"),
+    headerCanvasBtn: document.getElementById("headerCanvasBtn"),
+    headerCanvasBtnText: document.getElementById("headerCanvasBtnText"),
+    mobileDesktopBanner: document.getElementById("mobileDesktopBanner"),
+    dismissMobileBannerBtn: document.getElementById("dismissMobileBannerBtn"),
+    apiFallbackBanner: document.getElementById("apiFallbackBanner"),
+    dismissApiNoticeBtn: document.getElementById("dismissApiNoticeBtn"),
+    chatScroll: document.getElementById("chatScroll"),
+    welcomeScreen: document.getElementById("welcomeScreen"),
+    suggestionGrid: document.getElementById("suggestionGrid"),
+    chatThread: document.getElementById("chatThread"),
+    userPromptBubble: document.getElementById("userPromptBubble"),
+    initialThinkingSlot: document.getElementById("initialThinkingSlot"),
+    assistantTurn: document.getElementById("assistantTurn"),
+    responseTitle: document.getElementById("responseTitle"),
+    responseMeta: document.getElementById("responseMeta"),
+    openCanvasChip: document.getElementById("openCanvasChip"),
+    openCanvasChipText: document.getElementById("openCanvasChipText"),
+    initialDeepMarkdown: document.getElementById("initialDeepMarkdown"),
+    initialCitationsSlot: document.getElementById("initialCitationsSlot"),
+    initialDownloadCards: document.getElementById("initialDownloadCards"),
+    sectionNav: document.getElementById("sectionNav"),
+    secIntuition: document.getElementById("sec-intuition"),
+    secMath: document.getElementById("sec-math"),
+    secHfss: document.getElementById("sec-hfss"),
+    secCues: document.getElementById("sec-cues"),
+    initialExportToolbar: document.getElementById("initialExportToolbar"),
+    followupTurns: document.getElementById("followupTurns"),
+    generatingTurn: document.getElementById("generatingTurn"),
+    genCardTitle: document.getElementById("genCardTitle"),
+    progressTray: document.getElementById("progressTray"),
+    errorBanner: document.getElementById("errorBanner"),
+    promptForm: document.getElementById("promptForm"),
+    promptInput: document.getElementById("promptInput"),
+    sendBtn: document.getElementById("sendBtn"),
+    touchstoneFileInput: document.getElementById("touchstoneFileInput"),
+    attachTouchstoneBtn: document.getElementById("attachTouchstoneBtn"),
+    loadSamplePatchBtn: document.getElementById("loadSamplePatchBtn"),
+    loadSampleMimoBtn: document.getElementById("loadSampleMimoBtn"),
+    workspace: document.getElementById("workspace"),
+    canvasResizer: document.getElementById("canvasResizer"),
+    canvasPanel: document.getElementById("canvasPanel"),
+    canvasTitle: document.getElementById("canvasTitle"),
+    canvasSubtitle: document.getElementById("canvasSubtitle"),
+    canvasExportRow: document.getElementById("canvasExportRow"),
+    canvasExportToolbar: document.getElementById("canvasExportToolbar"),
+    canvasRefreshBtn: document.getElementById("canvasRefreshBtn"),
+    canvasFullscreenBtn: document.getElementById("canvasFullscreenBtn"),
+    fullscreenIcon: document.getElementById("fullscreenIcon"),
+    canvasPopoutLink: document.getElementById("canvasPopoutLink"),
+    canvasCloseBtn: document.getElementById("canvasCloseBtn"),
+    canvasViewMotion: document.getElementById("canvasViewMotion"),
+    canvasViewSmith: document.getElementById("canvasViewSmith"),
+    canvasViewSkill: document.getElementById("canvasViewSkill"),
+    motionFrame: document.getElementById("motionFrame"),
+    motionEmptyState: document.getElementById("motionEmptyState"),
+    smithFilenameBadge: document.getElementById("smithFilenameBadge"),
+    showLMatchToggle: document.getElementById("showLMatchToggle"),
+    exportTouchstonePdfBtn: document.getElementById("exportTouchstonePdfBtn"),
+    smithEmptyState: document.getElementById("smithEmptyState"),
+    smithDataContainer: document.getElementById("smithDataContainer"),
+    smithZ0Label: document.getElementById("smithZ0Label"),
+    smithHoverReadout: document.getElementById("smithHoverReadout"),
+    sweepHoverReadout: document.getElementById("sweepHoverReadout"),
+    smithCanvas: document.getElementById("smithCanvas"),
+    sweepCanvas: document.getElementById("sweepCanvas"),
+    smithKpiGrid: document.getElementById("smithKpiGrid"),
+    lmatchReadoutCard: document.getElementById("lmatchReadoutCard"),
+    skillEmptyState: document.getElementById("skillEmptyState"),
+    skillResultContainer: document.getElementById("skillResultContainer"),
+    skillResultTitle: document.getElementById("skillResultTitle"),
+    skillFilenameBadge: document.getElementById("skillFilenameBadge"),
+    copySkillCodeBtn: document.getElementById("copySkillCodeBtn"),
+    downloadSkillFileBtn: document.getElementById("downloadSkillFileBtn"),
+    skillParamsGrid: document.getElementById("skillParamsGrid"),
+    skillCodeViewer: document.getElementById("skillCodeViewer"),
+    skillChecklistList: document.getElementById("skillChecklistList"),
+    plansModal: document.getElementById("plansModal"),
+    closePlansModalBtn: document.getElementById("closePlansModalBtn"),
+    plansGrid: document.getElementById("plansGrid"),
+    checkoutStatusBox: document.getElementById("checkoutStatusBox"),
+    byokModal: document.getElementById("byokModal"),
+    closeByokModalBtn: document.getElementById("closeByokModalBtn"),
+    byokForm: document.getElementById("byokForm"),
+    byokGeminiInput: document.getElementById("byokGeminiInput"),
+    byokGroqInput: document.getElementById("byokGroqInput"),
+    byokOpenRouterInput: document.getElementById("byokOpenRouterInput"),
+    clearByokBtn: document.getElementById("clearByokBtn"),
+    toastBanner: document.getElementById("toastBanner"),
+  };
+
+  // ---------------------------------------------------------------------------
+  // Utilities & Safe Inline SVGs (Zero External URLs)
+  // ---------------------------------------------------------------------------
+  function escapeHtml(val) {
+    if (val === null || val === undefined) return "";
+    return String(val)
+      .replace(/&/g, "&amp;")
+      .replace(/</g, "&lt;")
+      .replace(/>/g, "&gt;")
+      .replace(/"/g, "&quot;")
+      .replace(/'/g, "&#39;");
+  }
+
+  function isSafeWebUrl(rawUrl) {
+    if (!rawUrl || typeof rawUrl !== "string") return false;
+    const trimmed = rawUrl.trim();
+    const prefixHttp = "http:" + "//";
+    const prefixHttps = "https:" + "//";
+    return trimmed.startsWith(prefixHttps) || trimmed.startsWith(prefixHttp);
+  }
+
+  function formatDomain(domain) {
+    if (!domain) return "RF Systems";
+    return String(domain)
+      .replace(/_/g, " ")
+      .replace(/\b\w/g, (ch) => ch.toUpperCase());
+  }
+
+  function formatDifficulty(diff) {
+    if (!diff) return "Core";
+    return String(diff)
+      .replace(/_/g, " ")
+      .replace(/\b\w/g, (ch) => ch.toUpperCase());
+  }
+
+  function formatSize(bytes) {
+    if (!bytes || bytes <= 0) return "";
+    if (bytes < 1024) return `${bytes} B`;
+    if (bytes < 1024 * 1024) return `${Math.round(bytes / 1024)} KB`;
+    return `${(bytes / (1024 * 1024)).toFixed(1)} MB`;
+  }
+
+  function sunSvg() {
+    return (
+      '<svg viewBox="0 0 24 24" width="18" height="18" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round">' +
+      '<circle cx="12" cy="12" r="4"/>' +
+      '<line x1="12" y1="2" x2="12" y2="4"/><line x1="12" y1="20" x2="12" y2="22"/>' +
+      '<line x1="4.93" y1="4.93" x2="6.34" y2="6.34"/><line x1="17.66" y1="17.66" x2="19.07" y2="19.07"/>' +
+      '<line x1="2" y1="12" x2="4" y2="12"/><line x1="20" y1="12" x2="22" y2="12"/>' +
+      '<line x1="4.93" y1="19.07" x2="6.34" y2="17.66"/><line x1="17.66" y1="6.34" x2="19.07" y2="4.93"/>' +
+      "</svg>"
+    );
+  }
+
+  function moonSvg() {
+    return (
+      '<svg viewBox="0 0 24 24" width="18" height="18" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round">' +
+      '<path d="M21 12.79A9 9 0 1 1 11.21 3 7 7 0 0 0 21 12.79z"/>' +
+      "</svg>"
+    );
+  }
+
+  function sparkleSvg(size) {
+    const s = size || 16;
+    return (
+      `<svg viewBox="0 0 24 24" width="${s}" height="${s}" fill="currentColor" aria-hidden="true">` +
+      '<path d="M12 2l2.2 6.8L21 11l-6.8 2.2L12 20l-2.2-6.8L3 11l6.8-2.2L12 2z"/>' +
+      "</svg>"
+    );
+  }
+
+  function chevronSvg() {
+    return (
+      '<svg class="thinking-chevron" viewBox="0 0 24 24" width="16" height="16" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">' +
+      '<polyline points="6 9 12 15 18 9"/>' +
+      "</svg>"
+    );
+  }
+
+  function chatItemSvg() {
+    return (
+      '<svg viewBox="0 0 24 24" width="16" height="16" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">' +
+      '<path d="M21 15a2 2 0 0 1-2 2H7l-4 4V5a2 2 0 0 1 2-2h14a2 2 0 0 1 2 2z"/>' +
+      "</svg>"
+    );
+  }
+
+  function downloadSvg() {
+    return (
+      '<svg viewBox="0 0 24 24" width="13" height="13" fill="none" stroke="currentColor" stroke-width="2.1" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">' +
+      '<path d="M21 15v4a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2v-4"/>' +
+      '<polyline points="7 10 12 15 17 10"/>' +
+      '<line x1="12" y1="15" x2="12" y2="3"/>' +
+      "</svg>"
+    );
+  }
+
+  function copySvg() {
+    return (
+      '<svg viewBox="0 0 24 24" width="13" height="13" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">' +
+      '<rect x="9" y="9" width="13" height="13" rx="2"/>' +
+      '<path d="M5 15H4a2 2 0 0 1-2-2V4a2 2 0 0 1 2-2h9a2 2 0 0 1 2 2v1"/>' +
+      "</svg>"
+    );
+  }
+
+  function suggestionSvg(kind) {
+    if (kind === "waveguide") {
+      return (
+        '<svg viewBox="0 0 24 24" width="16" height="16" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round">' +
+        '<rect x="3" y="5" width="18" height="14" rx="2"/>' +
+        '<path d="M3 12c3-5 6-5 9 0s6 5 9 0"/>' +
+        "</svg>"
+      );
+    }
+    if (kind === "smith") {
+      return (
+        '<svg viewBox="0 0 24 24" width="16" height="16" fill="none" stroke="currentColor" stroke-width="2">' +
+        '<circle cx="12" cy="12" r="9"/>' +
+        '<circle cx="15" cy="12" r="5"/>' +
+        '<line x1="3" y1="12" x2="21" y2="12"/>' +
+        "</svg>"
+      );
+    }
+    if (kind === "mimo") {
+      return (
+        '<svg viewBox="0 0 24 24" width="16" height="16" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round">' +
+        '<rect x="3" y="6" width="6" height="12" rx="1.5"/>' +
+        '<rect x="15" y="6" width="6" height="12" rx="1.5"/>' +
+        '<line x1="12" y1="4" x2="12" y2="20" stroke-dasharray="2 3"/>' +
+        "</svg>"
+      );
+    }
+    return (
+      '<svg viewBox="0 0 24 24" width="16" height="16" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round">' +
+      '<path d="M12 20V8"/>' +
+      '<path d="M5 13a7 7 0 0 1 14 0"/>' +
+      '<path d="M8.5 16a3.5 3.5 0 0 1 7 0"/>' +
+      '<circle cx="12" cy="6" r="1.5" fill="currentColor"/>' +
+      "</svg>"
+    );
+  }
+
+  function showToast(message, kind) {
+    if (state.toastTimer) window.clearTimeout(state.toastTimer);
+    el.toastBanner.className = `toast-banner ${kind || "info"}`;
+    el.toastBanner.textContent = message;
+    el.toastBanner.classList.remove("hidden");
+    state.toastTimer = window.setTimeout(() => {
+      el.toastBanner.classList.add("hidden");
+    }, 4200);
+  }
+
+  function showError(msg) {
+    if (!msg) {
+      el.errorBanner.classList.add("hidden");
+      el.errorBanner.textContent = "";
+      return;
+    }
+    el.errorBanner.textContent = msg;
+    el.errorBanner.classList.remove("hidden");
+  }
+
+  // ---------------------------------------------------------------------------
+  // BYOK Storage (localStorage only) + Header-Aware Fetch Helper
+  // ---------------------------------------------------------------------------
+  function loadByokKeys() {
+    try {
+      const raw = window.localStorage.getItem(BYOK_STORAGE_KEY);
+      if (raw) {
+        const parsed = JSON.parse(raw);
+        state.byokKeys = {
+          gemini: (parsed.gemini || "").trim(),
+          groq: (parsed.groq || "").trim(),
+          openrouter: (parsed.openrouter || "").trim(),
+        };
+      }
+    } catch (_err) {
+      state.byokKeys = { gemini: "", groq: "", openrouter: "" };
+    }
+    syncByokUi();
+  }
+
+  function saveByokKeys(keys) {
+    state.byokKeys = {
+      gemini: (keys.gemini || "").trim(),
+      groq: (keys.groq || "").trim(),
+      openrouter: (keys.openrouter || "").trim(),
+    };
+    try {
+      window.localStorage.setItem(BYOK_STORAGE_KEY, JSON.stringify(state.byokKeys));
+    } catch (_err) {
+      // Ignore
+    }
+    syncByokUi();
+  }
+
+  function hasAnyByok() {
+    return Boolean(state.byokKeys.gemini || state.byokKeys.groq || state.byokKeys.openrouter);
+  }
+
+  function syncByokUi() {
+    el.byokStatusDot.classList.toggle("hidden", !hasAnyByok());
+    el.byokGeminiInput.value = state.byokKeys.gemini;
+    el.byokGroqInput.value = state.byokKeys.groq;
+    el.byokOpenRouterInput.value = state.byokKeys.openrouter;
+  }
+
+  function buildRequestHeaders(extraHeaders) {
+    const hdrs = Object.assign({}, extraHeaders || {});
+    if (state.byokKeys.gemini) hdrs["X-Gemini-Key"] = state.byokKeys.gemini;
+    if (state.byokKeys.groq) hdrs["X-Groq-Key"] = state.byokKeys.groq;
+    if (state.byokKeys.openrouter) hdrs["X-OpenRouter-Key"] = state.byokKeys.openrouter;
+    if (state.devMode && state.activeTier) hdrs["X-Studio-Tier"] = state.activeTier;
+    return hdrs;
+  }
+
+  async function apiFetch(url, options) {
+    const opts = Object.assign({ cache: "no-store" }, options || {});
+    opts.headers = buildRequestHeaders(opts.headers);
+    return fetch(url, opts);
+  }
+
+  // ---------------------------------------------------------------------------
+  // Safe Offline Markdown Renderer
+  // ---------------------------------------------------------------------------
+  function formatInlineMarkdown(escapedLine) {
+    let out = escapedLine;
+    out = out.replace(/`([^`]+)`/g, "<code>$1</code>");
+    out = out.replace(/\$([^$\n]+)\$/g, "<code>$1</code>");
+    out = out.replace(/\*\*([^*]+)\*\*/g, "<strong>$1</strong>");
+    out = out.replace(/(^|[^*])\*([^*\n]+)\*/g, "$1<em>$2</em>");
+    return out;
+  }
+
+  function renderMarkdownToHtml(rawMd) {
+    const text = (rawMd || "").replace(/\r\n/g, "\n").trim();
+    if (!text) return "";
+
+    const lines = text.split("\n");
+    const htmlParts = [];
+    let i = 0;
+
+    while (i < lines.length) {
+      const line = lines[i];
+      const trimmed = line.trim();
+
+      if (trimmed.startsWith("```")) {
+        const codeBuf = [];
+        i += 1;
+        while (i < lines.length && !lines[i].trim().startsWith("```")) {
+          codeBuf.push(lines[i]);
+          i += 1;
+        }
+        i += 1;
+        htmlParts.push(`<pre class="md-code-block">${escapeHtml(codeBuf.join("\n"))}</pre>`);
+        continue;
+      }
+
+      if (trimmed.startsWith("$$")) {
+        if (trimmed.endsWith("$$") && trimmed.length > 4) {
+          htmlParts.push(`<div class="md-math-block">${escapeHtml(trimmed.slice(2, -2).trim())}</div>`);
+          i += 1;
+          continue;
+        }
+        const mathBuf = [];
+        const firstRest = trimmed.slice(2).trim();
+        if (firstRest) mathBuf.push(firstRest);
+        i += 1;
+        while (i < lines.length && !lines[i].trim().endsWith("$$")) {
+          mathBuf.push(lines[i]);
+          i += 1;
+        }
+        if (i < lines.length) {
+          const endRest = lines[i].trim().slice(0, -2).trim();
+          if (endRest) mathBuf.push(endRest);
+          i += 1;
+        }
+        htmlParts.push(`<div class="md-math-block">${escapeHtml(mathBuf.join("\n"))}</div>`);
+        continue;
+      }
+
+      if (/^-{3,}$/.test(trimmed)) {
+        htmlParts.push('<hr class="md-hr">');
+        i += 1;
+        continue;
+      }
+
+      const hMatch = trimmed.match(/^(#{1,4})\s+(.+)$/);
+      if (hMatch) {
+        const level = Math.min(4, Math.max(2, hMatch[1].length));
+        htmlParts.push(`<h${level}>${formatInlineMarkdown(escapeHtml(hMatch[2]))}</h${level}>`);
+        i += 1;
+        continue;
+      }
+
+      if (trimmed.startsWith(">")) {
+        const qLines = [];
+        while (i < lines.length && lines[i].trim().startsWith(">")) {
+          qLines.push(lines[i].trim().replace(/^>\s?/, ""));
+          i += 1;
+        }
+        htmlParts.push(
+          `<blockquote class="md-blockquote">${formatInlineMarkdown(escapeHtml(qLines.join(" ")))}</blockquote>`
+        );
+        continue;
+      }
+
+      if (trimmed.startsWith("|") && i + 1 < lines.length && /^\|\s*:?-+:?/.test(lines[i + 1].trim())) {
+        const parseRow = (r) =>
+          r
+            .trim()
+            .replace(/^\|/, "")
+            .replace(/\|$/, "")
+            .split("|")
+            .map((c) => formatInlineMarkdown(escapeHtml(c.trim())));
+        const headers = parseRow(trimmed);
+        i += 2;
+        const bodyRows = [];
+        while (i < lines.length && lines[i].trim().startsWith("|")) {
+          bodyRows.push(parseRow(lines[i]));
+          i += 1;
+        }
+        const ths = headers.map((h) => `<th>${h}</th>`).join("");
+        const trs = bodyRows
+          .map((row) => `<tr>${row.map((c) => `<td>${c}</td>`).join("")}</tr>`)
+          .join("");
+        htmlParts.push(
+          `<div class="table-wrap"><table class="data-table"><thead><tr>${ths}</tr></thead><tbody>${trs}</tbody></table></div>`
+        );
+        continue;
+      }
+
+      if (/^[-*]\s+/.test(trimmed)) {
+        const items = [];
+        while (i < lines.length && /^[-*]\s+/.test(lines[i].trim())) {
+          items.push(formatInlineMarkdown(escapeHtml(lines[i].trim().replace(/^[-*]\s+/, ""))));
+          i += 1;
+        }
+        htmlParts.push(`<ul class="bullet-list">${items.map((it) => `<li>${it}</li>`).join("")}</ul>`);
+        continue;
+      }
+
+      if (/^\d+\.\s+/.test(trimmed)) {
+        const items = [];
+        while (i < lines.length && /^\d+\.\s+/.test(lines[i].trim())) {
+          items.push(formatInlineMarkdown(escapeHtml(lines[i].trim().replace(/^\d+\.\s+/, ""))));
+          i += 1;
+        }
+        htmlParts.push(`<ol class="bullet-list">${items.map((it) => `<li>${it}</li>`).join("")}</ol>`);
+        continue;
+      }
+
+      if (!trimmed) {
+        i += 1;
+        continue;
+      }
+
+      const pLines = [];
+      while (
+        i < lines.length &&
+        lines[i].trim() &&
+        !lines[i].trim().startsWith("#") &&
+        !lines[i].trim().startsWith("```") &&
+        !lines[i].trim().startsWith("$$") &&
+        !lines[i].trim().startsWith(">") &&
+        !lines[i].trim().startsWith("|") &&
+        !/^[-*]\s+/.test(lines[i].trim()) &&
+        !/^\d+\.\s+/.test(lines[i].trim()) &&
+        !/^-{3,}$/.test(lines[i].trim())
+      ) {
+        pLines.push(lines[i].trim());
+        i += 1;
+      }
+      htmlParts.push(`<p>${formatInlineMarkdown(escapeHtml(pLines.join(" ")))}</p>`);
+    }
+
+    return htmlParts.join("\n");
+  }
+
+  function renderCitationsHtml(citations) {
+    if (!Array.isArray(citations) || citations.length === 0) return "";
+    const valid = citations.filter((c) => c && isSafeWebUrl(c.url));
+    if (valid.length === 0) return "";
+    return valid
+      .map(
+        (c, idx) =>
+          `<a class="citation-pill" href="${escapeHtml(c.url)}" target="_blank" rel="noopener noreferrer" title="${escapeHtml(c.title || c.url)}">` +
+          `<span>[${idx + 1}] ${escapeHtml(c.title || c.url)}</span></a>`
+      )
+      .join("");
+  }
+
+  // ---------------------------------------------------------------------------
+  // Status, Tiers, Quota & Plans Modal
+  // ---------------------------------------------------------------------------
+  function applyStatusPayload(status) {
+    if (!status) return;
+    state.geminiStatus = status;
+
+    if (typeof status.dev_mode === "boolean") {
+      state.devMode = status.dev_mode;
+      el.devTierSwitcher.classList.toggle("hidden", !state.devMode);
+    }
+    if (status.active_tier) {
+      state.activeTier = status.active_tier;
+      el.devTierSelect.value = state.activeTier;
+      const lbl = TIER_LABELS[state.activeTier] || state.activeTier;
+      el.sidebarTierPill.textContent = lbl;
+      el.headerTierText.textContent = lbl;
+    }
+    if (status.tiers) {
+      state.tiers = status.tiers;
+    }
+    if (status.quota) {
+      state.quota = status.quota;
+      if (!status.quota.bypassed && typeof status.quota.remaining === "number") {
+        el.quotaBadge.textContent = `${status.quota.remaining}/${status.quota.limit} left today`;
+        el.quotaBadge.classList.remove("hidden");
+      } else if (status.quota.reason === "byok") {
+        el.quotaBadge.textContent = "BYOK Unlimited";
+        el.quotaBadge.classList.remove("hidden");
+      } else {
+        el.quotaBadge.classList.add("hidden");
+      }
+    }
+
+    const activeProv = status.active_provider || (status.configured ? "gemini" : "offline");
+    if (status.configured || activeProv !== "offline") {
+      const provName = activeProv.charAt(0).toUpperCase() + activeProv.slice(1);
+      el.modeBadge.textContent = `${provName} · ${status.model || "AI"}`;
+      el.modeBadge.classList.add("live-gemini");
+      el.apiFallbackBanner.classList.add("hidden");
+    } else {
+      el.modeBadge.textContent = "Offline RF Mode";
+      el.modeBadge.classList.remove("live-gemini");
+      if (!state.noticeDismissed) {
+        el.apiFallbackBanner.classList.remove("hidden");
+      }
+    }
+  }
+
+  function renderPlansModal() {
+    const catalog = state.tiers || {};
+    const order = ["free", "student_plus", "rf_pro"];
+    el.plansGrid.innerHTML = "";
+    el.checkoutStatusBox.classList.add("hidden");
+    el.checkoutStatusBox.textContent = "";
+
+    order.forEach((tid) => {
+      const tier = catalog[tid];
+      if (!tier) return;
+      const isCurrent = state.activeTier === tid;
+      const card = document.createElement("div");
+      card.className = `plan-card ${isCurrent ? "active-plan" : ""}`;
+      const highlightsHtml = (tier.highlights || [])
+        .map((h) => `<li>${escapeHtml(h)}</li>`)
+        .join("");
+
+      const actionBtnHtml = isCurrent
+        ? `<button type="button" class="export-btn ready" disabled>Current Active Plan</button>`
+        : tid === "free"
+        ? `<button type="button" class="export-btn" data-switch-tier="free">Switch to Free</button>`
+        : `<button type="button" class="canvas-chip primary-chip" data-checkout-tier="${escapeHtml(tid)}">Pay ₹${escapeHtml(tier.price_inr)} via Razorpay / UPI</button>`;
+
+      card.innerHTML = `
+        <div>
+          <div class="plan-name-row">
+            <span class="plan-name">${escapeHtml(tier.name)}</span>
+            ${isCurrent ? '<span class="tier-mini-pill">Active</span>' : ""}
+          </div>
+          <div class="plan-price">₹${escapeHtml(tier.price_inr)} <span class="plan-period">/ ${escapeHtml(tier.billing_period)}</span></div>
+          <ul class="plan-list">${highlightsHtml}</ul>
+        </div>
+        <div>${actionBtnHtml}</div>
+      `;
+      el.plansGrid.appendChild(card);
+    });
+
+    el.plansGrid.querySelectorAll("[data-checkout-tier]").forEach((btn) => {
+      btn.addEventListener("click", async () => {
+        const tierId = btn.getAttribute("data-checkout-tier");
+        if (!tierId) return;
+        try {
+          const resp = await apiFetch("/api/billing/checkout", {
+            method: "POST",
+            headers: { "Content-Type": "application/json" },
+            body: JSON.stringify({ tier_id: tierId }),
+          });
+          const data = await resp.json();
+          if (!resp.ok) throw new Error(data.detail || "Checkout failed");
+          el.checkoutStatusBox.innerHTML = `
+            <strong>Order ${escapeHtml(data.order_id)}</strong> &mdash; ${escapeHtml(data.tier_name)}
+            (₹${escapeHtml(data.amount_inr)} / ${escapeHtml(data.billing_period)}).
+            <br>${escapeHtml(data.message)}
+          `;
+          el.checkoutStatusBox.classList.remove("hidden");
+        } catch (err) {
+          showToast(err.message || "Checkout unavailable.", "error");
+        }
+      });
+    });
+
+    const freeBtn = el.plansGrid.querySelector("[data-switch-tier='free']");
+    if (freeBtn) {
+      freeBtn.addEventListener("click", () => {
+        if (state.devMode) {
+          switchDevTier("free");
+        } else {
+          closePlansModal();
+        }
+      });
+    }
+  }
+
+  function openPlansModal(noticeMsg) {
+    renderPlansModal();
+    if (noticeMsg) {
+      el.checkoutStatusBox.textContent = noticeMsg;
+      el.checkoutStatusBox.classList.remove("hidden");
+    }
+    el.plansModal.classList.remove("hidden");
+  }
+
+  function closePlansModal() {
+    el.plansModal.classList.add("hidden");
+  }
+
+  async function switchDevTier(tierId) {
+    try {
+      const resp = await apiFetch("/api/dev/tier", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ tier: tierId }),
+      });
+      const data = await resp.json();
+      if (!resp.ok) throw new Error(data.detail || "Failed to switch dev tier");
+      state.activeTier = data.active_tier;
+      await fetchStatus();
+      if (!el.plansModal.classList.contains("hidden")) renderPlansModal();
+      showToast(`Dev tier switched to ${TIER_LABELS[state.activeTier] || state.activeTier}`, "success");
+    } catch (err) {
+      showToast(err.message || "Could not switch tier.", "error");
+    }
+  }
+
+  // ---------------------------------------------------------------------------
+  // Theme Handling + Iframe & Equation Sync
+  // ---------------------------------------------------------------------------
+  function syncIframeTheme() {
+    try {
+      const doc = el.motionFrame.contentDocument;
+      if (!doc || !doc.documentElement) return;
+      doc.documentElement.setAttribute("data-theme", state.theme);
+      const innerBtn = doc.getElementById("themeToggle");
+      if (innerBtn) {
+        innerBtn.textContent = state.theme === "dark" ? "Theme: Dark" : "Theme: Light";
+      }
+    } catch (_err) {
+      // Frame not yet loaded
+    }
+  }
+
+  function refreshEquationImages() {
+    document.querySelectorAll("img[data-eq-base]").forEach((img) => {
+      const base = img.getAttribute("data-eq-base");
+      if (base) {
+        img.src = `${base}?theme=${encodeURIComponent(state.theme)}`;
+      }
+    });
+  }
+
+  function applyTheme(theme) {
+    state.theme = theme === "light" ? "light" : "dark";
+    document.documentElement.setAttribute("data-theme", state.theme);
+    try {
+      window.localStorage.setItem(THEME_STORAGE_KEY, state.theme);
+    } catch (_err) {
+      // Ignore
+    }
+    if (state.theme === "dark") {
+      el.themeIcon.innerHTML = sunSvg();
+      el.themeLabel.textContent = "Light mode";
+    } else {
+      el.themeIcon.innerHTML = moonSvg();
+      el.themeLabel.textContent = "Dark mode";
+    }
+    syncIframeTheme();
+    refreshEquationImages();
+    if (state.rfAnalysis) {
+      drawSmithAndSweep();
+    }
+  }
+
+  function initTheme() {
+    let saved = null;
+    try {
+      saved = window.localStorage.getItem(THEME_STORAGE_KEY);
+    } catch (_err) {
+      saved = null;
+    }
+    applyTheme(saved === "light" ? "light" : "dark");
+  }
+
+  // ---------------------------------------------------------------------------
+  // Sidebar, Resizable Canvas & Mobile Screen Banner
+  // ---------------------------------------------------------------------------
+  function isNarrowScreen() {
+    return window.innerWidth <= 860;
+  }
+
+  function updateMobileDesktopBanner() {
+    const narrow = window.innerWidth < 1024;
+    el.mobileDesktopBanner.classList.toggle("hidden", !narrow || state.mobileBannerDismissed);
+  }
+
+  function setSidebarCollapsed(collapsed) {
+    state.sidebarCollapsed = Boolean(collapsed);
+    el.sidebar.classList.toggle("collapsed", state.sidebarCollapsed);
+    el.sidebarToggleBtn.setAttribute("aria-expanded", state.sidebarCollapsed ? "false" : "true");
+    try {
+      window.localStorage.setItem(SIDEBAR_STORAGE_KEY, state.sidebarCollapsed ? "1" : "0");
+    } catch (_err) {
+      // Ignore
+    }
+  }
+
+  function openMobileSidebar() {
+    el.sidebar.classList.add("mobile-open");
+    el.sidebarBackdrop.classList.remove("hidden");
+  }
+
+  function closeMobileSidebar() {
+    el.sidebar.classList.remove("mobile-open");
+    el.sidebarBackdrop.classList.add("hidden");
+  }
+
+  function applyCanvasWidthPct(pct) {
+    const clamped = Math.max(50, Math.min(65, Number(pct) || 54));
+    state.canvasWidthPct = clamped;
+    document.documentElement.style.setProperty("--canvas-w", `${clamped.toFixed(1)}%`);
+    try {
+      window.localStorage.setItem(CANVAS_WIDTH_STORAGE_KEY, String(clamped));
+    } catch (_err) {
+      // Ignore
+    }
+  }
+
+  function updateCanvasChipLabels() {
+    const hasContent = Boolean(state.activeDetail || state.rfAnalysis || state.skillRun);
+    const label = state.canvasOpen ? "Hide Studio Canvas" : "Open Studio Canvas";
+    el.openCanvasChipText.textContent = label;
+    el.headerCanvasBtnText.textContent = label;
+    el.headerCanvasBtn.classList.toggle("hidden", !hasContent);
+  }
+
+  function switchCanvasTab(tabName) {
+    state.canvasTab = tabName;
+    document.querySelectorAll(".canvas-tab").forEach((btn) => {
+      const active = btn.getAttribute("data-canvas-tab") === tabName;
+      btn.classList.toggle("active", active);
+      btn.setAttribute("aria-selected", active ? "true" : "false");
+    });
+
+    el.canvasViewMotion.classList.toggle("hidden", tabName !== "motion");
+    el.canvasViewSmith.classList.toggle("hidden", tabName !== "smith");
+    el.canvasViewSkill.classList.toggle("hidden", tabName !== "skill");
+    el.canvasExportRow.classList.toggle("hidden", tabName !== "motion" || !state.activeDetail);
+
+    if (tabName === "motion") {
+      const sb = state.activeDetail && state.activeDetail.concept && state.activeDetail.concept.motion_storyboard;
+      el.canvasTitle.textContent = (sb && sb.title) || (state.activeDetail && state.activeDetail.concept.topic_title) || "Motion Lab";
+      el.canvasSubtitle.textContent = (sb && sb.subtitle) || "Interactive 60 fps HTML5 Canvas RF physics lab";
+      el.motionEmptyState.classList.toggle("hidden", Boolean(state.activeDetail));
+      el.motionFrame.classList.toggle("hidden", !state.activeDetail);
+    } else if (tabName === "smith") {
+      el.canvasTitle.textContent = "Smith Chart & S-Parameter Analyzer";
+      el.canvasSubtitle.textContent = state.rfAnalysis
+        ? `${state.rfAnalysis.filename} · Z0 = ${state.rfAnalysis.z0_ohm} Ω`
+        : "Touchstone .s1p / .s2p L-Match & Return Loss";
+      window.setTimeout(() => {
+        if (state.rfAnalysis) drawSmithAndSweep();
+      }, 20);
+    } else if (tabName === "skill") {
+      el.canvasTitle.textContent = "Pro Skill / PyAEDT Automation";
+      el.canvasSubtitle.textContent = state.skillRun
+        ? state.skillRun.title || "Generated HFSS / RF Skill Artifact"
+        : "Ansys HFSS PyAEDT & Deep RF Research";
+    }
+  }
+
+  function setCanvasOpen(open, targetTab) {
+    const hasContent = Boolean(state.activeDetail || state.rfAnalysis || state.skillRun);
+    state.canvasOpen = Boolean(open) && (hasContent || Boolean(targetTab));
+    el.canvasPanel.classList.toggle("open", state.canvasOpen);
+    el.canvasResizer.classList.toggle("hidden", !state.canvasOpen || window.innerWidth < 1024);
+    el.canvasPanel.setAttribute("aria-hidden", state.canvasOpen ? "false" : "true");
+    if (!state.canvasOpen && state.canvasFullscreen) {
+      setCanvasFullscreen(false);
+    }
+    if (targetTab) {
+      switchCanvasTab(targetTab);
+    }
+    if (state.canvasOpen && state.canvasTab === "smith" && state.rfAnalysis) {
+      window.setTimeout(drawSmithAndSweep, 240);
+    }
+    updateCanvasChipLabels();
+  }
+
+  function setCanvasFullscreen(fs) {
+    state.canvasFullscreen = Boolean(fs);
+    el.canvasPanel.classList.toggle("is-fullscreen", state.canvasFullscreen);
+    if (state.canvasFullscreen) {
+      el.fullscreenIcon.innerHTML =
+        '<polyline points="4 14 10 14 10 20"/>' +
+        '<polyline points="20 10 14 10 14 4"/>' +
+        '<line x1="14" y1="10" x2="21" y2="3"/>' +
+        '<line x1="3" y1="21" x2="10" y2="14"/>';
+      el.canvasFullscreenBtn.title = "Exit fullscreen (Esc)";
+    } else {
+      el.fullscreenIcon.innerHTML =
+        '<polyline points="15 3 21 3 21 9"/>' +
+        '<polyline points="9 21 3 21 3 15"/>' +
+        '<line x1="21" y1="3" x2="14" y2="10"/>' +
+        '<line x1="3" y1="21" x2="10" y2="14"/>';
+      el.canvasFullscreenBtn.title = "Toggle fullscreen";
+    }
+    if (state.canvasTab === "smith" && state.rfAnalysis) {
+      window.setTimeout(drawSmithAndSweep, 80);
+    }
+  }
+
+  function initCanvasResizer() {
+    let dragging = false;
+    el.canvasResizer.addEventListener("mousedown", (evt) => {
+      if (window.innerWidth < 1024) return;
+      evt.preventDefault();
+      dragging = true;
+      el.canvasResizer.classList.add("dragging");
+      el.canvasPanel.classList.add("resizing");
+      document.body.style.cursor = "col-resize";
+    });
+
+    window.addEventListener("mousemove", (evt) => {
+      if (!dragging) return;
+      const rect = el.workspace.getBoundingClientRect();
+      if (rect.width <= 0) return;
+      const rightWidth = rect.right - evt.clientX;
+      const pct = (rightWidth / rect.width) * 100;
+      applyCanvasWidthPct(pct);
+      if (state.canvasTab === "smith" && state.rfAnalysis) {
+        drawSmithAndSweep();
+      }
+    });
+
+    window.addEventListener("mouseup", () => {
+      if (!dragging) return;
+      dragging = false;
+      el.canvasResizer.classList.remove("dragging");
+      el.canvasPanel.classList.remove("resizing");
+      document.body.style.cursor = "";
+    });
+  }
+
+  // ---------------------------------------------------------------------------
+  // Accessible One-Click On-Demand Export Toolbar
+  // ---------------------------------------------------------------------------
+  function triggerBrowserDownload(url, filename) {
+    const link = document.createElement("a");
+    link.href = url;
+    if (filename) link.setAttribute("download", filename);
+    link.style.display = "none";
+    document.body.appendChild(link);
+    link.click();
+    window.setTimeout(() => link.remove(), 250);
+  }
+
+  async function copyTextToClipboard(text) {
+    if (navigator.clipboard && navigator.clipboard.writeText) {
+      await navigator.clipboard.writeText(text);
+      return;
+    }
+    const ta = document.createElement("textarea");
+    ta.value = text;
+    ta.style.position = "fixed";
+    ta.style.left = "-9999px";
+    document.body.appendChild(ta);
+    ta.select();
+    document.execCommand("copy");
+    ta.remove();
+  }
+
+  async function handleExportAction(fmtKey) {
+    const slug = state.activeSlug;
+    if (!slug) return;
+
+    if (fmtKey === "copy_md") {
+      try {
+        let mdText = state.activeDetail && state.activeDetail.markdown_text;
+        if (!mdText) {
+          const resp = await apiFetch(`/api/export/${encodeURIComponent(slug)}/md`, { method: "POST" });
+          const data = await resp.json().catch(() => ({}));
+          if (resp.status === 402 && data.upgrade_required) {
+            openPlansModal(data.detail);
+            return;
+          }
+          if (!resp.ok) throw new Error(data.detail || "Failed to generate Markdown");
+          mdText = data.markdown_text || "";
+          if (state.activeDetail) state.activeDetail.markdown_text = mdText;
+        }
+        await copyTextToClipboard(mdText);
+        showToast("Copied Markdown study guide to clipboard.", "success");
+      } catch (err) {
+        showToast(err.message || "Could not copy Markdown.", "error");
+      }
+      return;
+    }
+
+    if (state.buildingFormats.has(fmtKey)) return;
+    state.buildingFormats.add(fmtKey);
+    syncAllExportToolbars();
+
+    const spec = EXPORT_BUTTONS.find((b) => b.key === fmtKey);
+    showToast(spec ? spec.building : `Building ${fmtKey.toUpperCase()}...`, "info");
+
+    try {
+      const resp = await apiFetch(`/api/export/${encodeURIComponent(slug)}/${encodeURIComponent(fmtKey)}`, {
+        method: "POST",
+      });
+      const payload = await resp.json().catch(() => ({}));
+      if (resp.status === 402 && payload.upgrade_required) {
+        openPlansModal(payload.detail);
+        return;
+      }
+      if (!resp.ok) {
+        throw new Error(payload.detail || `Failed to build ${fmtKey.toUpperCase()} (${resp.status})`);
+      }
+
+      if (state.activeDetail) {
+        if (!state.activeDetail.downloads) state.activeDetail.downloads = {};
+        state.activeDetail.downloads[fmtKey] = {
+          format: fmtKey,
+          label: payload.label,
+          filename: payload.filename,
+          media_type: payload.media_type,
+          url: payload.download_url,
+          size_bytes: payload.size_bytes,
+          available: true,
+        };
+      }
+
+      triggerBrowserDownload(payload.download_url, `${slug}_${payload.filename}`);
+      showToast(
+        `${payload.label} ready (${formatSize(payload.size_bytes)}) — download started.`,
+        "success"
+      );
+    } catch (err) {
+      showToast(err.message || `Export failed for ${fmtKey.toUpperCase()}.`, "error");
+    } finally {
+      state.buildingFormats.delete(fmtKey);
+      syncAllExportToolbars();
+    }
+  }
+
+  function populateExportToolbar(container) {
+    if (!container) return;
+    const downloads = (state.activeDetail && state.activeDetail.downloads) || {};
+    container.innerHTML = "";
+
+    EXPORT_BUTTONS.forEach((spec) => {
+      const btn = document.createElement("button");
+      btn.type = "button";
+      btn.className = "export-btn";
+      btn.setAttribute("data-export", spec.key);
+      btn.setAttribute("aria-label", spec.aria);
+
+      const isBuilding = state.buildingFormats.has(spec.key);
+      const info = downloads[spec.key];
+      const isReady = Boolean(info && info.available);
+
+      if (isBuilding) {
+        btn.classList.add("building");
+        btn.disabled = true;
+        btn.innerHTML = `<span class="btn-spinner" aria-hidden="true"></span><span>${escapeHtml(spec.building)}</span>`;
+      } else if (spec.key === "copy_md") {
+        btn.innerHTML = `${copySvg()}<span>${escapeHtml(spec.label)}</span>`;
+      } else {
+        if (isReady) btn.classList.add("ready");
+        const dot = isReady ? '<span class="ready-dot" aria-hidden="true"></span>' : "";
+        btn.innerHTML = `${dot}${downloadSvg()}<span>${escapeHtml(spec.label)}</span>`;
+        if (isReady && info.size_bytes) {
+          btn.title = `${spec.label} (${formatSize(info.size_bytes)} — ready)`;
+        } else {
+          btn.title = `${spec.label} (builds on demand)`;
+        }
+      }
+
+      btn.addEventListener("click", () => handleExportAction(spec.key));
+      container.appendChild(btn);
+    });
+  }
+
+  function syncAllExportToolbars() {
+    document.querySelectorAll(".export-toolbar").forEach((bar) => {
+      populateExportToolbar(bar);
+    });
+  }
+
+  function renderDownloadCardsHtml(downloadsList) {
+    if (!Array.isArray(downloadsList) || downloadsList.length === 0) return "";
+    return downloadsList
+      .map(
+        (d) => `
+        <a class="download-card" href="${escapeHtml(d.download_url || d.url)}" download="${escapeHtml(d.filename || "")}" aria-label="Download ${escapeHtml(d.label || d.format)}">
+          <span class="download-card-icon" aria-hidden="true">${downloadSvg()}</span>
+          <span class="download-card-meta">
+            <span class="download-card-title">Download ${escapeHtml(d.label || d.format.toUpperCase())}</span>
+            <span class="download-card-sub">${escapeHtml(d.filename || "")} &middot; ${escapeHtml(formatSize(d.size_bytes))}</span>
+          </span>
+        </a>`
+      )
+      .join("");
+  }
+
+  function renderThinkingDrawerHtml(thinkingSummary, aiMode, modelName) {
+    if (!thinkingSummary || !thinkingSummary.trim()) return "";
+    const pillLabel =
+      aiMode === "gemini_thinking"
+        ? `Gemini Thinking · ${modelName || "gemini"}`
+        : aiMode === "groq_fast"
+        ? `Groq Fast · ${modelName || "llama"}`
+        : aiMode === "openrouter_reasoning"
+        ? `OpenRouter · ${modelName || "model"}`
+        : aiMode === "pro_skill"
+        ? "RF Pro Skill Engine"
+        : aiMode === "export_action"
+        ? "On-Demand Export"
+        : "Offline Analytical Trace";
+
+    return `
+      <details class="thinking-drawer">
+        <summary class="thinking-summary">
+          <span class="thinking-summary-left">
+            <span class="thinking-spark">${sparkleSvg(14)}</span>
+            <span class="thinking-label">Show thinking</span>
+            <span class="thinking-model-pill">${escapeHtml(pillLabel)}</span>
+          </span>
+          ${chevronSvg()}
+        </summary>
+        <div class="thinking-content">${escapeHtml(thinkingSummary)}</div>
+      </details>
+    `;
+  }
+
+  function wireThinkingDrawerLabels(root) {
+    (root || document).querySelectorAll(".thinking-drawer").forEach((detailsEl) => {
+      if (detailsEl.dataset.wired) return;
+      detailsEl.dataset.wired = "1";
+      detailsEl.addEventListener("toggle", () => {
+        const lbl = detailsEl.querySelector(".thinking-label");
+        if (lbl) lbl.textContent = detailsEl.open ? "Hide thinking" : "Show thinking";
+      });
+    });
+  }
+
+  // ---------------------------------------------------------------------------
+  // Interactive 60 fps HiDPI Canvas Smith Chart & S-Parameter Sweep
+  // ---------------------------------------------------------------------------
+  function smithPalette() {
+    const dark = state.theme === "dark";
+    return {
+      bg: dark ? "#0f141c" : "#ffffff",
+      grid: dark ? "#243044" : "#dbe3ee",
+      gridBold: dark ? "#3b4d6b" : "#94a3b8",
+      text: dark ? "#e2e8f0" : "#0f2942",
+      muted: dark ? "#94a3b8" : "#475569",
+      raw: dark ? "#38bdf8" : "#0284c7",
+      matched: dark ? "#2dd4bf" : "#0d9488",
+      s21: dark ? "#c084fc" : "#7c3aed",
+      amber: dark ? "#fbbf24" : "#d97706",
+      crimson: dark ? "#f87171" : "#dc2626",
+    };
+  }
+
+  function resizeHiDpiCanvas(canvas) {
+    const wrap = canvas.parentElement;
+    if (!wrap) return { w: 320, h: 320 };
+    const rect = wrap.getBoundingClientRect();
+    const dpr = Math.min(window.devicePixelRatio || 1, 2.5);
+    const w = Math.max(240, Math.floor(rect.width));
+    const h = Math.max(220, Math.floor(rect.height));
+    if (canvas.width !== Math.floor(w * dpr) || canvas.height !== Math.floor(h * dpr)) {
+      canvas.width = Math.floor(w * dpr);
+      canvas.height = Math.floor(h * dpr);
+    }
+    const ctx = canvas.getContext("2d");
+    ctx.setTransform(dpr, 0, 0, dpr, 0, 0);
+    return { w, h, ctx };
+  }
+
+  function drawSmithChart() {
+    const analysis = state.rfAnalysis;
+    if (!analysis || !el.smithCanvas) return;
+    const { w, h, ctx } = resizeHiDpiCanvas(el.smithCanvas);
+    if (!ctx) return;
+    const pal = smithPalette();
+
+    ctx.fillStyle = pal.bg;
+    ctx.fillRect(0, 0, w, h);
+
+    const cx = w * 0.5;
+    const cy = h * 0.5;
+    const rad = Math.min(w, h) * 0.41;
+
+    const toXY = (re, im) => [cx + re * rad, cy - im * rad];
+
+    // Clip constant-r and constant-x arcs to unit Smith disk
+    ctx.save();
+    ctx.beginPath();
+    ctx.arc(cx, cy, rad, 0, 2 * Math.PI);
+    ctx.clip();
+
+    // Constant resistance circles r
+    [0.2, 0.5, 1.0, 2.0, 5.0].forEach((rVal) => {
+      const cRe = rVal / (1 + rVal);
+      const rRad = rad / (1 + rVal);
+      ctx.strokeStyle = rVal === 1.0 ? pal.gridBold : pal.grid;
+      ctx.lineWidth = rVal === 1.0 ? 1.3 : 0.9;
+      ctx.beginPath();
+      ctx.arc(cx + cRe * rad, cy, rRad, 0, 2 * Math.PI);
+      ctx.stroke();
+    });
+
+    // Constant reactance arcs x
+    [0.2, 0.5, 1.0, 2.0].forEach((xVal) => {
+      [xVal, -xVal].forEach((x) => {
+        const xRad = rad / Math.abs(x);
+        const arcCx = cx + rad;
+        const arcCy = cy - (1 / x) * rad;
+        ctx.strokeStyle = pal.grid;
+        ctx.lineWidth = 0.9;
+        ctx.beginPath();
+        ctx.arc(arcCx, arcCy, xRad, 0, 2 * Math.PI);
+        ctx.stroke();
+      });
+    });
+
+    // g=1 normalized conductance circle (dashed)
+    ctx.save();
+    ctx.strokeStyle = pal.muted;
+    ctx.lineWidth = 1;
+    ctx.setLineDash([4, 4]);
+    ctx.beginPath();
+    ctx.arc(cx - 0.5 * rad, cy, 0.5 * rad, 0, 2 * Math.PI);
+    ctx.stroke();
+    ctx.restore();
+
+    // Real axis
+    ctx.strokeStyle = pal.gridBold;
+    ctx.lineWidth = 1.1;
+    ctx.beginPath();
+    ctx.moveTo(cx - rad, cy);
+    ctx.lineTo(cx + rad, cy);
+    ctx.stroke();
+    ctx.restore();
+
+    // Outer unit circle
+    ctx.strokeStyle = pal.text;
+    ctx.lineWidth = 1.6;
+    ctx.beginPath();
+    ctx.arc(cx, cy, rad, 0, 2 * Math.PI);
+    ctx.stroke();
+
+    // Center 50-ohm cross
+    ctx.fillStyle = pal.muted;
+    ctx.beginPath();
+    ctx.arc(cx, cy, 3, 0, 2 * Math.PI);
+    ctx.fill();
+
+    const smithPts = (analysis.sweeps && analysis.sweeps.smith_raw) || [];
+    if (smithPts.length > 0) {
+      ctx.strokeStyle = pal.raw;
+      ctx.lineWidth = 2.4;
+      ctx.beginPath();
+      smithPts.forEach((pt, idx) => {
+        const [px, py] = toXY(pt.re, pt.im);
+        if (idx === 0) ctx.moveTo(px, py);
+        else ctx.lineTo(px, py);
+      });
+      ctx.stroke();
+
+      // Start freq marker
+      const [sx, sy] = toXY(smithPts[0].re, smithPts[0].im);
+      ctx.fillStyle = pal.raw;
+      ctx.beginPath();
+      ctx.arc(sx, sy, 4, 0, 2 * Math.PI);
+      ctx.fill();
+    }
+
+    // f0 resonance marker
+    const kpis = analysis.kpis || {};
+    if (typeof kpis.gamma_real === "number" && typeof kpis.gamma_imag === "number") {
+      const [fx, fy] = toXY(kpis.gamma_real, kpis.gamma_imag);
+      ctx.fillStyle = pal.amber;
+      ctx.strokeStyle = pal.bg;
+      ctx.lineWidth = 1.5;
+      ctx.beginPath();
+      ctx.arc(fx, fy, 5.5, 0, 2 * Math.PI);
+      ctx.fill();
+      ctx.stroke();
+    }
+
+    // Animated L-Match trajectory
+    const lmatch = analysis.l_match || {};
+    const traj = lmatch.smith_trajectory || [];
+    if (el.showLMatchToggle.checked && traj.length > 1) {
+      const totalSegs = traj.length - 1;
+      const prog = Math.min(1, state.lmatchAnimPhase);
+      const exactIdx = prog * totalSegs;
+      const maxIdx = Math.floor(exactIdx);
+      const frac = exactIdx - maxIdx;
+
+      ctx.strokeStyle = pal.matched;
+      ctx.lineWidth = 2.8;
+      ctx.beginPath();
+      const [tx0, ty0] = toXY(traj[0].re, traj[0].im);
+      ctx.moveTo(tx0, ty0);
+      for (let i = 1; i <= maxIdx; i += 1) {
+        const [tx, ty] = toXY(traj[i].re, traj[i].im);
+        ctx.lineTo(tx, ty);
+      }
+      let headRe = traj[Math.min(maxIdx, totalSegs)].re;
+      let headIm = traj[Math.min(maxIdx, totalSegs)].im;
+      if (maxIdx < totalSegs) {
+        const a = traj[maxIdx];
+        const b = traj[maxIdx + 1];
+        headRe = a.re + (b.re - a.re) * frac;
+        headIm = a.im + (b.im - a.im) * frac;
+        const [hx, hy] = toXY(headRe, headIm);
+        ctx.lineTo(hx, hy);
+      }
+      ctx.stroke();
+
+      // Animated tracer dot
+      const [dotX, dotY] = toXY(headRe, headIm);
+      ctx.fillStyle = pal.matched;
+      ctx.beginPath();
+      ctx.arc(dotX, dotY, 6, 0, 2 * Math.PI);
+      ctx.fill();
+    }
+
+    // Hover marker
+    if (state.rfHoverIdx >= 0 && state.rfHoverIdx < smithPts.length) {
+      const hp = smithPts[state.rfHoverIdx];
+      const [hx, hy] = toXY(hp.re, hp.im);
+      ctx.strokeStyle = pal.crimson;
+      ctx.lineWidth = 1.6;
+      ctx.beginPath();
+      ctx.arc(hx, hy, 7.5, 0, 2 * Math.PI);
+      ctx.stroke();
+    }
+
+    // Labels
+    ctx.fillStyle = pal.muted;
+    ctx.font = "600 11px sans-serif";
+    ctx.textAlign = "left";
+    ctx.fillText("Short", cx - rad - 4, cy - 8);
+    ctx.textAlign = "right";
+    ctx.fillText("Open", cx + rad + 4, cy - 8);
+  }
+
+  function drawSweepChart() {
+    const analysis = state.rfAnalysis;
+    if (!analysis || !el.sweepCanvas) return;
+    const { w, h, ctx } = resizeHiDpiCanvas(el.sweepCanvas);
+    if (!ctx) return;
+    const pal = smithPalette();
+
+    ctx.fillStyle = pal.bg;
+    ctx.fillRect(0, 0, w, h);
+
+    const sweeps = analysis.sweeps || {};
+    const freqs = sweeps.freqs_ghz || [];
+    const s11 = sweeps.s11_db || [];
+    const s21 = sweeps.s21_db || null;
+    const matched = (analysis.l_match && analysis.l_match.matched_s11_db_sweep) || null;
+    if (freqs.length < 2) return;
+
+    const padL = 46;
+    const padR = 16;
+    const padT = 22;
+    const padB = 34;
+    const pw = Math.max(80, w - padL - padR);
+    const ph = Math.max(80, h - padT - padB);
+
+    const fMin = freqs[0];
+    const fMax = freqs[freqs.length - 1];
+    const yMin = -40;
+    const yMax = 0;
+
+    const fToX = (f) => padL + ((f - fMin) / Math.max(1e-6, fMax - fMin)) * pw;
+    const dbToY = (db) => {
+      const clamped = Math.max(yMin, Math.min(yMax, db));
+      return padT + ((yMax - clamped) / (yMax - yMin)) * ph;
+    };
+
+    // Grid
+    ctx.strokeStyle = pal.grid;
+    ctx.lineWidth = 1;
+    [0, -10, -20, -30, -40].forEach((db) => {
+      const y = dbToY(db);
+      ctx.beginPath();
+      ctx.moveTo(padL, y);
+      ctx.lineTo(padL + pw, y);
+      ctx.stroke();
+      ctx.fillStyle = pal.muted;
+      ctx.font = "11px monospace";
+      ctx.textAlign = "right";
+      ctx.fillText(`${db}`, padL - 6, y + 4);
+    });
+
+    // -10 dB target line
+    ctx.save();
+    ctx.strokeStyle = pal.amber;
+    ctx.setLineDash([5, 4]);
+    ctx.lineWidth = 1.2;
+    const y10 = dbToY(-10);
+    ctx.beginPath();
+    ctx.moveTo(padL, y10);
+    ctx.lineTo(padL + pw, y10);
+    ctx.stroke();
+    ctx.restore();
+
+    const plotCurve = (vals, color, lineW) => {
+      if (!vals || vals.length !== freqs.length) return;
+      ctx.strokeStyle = color;
+      ctx.lineWidth = lineW;
+      ctx.beginPath();
+      freqs.forEach((f, i) => {
+        const px = fToX(f);
+        const py = dbToY(vals[i]);
+        if (i === 0) ctx.moveTo(px, py);
+        else ctx.lineTo(px, py);
+      });
+      ctx.stroke();
+    };
+
+    plotCurve(s11, pal.raw, 2.3);
+    if (el.showLMatchToggle.checked && matched) {
+      plotCurve(matched, pal.matched, 2.3);
+    }
+    if (s21) {
+      plotCurve(s21, pal.s21, 1.8);
+    }
+
+    // Hover cursor
+    if (state.rfHoverIdx >= 0 && state.rfHoverIdx < freqs.length) {
+      const hx = fToX(freqs[state.rfHoverIdx]);
+      ctx.strokeStyle = pal.crimson;
+      ctx.lineWidth = 1.2;
+      ctx.beginPath();
+      ctx.moveTo(hx, padT);
+      ctx.lineTo(hx, padT + ph);
+      ctx.stroke();
+    }
+
+    // X-axis ticks
+    ctx.fillStyle = pal.muted;
+    ctx.font = "11px monospace";
+    ctx.textAlign = "left";
+    ctx.fillText(`${fMin.toFixed(2)} GHz`, padL, h - 10);
+    ctx.textAlign = "right";
+    ctx.fillText(`${fMax.toFixed(2)} GHz`, padL + pw, h - 10);
+
+    // Legend
+    ctx.textAlign = "left";
+    ctx.fillStyle = pal.raw;
+    ctx.fillText("Raw |S11|", padL + 6, padT + 14);
+    if (el.showLMatchToggle.checked && matched) {
+      ctx.fillStyle = pal.matched;
+      ctx.fillText("Matched |S11|", padL + 78, padT + 14);
+    }
+    if (s21) {
+      ctx.fillStyle = pal.s21;
+      ctx.fillText("|S21|", padL + 178, padT + 14);
+    }
+  }
+
+  function drawSmithAndSweep() {
+    drawSmithChart();
+    drawSweepChart();
+  }
+
+  function startLMatchAnimation() {
+    if (state.lmatchAnimRaf) {
+      window.cancelAnimationFrame(state.lmatchAnimRaf);
+      state.lmatchAnimRaf = null;
+    }
+    state.lmatchAnimPhase = 0;
+    let lastTs = null;
+    const step = (ts) => {
+      if (!state.rfAnalysis || !el.showLMatchToggle.checked || state.canvasTab !== "smith" || !state.canvasOpen) {
+        state.lmatchAnimRaf = null;
+        return;
+      }
+      if (lastTs === null) lastTs = ts;
+      const dt = Math.min(0.05, (ts - lastTs) / 1000);
+      lastTs = ts;
+      state.lmatchAnimPhase = (state.lmatchAnimPhase + dt * 0.45) % 1.25;
+      drawSmithChart();
+      state.lmatchAnimRaf = window.requestAnimationFrame(step);
+    };
+    state.lmatchAnimRaf = window.requestAnimationFrame(step);
+  }
+
+  function renderTouchstoneAnalysis(analysis) {
+    state.rfAnalysis = analysis;
+    state.rfHoverIdx = -1;
+    el.smithFilenameBadge.textContent = `${analysis.filename} (${analysis.n_ports}-Port)`;
+    el.smithZ0Label.textContent = String(analysis.z0_ohm || 50);
+    el.smithEmptyState.classList.add("hidden");
+    el.smithDataContainer.classList.remove("hidden");
+
+    const k = analysis.kpis || {};
+    const tiles = [
+      { label: "Resonance f0", value: `${Number(k.f0_ghz || 0).toFixed(3)} GHz` },
+      { label: "Min |S11|", value: `${Number(k.min_s11_db || 0).toFixed(2)} dB` },
+      { label: "VSWR @ f0", value: `${Number(k.vswr_at_f0 || 1).toFixed(2)} : 1` },
+      { label: "-10 dB BW", value: `${Number(k.bw_10db_mhz || 0).toFixed(1)} MHz (${Number(k.bw_10db_pct || 0).toFixed(1)}%)` },
+      { label: "Z_in(f0)", value: `${Number(k.z_in_real_ohm || 0).toFixed(1)} ${k.z_in_imag_ohm >= 0 ? "+" : "-"} j${Math.abs(Number(k.z_in_imag_ohm || 0)).toFixed(1)} Ω` },
+    ];
+    if (analysis.n_ports === 2) {
+      tiles.push({ label: "Isolation @ f0", value: `${Number(k.isolation_at_f0_db || 0).toFixed(2)} dB` });
+      tiles.push({ label: "ECC @ f0", value: `${Number(k.ecc_at_f0 || 0).toFixed(4)}` });
+    }
+    el.smithKpiGrid.innerHTML = tiles
+      .map((t) => `<div class="kpi-tile"><div class="kpi-label">${escapeHtml(t.label)}</div><div class="kpi-val">${escapeHtml(t.value)}</div></div>`)
+      .join("");
+
+    const lm = analysis.l_match || {};
+    const ser = lm.series_component || {};
+    const sh = lm.shunt_component || {};
+    const adviceHtml = (analysis.matching_advice || []).map((a) => `<li>${escapeHtml(a)}</li>`).join("");
+    el.lmatchReadoutCard.innerHTML = `
+      <h4>L-Section Lumped Matching Network @ ${Number(k.f0_ghz || 0).toFixed(3)} GHz</h4>
+      <div class="lmatch-components-row">
+        <div class="kpi-tile"><div class="kpi-label">Topology</div><div class="kpi-val">${escapeHtml(lm.topology || "L-Match")}</div></div>
+        <div class="kpi-tile"><div class="kpi-label">Series ${escapeHtml(ser.type || "")}</div><div class="kpi-val">${escapeHtml(ser.value)} ${escapeHtml(ser.unit || "")}</div></div>
+        <div class="kpi-tile"><div class="kpi-label">Shunt ${escapeHtml(sh.type || "")}</div><div class="kpi-val">${escapeHtml(sh.value)} ${escapeHtml(sh.unit || "")}</div></div>
+        <div class="kpi-tile"><div class="kpi-label">Matched |S11| / VSWR</div><div class="kpi-val">${Number(lm.matched_s11_db_at_f0 || 0).toFixed(1)} dB (${Number(lm.matched_vswr_at_f0 || 1).toFixed(2)}:1)</div></div>
+      </div>
+      ${adviceHtml ? `<ul class="bullet-list">${adviceHtml}</ul>` : ""}
+    `;
+
+    setCanvasOpen(true, "smith");
+    drawSmithAndSweep();
+    startLMatchAnimation();
+  }
+
+  function updateTouchstoneHover(idx) {
+    const analysis = state.rfAnalysis;
+    if (!analysis || idx < 0) return;
+    const pts = (analysis.sweeps && analysis.sweeps.smith_raw) || [];
+    if (idx >= pts.length) return;
+    state.rfHoverIdx = idx;
+    const p = pts[idx];
+    const sign = p.z_im >= 0 ? "+" : "-";
+    el.smithHoverReadout.textContent = `${p.f_ghz.toFixed(3)} GHz | Zin=${p.z_re.toFixed(1)}${sign}j${Math.abs(p.z_im).toFixed(1)} Ω | VSWR=${p.vswr.toFixed(2)}`;
+    el.sweepHoverReadout.textContent = `${p.f_ghz.toFixed(3)} GHz | Raw |S11|=${p.s11_db.toFixed(2)} dB`;
+    drawSmithAndSweep();
+  }
+
+  async function analyzeTouchstonePayload(filename, content) {
+    showError("");
+    showToast(`Analyzing ${filename}...`, "info");
+    try {
+      const resp = await apiFetch("/api/rf/analyze", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ filename, content }),
+      });
+      const data = await resp.json().catch(() => ({}));
+      if (resp.status === 402 && data.upgrade_required) {
+        openPlansModal(data.detail);
+        return;
+      }
+      if (!resp.ok) throw new Error(data.detail || `Analysis failed (${resp.status})`);
+      renderTouchstoneAnalysis(data);
+      showToast(`Touchstone ${filename} analyzed & L-match solved.`, "success");
+    } catch (err) {
+      showToast(err.message || "Touchstone analysis failed.", "error");
+    }
+  }
+
+  async function loadTouchstoneSample(sampleKey) {
+    showError("");
+    try {
+      const resp = await apiFetch(`/api/rf/sample/${encodeURIComponent(sampleKey)}`);
+      const data = await resp.json().catch(() => ({}));
+      if (resp.status === 402 && data.upgrade_required) {
+        openPlansModal(data.detail);
+        return;
+      }
+      if (!resp.ok) throw new Error(data.detail || `Could not load sample (${resp.status})`);
+      await analyzeTouchstonePayload(data.filename, data.content);
+    } catch (err) {
+      showToast(err.message || "Could not load Touchstone sample.", "error");
+    }
+  }
+
+  // ---------------------------------------------------------------------------
+  // Pro Skill / PyAEDT Script Canvas
+  // ---------------------------------------------------------------------------
+  function renderSkillResult(result) {
+    state.skillRun = result;
+    el.skillEmptyState.classList.add("hidden");
+    el.skillResultContainer.classList.remove("hidden");
+    el.skillResultTitle.textContent = result.title || result.skill_name || "RF Pro Skill Output";
+    el.skillFilenameBadge.textContent = result.artifact_filename || result.skill_id || "skill";
+    el.skillCodeViewer.textContent = result.artifact_content || result.markdown || "";
+    el.downloadSkillFileBtn.classList.toggle("hidden", !result.download_url);
+
+    const params = result.parameters || {};
+    el.skillParamsGrid.innerHTML = Object.entries(params)
+      .map(
+        ([k, v]) =>
+          `<div class="kpi-tile"><div class="kpi-label">${escapeHtml(k)}</div><div class="kpi-val">${escapeHtml(String(v))}</div></div>`
+      )
+      .join("");
+
+    const checklist = result.checklist || [];
+    el.skillChecklistList.innerHTML = checklist.map((c) => `<li>${escapeHtml(c)}</li>`).join("");
+
+    setCanvasOpen(true, "skill");
+  }
+
+  async function submitProSkill(query) {
+    startProgressIndicator(query, Boolean(state.activeSlug));
+    el.promptInput.value = "";
+    updateSendButtonState();
+
+    const isFollowup = Boolean(state.activeSlug);
+    if (isFollowup) {
+      const pendingBubble = document.createElement("div");
+      pendingBubble.className = "user-turn pending-user-turn";
+      pendingBubble.innerHTML = `<div class="user-bubble">${escapeHtml(query)}</div>`;
+      el.followupTurns.appendChild(pendingBubble);
+      el.chatScroll.scrollTop = el.chatScroll.scrollHeight;
+    } else {
+      el.userPromptBubble.textContent = query;
+    }
+
+    try {
+      const resp = await apiFetch("/api/skills/run", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ query }),
+      });
+      const payload = await resp.json().catch(() => ({}));
+      if (resp.status === 402 && payload.upgrade_required) {
+        stopProgressIndicator();
+        el.followupTurns.querySelectorAll(".pending-user-turn").forEach((n) => n.remove());
+        openPlansModal(payload.detail);
+        return;
+      }
+      if (!resp.ok) throw new Error(payload.detail || `Skill failed (${resp.status})`);
+
+      stopProgressIndicator();
+      el.followupTurns.querySelectorAll(".pending-user-turn").forEach((n) => n.remove());
+
+      const turn = {
+        role: "assistant",
+        text: payload.markdown || `Generated **${payload.title}** in the Pro Skill / PyAEDT Canvas.`,
+        thinking_summary: payload.thinking_summary || "",
+        ai_mode: "pro_skill",
+        model: payload.skill_id || "rf_pro",
+        citations: [],
+        generated_downloads: payload.download_url
+          ? [{ label: payload.artifact_filename || "Script", filename: payload.artifact_filename, download_url: payload.download_url, size_bytes: (payload.artifact_content || "").length }]
+          : [],
+      };
+
+      if (!isFollowup) {
+        el.assistantTurn.classList.remove("hidden");
+        el.responseTitle.textContent = payload.title || "RF Pro Skill";
+        el.responseMeta.innerHTML = `<span class="meta-pill">${escapeHtml(payload.skill_name || "Pro Skill")}</span>`;
+        el.initialThinkingSlot.innerHTML = renderThinkingDrawerHtml(turn.thinking_summary, turn.ai_mode, turn.model);
+        wireThinkingDrawerLabels(el.initialThinkingSlot);
+        el.initialDeepMarkdown.innerHTML = renderMarkdownToHtml(turn.text);
+        el.initialDeepMarkdown.classList.remove("hidden");
+        el.initialCitationsSlot.classList.add("hidden");
+        el.initialDownloadCards.innerHTML = renderDownloadCardsHtml(turn.generated_downloads);
+        el.initialDownloadCards.classList.toggle("hidden", turn.generated_downloads.length === 0);
+        el.secIntuition.innerHTML = "";
+        el.secMath.innerHTML = "";
+        el.secHfss.innerHTML = "";
+        el.secCues.innerHTML = "";
+      } else {
+        state.chatHistory.push({ role: "user", text: query, is_initial_concept: false });
+        state.chatHistory.push(turn);
+        renderFollowupTurns(state.chatHistory);
+      }
+
+      renderSkillResult(payload);
+      showToast("Pro Skill ready in right Canvas.", "success");
+    } catch (err) {
+      stopProgressIndicator();
+      el.followupTurns.querySelectorAll(".pending-user-turn").forEach((n) => n.remove());
+      showError(err.message || "Pro Skill execution failed.");
+    }
+  }
+
+  // ---------------------------------------------------------------------------
+  // Progress Indicator
+  // ---------------------------------------------------------------------------
+  function setProgressStage(stageIdx) {
+    el.progressTray.querySelectorAll(".prog-step").forEach((stepEl) => {
+      const idx = Number(stepEl.getAttribute("data-stage"));
+      stepEl.classList.toggle("active", idx === stageIdx);
+      stepEl.classList.toggle("done", idx < stageIdx);
+    });
+  }
+
+  function startProgressIndicator(queryText, isFollowup) {
+    showError("");
+    state.generating = true;
+    updateSendButtonState();
+    renderSuggestionCards();
+
+    el.progressTray.classList.remove("hidden");
+    setProgressStage(0);
+
+    el.welcomeScreen.classList.add("hidden");
+    el.chatThread.classList.remove("hidden");
+
+    if (!isFollowup) {
+      el.userPromptBubble.textContent = queryText;
+      el.assistantTurn.classList.add("hidden");
+      el.followupTurns.innerHTML = "";
+    }
+
+    el.genCardTitle.textContent = isFollowup
+      ? `Thinking about "${queryText}"...`
+      : `Reasoning & preparing Canvas for "${queryText}"...`;
+    el.generatingTurn.classList.remove("hidden");
+    el.chatScroll.scrollTop = el.chatScroll.scrollHeight;
+
+    if (state.progressTimer) window.clearInterval(state.progressTimer);
+    let stage = 0;
+    state.progressTimer = window.setInterval(() => {
+      if (stage < 2) {
+        stage += 1;
+        setProgressStage(stage);
+      }
+    }, 1050);
+  }
+
+  function stopProgressIndicator() {
+    state.generating = false;
+    if (state.progressTimer) {
+      window.clearInterval(state.progressTimer);
+      state.progressTimer = null;
+    }
+    el.progressTray.classList.add("hidden");
+    el.generatingTurn.classList.add("hidden");
+    updateSendButtonState();
+    renderSuggestionCards();
+  }
+
+  function updateSendButtonState() {
+    const hasText = el.promptInput.value.trim().length >= 1;
+    el.sendBtn.disabled = state.generating || !hasText;
+    el.sendBtn.classList.toggle("ready", !state.generating && hasText);
+  }
+
+  // ---------------------------------------------------------------------------
+  // Rendering: Welcome, Sidebar Recent, Structured Concept, Multi-Turn Follow-Ups
+  // ---------------------------------------------------------------------------
+  function renderSuggestionCards() {
+    el.suggestionGrid.innerHTML = "";
+    SUGGESTION_CARDS.forEach((card) => {
+      const btn = document.createElement("button");
+      btn.type = "button";
+      btn.className = "suggestion-card";
+      btn.disabled = state.generating;
+      btn.innerHTML = `
+        <div>
+          <div class="suggestion-title">${escapeHtml(card.title)}</div>
+          <div class="suggestion-sub">${escapeHtml(card.subtitle)}</div>
+        </div>
+        <div class="suggestion-footer">
+          <span class="suggestion-tag">${escapeHtml(card.tag)}</span>
+          <span class="suggestion-icon" aria-hidden="true">${suggestionSvg(card.icon)}</span>
+        </div>
+      `;
+      btn.addEventListener("click", () => {
+        submitMessage(card.query, card.title, true);
+      });
+      el.suggestionGrid.appendChild(btn);
+    });
+  }
+
+  function renderRecentList() {
+    el.recentCount.textContent = String(state.topics.length);
+    el.recentList.innerHTML = "";
+
+    if (state.topics.length === 0) {
+      el.recentList.innerHTML = '<div class="recent-empty sidebar-label">No concepts saved yet</div>';
+      return;
+    }
+
+    state.topics.forEach((topic) => {
+      const btn = document.createElement("button");
+      btn.type = "button";
+      btn.className = "recent-item";
+      if (topic.slug === state.activeSlug) btn.classList.add("active");
+      btn.title = topic.topic_title;
+      btn.innerHTML = `${chatItemSvg()}<span class="recent-item-title">${escapeHtml(topic.topic_title)}</span>`;
+      btn.addEventListener("click", () => {
+        closeMobileSidebar();
+        loadSavedTopic(topic.slug);
+      });
+      el.recentList.appendChild(btn);
+    });
+  }
+
+  function renderIntuitionSection(detail) {
+    const concept = detail.concept;
+    const intuition = concept.intuition || {};
+    const summaryTable = concept.summary_table;
+    const glossary = concept.units_glossary || [];
+    const keyframes = detail.keyframes || [];
+
+    const takeawaysHtml = (intuition.key_takeaways || [])
+      .map((item) => `<li>${escapeHtml(item)}</li>`)
+      .join("");
+
+    const miscRows = (intuition.common_misconceptions || [])
+      .map(
+        (m) => `
+        <tr>
+          <td><strong>${escapeHtml(m.misconception)}</strong></td>
+          <td>${escapeHtml(m.correction)}</td>
+        </tr>`
+      )
+      .join("");
+
+    let summaryTableHtml = "";
+    if (summaryTable && Array.isArray(summaryTable.headers) && Array.isArray(summaryTable.rows)) {
+      const ths = summaryTable.headers.map((h) => `<th>${escapeHtml(h)}</th>`).join("");
+      const trs = summaryTable.rows
+        .map((r) => `<tr>${r.map((c) => `<td>${escapeHtml(c)}</td>`).join("")}</tr>`)
+        .join("");
+      summaryTableHtml = `
+        <div class="card-block">
+          <h4>Engineering Reference Table</h4>
+          <p class="table-caption">${escapeHtml(summaryTable.caption || "")}</p>
+          <div class="table-wrap">
+            <table class="data-table">
+              <thead><tr>${ths}</tr></thead>
+              <tbody>${trs}</tbody>
+            </table>
+          </div>
+        </div>`;
+    }
+
+    const glossaryHtml = glossary
+      .map(
+        (g) => `
+        <div class="glossary-item">
+          <div class="glossary-top">
+            <span class="glossary-sym">${escapeHtml(g.symbol)}</span>
+            <span class="glossary-name">${escapeHtml(g.name)}</span>
+          </div>
+          <p class="glossary-conv">${escapeHtml(g.convention)}</p>
+        </div>`
+      )
+      .join("");
+
+    let keyframesHtml = "";
+    if (keyframes.length > 0) {
+      const cards = keyframes
+        .map(
+          (kf) => `
+          <figure class="keyframe-card">
+            <img src="${escapeHtml(kf.url)}" alt="${escapeHtml(kf.annotation || kf.key)}" loading="lazy">
+            <figcaption class="keyframe-body">
+              <div class="keyframe-ann">${escapeHtml(kf.annotation || kf.key)}</div>
+              <p class="keyframe-cap">${escapeHtml(kf.caption || "")}</p>
+            </figcaption>
+          </figure>`
+        )
+        .join("");
+      keyframesHtml = `
+        <div class="card-block">
+          <h4>Motion Keyframes</h4>
+          <div class="keyframe-grid">${cards}</div>
+        </div>`;
+    }
+
+    el.secIntuition.innerHTML = `
+      <div class="section-heading">
+        <h3>Intuition &amp; Physical Model</h3>
+        <span class="section-tag">30s Overview</span>
+      </div>
+      <div class="card-block">
+        <p class="prose">${escapeHtml(intuition.summary_30s || "")}</p>
+      </div>
+      <div class="analogy-box">
+        <div class="analogy-eyebrow">Physical Analogy</div>
+        <p>${escapeHtml(intuition.physical_analogy || "")}</p>
+      </div>
+      <div class="card-block">
+        <h4>Key Takeaways</h4>
+        <ul class="bullet-list">${takeawaysHtml}</ul>
+      </div>
+      <div class="card-block">
+        <h4>Common Misconceptions vs. RF Reality</h4>
+        <div class="table-wrap">
+          <table class="data-table">
+            <thead>
+              <tr>
+                <th style="width:38%;">Misconception</th>
+                <th>Physical Correction</th>
+              </tr>
+            </thead>
+            <tbody>${miscRows}</tbody>
+          </table>
+        </div>
+      </div>
+      ${summaryTableHtml}
+      <div class="card-block">
+        <h4>Units &amp; Notation Glossary</h4>
+        <div class="glossary-grid">${glossaryHtml}</div>
+      </div>
+      ${keyframesHtml}
+    `;
+  }
+
+  function renderMathSection(detail) {
+    const equations = detail.concept.equations || [];
+    const cardsHtml = equations
+      .map((eq) => {
+        const baseUrl = `/api/equation/${encodeURIComponent(detail.slug)}/${encodeURIComponent(eq.id)}.png`;
+        const themedUrl = `${baseUrl}?theme=${encodeURIComponent(state.theme)}`;
+        const varRows = (eq.variables || [])
+          .map(
+            (v) => `
+            <tr>
+              <td><code>${escapeHtml(v.symbol)}</code></td>
+              <td>${escapeHtml(v.meaning)}</td>
+              <td><code>${escapeHtml(v.unit)}</code></td>
+            </tr>`
+          )
+          .join("");
+
+        return `
+          <div class="eq-card">
+            <div class="eq-header">
+              <div class="eq-title-group">
+                <span class="eq-step">Step ${escapeHtml(eq.step_number)}</span>
+                <h4>${escapeHtml(eq.title)}</h4>
+              </div>
+              <div class="eq-actions">
+                <button type="button" class="mini-btn toggle-latex-btn" data-eq-id="${escapeHtml(eq.id)}">LaTeX</button>
+                <button type="button" class="mini-btn copy-latex-btn" data-latex="${escapeHtml(eq.latex)}">Copy</button>
+              </div>
+            </div>
+            <div class="eq-render-box">
+              <img src="${escapeHtml(themedUrl)}" data-eq-base="${escapeHtml(baseUrl)}" alt="${escapeHtml(eq.title)}" loading="lazy">
+              <span class="eq-latex-fallback hidden">${escapeHtml(eq.latex)}</span>
+            </div>
+            <pre class="eq-latex-raw hidden" id="raw-${escapeHtml(eq.id)}">${escapeHtml(eq.latex)}</pre>
+            <p class="prose">${escapeHtml(eq.derivation_notes || "")}</p>
+            <div class="table-wrap">
+              <table class="data-table">
+                <thead>
+                  <tr>
+                    <th style="width:18%;">Symbol</th>
+                    <th>Physical Meaning</th>
+                    <th style="width:20%;">Unit</th>
+                  </tr>
+                </thead>
+                <tbody>${varRows}</tbody>
+              </table>
+            </div>
+            <div class="example-box">
+              <strong>Worked Example:</strong> ${escapeHtml(eq.typical_value_example || "")}
+            </div>
+          </div>`;
+      })
+      .join("");
+
+    el.secMath.innerHTML = `
+      <div class="section-heading">
+        <h3>Mathematical &amp; RF Derivation</h3>
+        <span class="section-tag">${equations.length} equations</span>
+      </div>
+      ${cardsHtml}
+    `;
+
+    el.secMath.querySelectorAll(".eq-render-box img").forEach((img) => {
+      img.addEventListener("error", () => {
+        img.classList.add("hidden");
+        const fb = img.parentElement.querySelector(".eq-latex-fallback");
+        if (fb) fb.classList.remove("hidden");
+      });
+    });
+
+    el.secMath.querySelectorAll(".toggle-latex-btn").forEach((btn) => {
+      btn.addEventListener("click", () => {
+        const id = btn.getAttribute("data-eq-id");
+        const raw = document.getElementById(`raw-${id}`);
+        if (raw) {
+          const isHidden = raw.classList.toggle("hidden");
+          btn.textContent = isHidden ? "LaTeX" : "Hide LaTeX";
+        }
+      });
+    });
+
+    el.secMath.querySelectorAll(".copy-latex-btn").forEach((btn) => {
+      btn.addEventListener("click", async () => {
+        const latex = btn.getAttribute("data-latex") || "";
+        try {
+          await copyTextToClipboard(latex);
+          btn.textContent = "Copied";
+          window.setTimeout(() => {
+            btn.textContent = "Copy";
+          }, 1300);
+        } catch (_err) {
+          btn.textContent = "Copy";
+        }
+      });
+    });
+  }
+
+  function renderHfssSection(detail) {
+    const insights = detail.concept.hfss_lab_insights || {};
+    const hfssItems = (insights.ansys_hfss_setup || []).map((i) => `<li>${escapeHtml(i)}</li>`).join("");
+    const vnaItems = (insights.hardware_vna_tips || []).map((i) => `<li>${escapeHtml(i)}</li>`).join("");
+    const debugRows = (insights.debugging_checklist || [])
+      .map(
+        (d) => `
+        <tr>
+          <td><strong>${escapeHtml(d.symptom)}</strong></td>
+          <td>${escapeHtml(d.likely_cause)}</td>
+          <td>${escapeHtml(d.fix)}</td>
+        </tr>`
+      )
+      .join("");
+
+    el.secHfss.innerHTML = `
+      <div class="section-heading">
+        <h3>Ansys HFSS &amp; Hardware Lab Insights</h3>
+        <span class="section-tag">Bench &amp; Sim</span>
+      </div>
+      <div class="hfss-grid">
+        <div class="card-block">
+          <h4>Ansys HFSS Setup</h4>
+          <ul class="check-list">${hfssItems}</ul>
+        </div>
+        <div class="card-block">
+          <h4>Hardware &amp; VNA Bench Tips</h4>
+          <ul class="check-list">${vnaItems}</ul>
+        </div>
+      </div>
+      <div class="card-block">
+        <h4>RF Debugging Checklist</h4>
+        <div class="table-wrap">
+          <table class="data-table">
+            <thead>
+              <tr>
+                <th style="width:28%;">Symptom</th>
+                <th style="width:34%;">Likely Cause</th>
+                <th>Engineering Fix</th>
+              </tr>
+            </thead>
+            <tbody>${debugRows}</tbody>
+          </table>
+        </div>
+      </div>
+    `;
+  }
+
+  function renderCueCardsSection(detail) {
+    const allCards = detail.concept.cue_cards || [];
+    const filter = state.cueFilter;
+    const visible = filter === "all" ? allCards : allCards.filter((c) => c.difficulty === filter);
+    const revealedCount = visible.filter((c) => state.flippedCards.has(c.id)).length;
+
+    const filtersHtml = [
+      { key: "all", label: `All (${allCards.length})` },
+      { key: "core", label: "Core" },
+      { key: "applied", label: "Applied" },
+      { key: "lab_debug", label: "Lab Debug" },
+    ]
+      .map(
+        (f) =>
+          `<button type="button" class="filter-pill ${filter === f.key ? "active" : ""}" data-diff="${f.key}">${escapeHtml(f.label)}</button>`
+      )
+      .join("");
+
+    const cardsHtml = visible
+      .map((card) => {
+        const flipped = state.flippedCards.has(card.id);
+        const diff = card.difficulty || "core";
+        const tagsHtml = (card.tags || []).map((t) => `<span class="cue-tag">#${escapeHtml(t)}</span>`).join("");
+
+        return `
+          <div class="cue-card ${flipped ? "is-flipped" : ""}" role="button" tabindex="0" aria-pressed="${flipped ? "true" : "false"}" data-card-id="${escapeHtml(card.id)}">
+            <div class="cue-card-inner">
+              <div class="cue-face cue-front">
+                <div class="cue-face-top">
+                  <span class="cue-id">${escapeHtml(card.id)} &middot; Question</span>
+                  <span class="diff-badge diff-${escapeHtml(diff)}">${escapeHtml(formatDifficulty(diff))}</span>
+                </div>
+                <p class="cue-question">${escapeHtml(card.question)}</p>
+                <div class="cue-footer">
+                  <div class="cue-tags">${tagsHtml}</div>
+                  <span class="flip-hint">Flip to reveal &rarr;</span>
+                </div>
+              </div>
+              <div class="cue-face cue-back">
+                <div class="cue-face-top">
+                  <span class="cue-id">${escapeHtml(card.id)} &middot; Answer</span>
+                  <span class="diff-badge diff-${escapeHtml(diff)}">${escapeHtml(formatDifficulty(diff))}</span>
+                </div>
+                <p class="cue-answer">${escapeHtml(card.answer)}</p>
+                <div class="cue-footer">
+                  <div class="cue-tags">${tagsHtml}</div>
+                  <span class="flip-hint">&larr; Flip back</span>
+                </div>
+              </div>
+            </div>
+          </div>`;
+      })
+      .join("");
+
+    el.secCues.innerHTML = `
+      <div class="section-heading">
+        <h3>Active-Recall Cue Cards</h3>
+        <span class="section-tag">Click to flip</span>
+      </div>
+      <div class="cue-toolbar">
+        <div class="filter-pills" role="group" aria-label="Filter cue cards">${filtersHtml}</div>
+        <div class="cue-controls">
+          <span class="cue-progress" id="cueProgressText">${revealedCount}/${visible.length}</span>
+          <button type="button" class="mini-btn" id="flipAllCuesBtn">Flip All</button>
+          <button type="button" class="mini-btn" id="resetAllCuesBtn">Reset</button>
+        </div>
+      </div>
+      <div class="cue-grid">${cardsHtml || '<div class="recent-empty">No cue cards match this filter.</div>'}</div>
+    `;
+
+    el.secCues.querySelectorAll(".filter-pill").forEach((btn) => {
+      btn.addEventListener("click", () => {
+        state.cueFilter = btn.getAttribute("data-diff") || "all";
+        renderCueCardsSection(detail);
+      });
+    });
+
+    const flipAllBtn = document.getElementById("flipAllCuesBtn");
+    const resetAllBtn = document.getElementById("resetAllCuesBtn");
+    if (flipAllBtn) {
+      flipAllBtn.addEventListener("click", () => {
+        visible.forEach((c) => state.flippedCards.add(c.id));
+        renderCueCardsSection(detail);
+      });
+    }
+    if (resetAllBtn) {
+      resetAllBtn.addEventListener("click", () => {
+        visible.forEach((c) => state.flippedCards.delete(c.id));
+        renderCueCardsSection(detail);
+      });
+    }
+
+    el.secCues.querySelectorAll(".cue-card").forEach((cardEl) => {
+      const toggle = () => {
+        const cid = cardEl.getAttribute("data-card-id");
+        if (!cid) return;
+        const nowFlipped = !state.flippedCards.has(cid);
+        if (nowFlipped) state.flippedCards.add(cid);
+        else state.flippedCards.delete(cid);
+        cardEl.classList.toggle("is-flipped", nowFlipped);
+        cardEl.setAttribute("aria-pressed", nowFlipped ? "true" : "false");
+        const countEl = document.getElementById("cueProgressText");
+        if (countEl) {
+          const rev = visible.filter((c) => state.flippedCards.has(c.id)).length;
+          countEl.textContent = `${rev}/${visible.length}`;
+        }
+      };
+      cardEl.addEventListener("click", toggle);
+      cardEl.addEventListener("keydown", (evt) => {
+        if (evt.key === "Enter" || evt.key === " ") {
+          evt.preventDefault();
+          toggle();
+        }
+      });
+    });
+  }
+
+  function renderFollowupTurns(history) {
+    el.followupTurns.innerHTML = "";
+    const followups = (history || []).filter((t) => !t.is_initial_concept);
+
+    followups.forEach((turn) => {
+      if (turn.role === "user") {
+        const wrap = document.createElement("div");
+        wrap.className = "user-turn";
+        wrap.innerHTML = `<div class="user-bubble">${escapeHtml(turn.text)}</div>`;
+        el.followupTurns.appendChild(wrap);
+      } else {
+        const article = document.createElement("article");
+        article.className = "assistant-turn";
+        const thinkingHtml = renderThinkingDrawerHtml(turn.thinking_summary, turn.ai_mode, turn.model);
+        const bodyHtml = renderMarkdownToHtml(turn.text);
+        const citesHtml = renderCitationsHtml(turn.citations);
+        const dlCardsHtml = renderDownloadCardsHtml(turn.generated_downloads);
+
+        article.innerHTML = `
+          <div class="assistant-avatar" aria-hidden="true">${sparkleSvg(18)}</div>
+          <div class="assistant-body">
+            ${thinkingHtml}
+            ${bodyHtml ? `<div class="followup-prose">${bodyHtml}</div>` : ""}
+            ${citesHtml ? `<div class="citations-row">${citesHtml}</div>` : ""}
+            ${dlCardsHtml ? `<div class="chat-download-cards">${dlCardsHtml}</div>` : ""}
+            ${state.activeSlug ? '<div class="export-toolbar" role="group" aria-label="Export study artifacts"></div>' : ""}
+          </div>
+        `;
+        el.followupTurns.appendChild(article);
+        wireThinkingDrawerLabels(article);
+        const bar = article.querySelector(".export-toolbar");
+        if (bar) populateExportToolbar(bar);
+      }
+    });
+  }
+
+  function showWelcomeScreen() {
+    state.activeSlug = null;
+    state.activeDetail = null;
+    state.chatHistory = [];
+    state.flippedCards = new Set();
+    state.cueFilter = "all";
+    showError("");
+
+    setCanvasOpen(false);
+    el.chatThread.classList.add("hidden");
+    el.assistantTurn.classList.add("hidden");
+    el.generatingTurn.classList.add("hidden");
+    el.followupTurns.innerHTML = "";
+    el.welcomeScreen.classList.remove("hidden");
+    el.promptInput.value = "";
+    updateSendButtonState();
+    renderRecentList();
+    el.chatScroll.scrollTop = 0;
+    el.promptInput.focus();
+  }
+
+  function renderActiveConcept(detail, promptDisplayText) {
+    state.activeDetail = detail;
+    state.activeSlug = detail.slug;
+    state.chatHistory = Array.isArray(detail.chat_history) ? detail.chat_history : [];
+    state.flippedCards = new Set();
+    state.cueFilter = "all";
+    showError("");
+
+    if (detail.gemini_status) applyStatusPayload(detail.gemini_status);
+
+    const concept = detail.concept;
+    const storyboard = concept.motion_storyboard || {};
+
+    el.welcomeScreen.classList.add("hidden");
+    el.chatThread.classList.remove("hidden");
+    el.generatingTurn.classList.add("hidden");
+    el.assistantTurn.classList.remove("hidden");
+
+    const initialUserTurn = state.chatHistory.find((t) => t.role === "user" && t.is_initial_concept);
+    const initialAssistantTurn = state.chatHistory.find((t) => t.role === "assistant" && t.is_initial_concept);
+
+    el.userPromptBubble.textContent =
+      promptDisplayText || (initialUserTurn && initialUserTurn.text) || concept.topic_title || detail.slug;
+
+    const defaultThinking =
+      (initialAssistantTurn && initialAssistantTurn.thinking_summary) ||
+      `Loaded saved RF bundle "${concept.topic_title}" (engine: ${storyboard.engine_type || "rf_engine"}). Heavy artifacts build on demand.`;
+    el.initialThinkingSlot.innerHTML = renderThinkingDrawerHtml(
+      defaultThinking,
+      (initialAssistantTurn && initialAssistantTurn.ai_mode) || "offline_fallback",
+      (initialAssistantTurn && initialAssistantTurn.model) || ""
+    );
+    wireThinkingDrawerLabels(el.initialThinkingSlot);
+
+    if (initialAssistantTurn && initialAssistantTurn.text) {
+      el.initialDeepMarkdown.innerHTML = renderMarkdownToHtml(initialAssistantTurn.text);
+      el.initialDeepMarkdown.classList.remove("hidden");
+    } else {
+      el.initialDeepMarkdown.innerHTML = "";
+      el.initialDeepMarkdown.classList.add("hidden");
+    }
+
+    const citesHtml = renderCitationsHtml(initialAssistantTurn && initialAssistantTurn.citations);
+    el.initialCitationsSlot.innerHTML = citesHtml;
+    el.initialCitationsSlot.classList.toggle("hidden", !citesHtml);
+
+    const initialDls = (initialAssistantTurn && initialAssistantTurn.generated_downloads) || [];
+    if (initialDls.length > 0) {
+      el.initialDownloadCards.innerHTML = renderDownloadCardsHtml(initialDls);
+      el.initialDownloadCards.classList.remove("hidden");
+    } else {
+      el.initialDownloadCards.innerHTML = "";
+      el.initialDownloadCards.classList.add("hidden");
+    }
+
+    el.responseTitle.textContent = concept.topic_title || detail.slug;
+    el.responseMeta.innerHTML = `
+      <span class="meta-pill">${escapeHtml(formatDomain(concept.domain_category))}</span>
+      <span class="meta-pill">${escapeHtml(formatDifficulty(concept.difficulty_level))}</span>
+      <span class="meta-pill mono">${escapeHtml(storyboard.engine_type || "rf_engine")}</span>
+    `;
+
+    renderIntuitionSection(detail);
+    renderMathSection(detail);
+    renderHfssSection(detail);
+    renderCueCardsSection(detail);
+    renderFollowupTurns(state.chatHistory);
+
+    el.canvasPopoutLink.href = detail.motion_url;
+    el.motionFrame.src = detail.motion_url;
+    el.motionEmptyState.classList.add("hidden");
+    el.motionFrame.classList.remove("hidden");
+
+    syncAllExportToolbars();
+    setCanvasOpen(window.innerWidth >= 1024, "motion");
+    renderRecentList();
+
+    el.sectionNav.querySelectorAll(".sec-pill").forEach((pill, i) => {
+      pill.classList.toggle("active", i === 0);
+    });
+    el.chatScroll.scrollTop = 0;
+  }
+
+  // ---------------------------------------------------------------------------
+  // API Calls (Fast Chat First + Multi-Turn Follow-Ups)
+  // ---------------------------------------------------------------------------
+  async function fetchStatus() {
+    try {
+      const resp = await apiFetch("/api/status");
+      if (resp.ok) {
+        const status = await resp.json();
+        applyStatusPayload(status);
+      }
+    } catch (_err) {
+      // Non-fatal
+    }
+  }
+
+  async function fetchRecentTopics() {
+    const resp = await apiFetch("/api/topics");
+    if (!resp.ok) throw new Error(`Failed to fetch topics (${resp.status})`);
+    const data = await resp.json();
+    state.topics = Array.isArray(data.topics) ? data.topics : [];
+    if (data.gemini_status) applyStatusPayload(data.gemini_status);
+    renderRecentList();
+    return data;
+  }
+
+  async function loadSavedTopic(slug) {
+    if (state.generating) return;
+    showError("");
+    try {
+      const resp = await apiFetch(`/api/topic/${encodeURIComponent(slug)}`);
+      if (!resp.ok) throw new Error(`Unable to load concept (${resp.status})`);
+      const detail = await resp.json();
+      renderActiveConcept(detail);
+    } catch (err) {
+      showError(err.message || "Failed to load saved concept.");
+    }
+  }
+
+  async function submitMessage(rawMessage, displayLabel, forceNewConcept) {
+    const msg = (rawMessage || "").trim();
+    if (!msg || state.generating) return;
+
+    if (state.aiMode === "pro_skills") {
+      await submitProSkill(msg);
+      return;
+    }
+
+    const isFollowup = Boolean(state.activeSlug) && !forceNewConcept;
+    if (!isFollowup && msg.length < 2) return;
+
+    if (!isFollowup && state.aiMode === "fast") {
+      const lower = msg.toLowerCase();
+      const wantsFile = /\b(pdf|docx|word|video|mp4|gif|anki|csv)\b/i.test(lower);
+      const existing = !wantsFile && state.topics.find(
+        (t) => t.topic_title.toLowerCase() === lower || t.slug === lower
+      );
+      if (existing) {
+        el.promptInput.value = "";
+        updateSendButtonState();
+        await loadSavedTopic(existing.slug);
+        return;
+      }
+    }
+
+    startProgressIndicator(displayLabel || msg, isFollowup);
+    el.promptInput.value = "";
+    updateSendButtonState();
+
+    if (isFollowup) {
+      const pendingBubble = document.createElement("div");
+      pendingBubble.className = "user-turn pending-user-turn";
+      pendingBubble.innerHTML = `<div class="user-bubble">${escapeHtml(msg)}</div>`;
+      el.followupTurns.appendChild(pendingBubble);
+      el.chatScroll.scrollTop = el.chatScroll.scrollHeight;
+    }
+
+    try {
+      const resp = await apiFetch("/api/chat", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({
+          message: msg,
+          slug: isFollowup ? state.activeSlug : null,
+          mode: state.aiMode,
+        }),
+      });
+      const payload = await resp.json().catch(() => ({}));
+      if ((resp.status === 402 || resp.status === 429) && payload.upgrade_required) {
+        stopProgressIndicator();
+        el.followupTurns.querySelectorAll(".pending-user-turn").forEach((n) => n.remove());
+        openPlansModal(payload.detail);
+        return;
+      }
+      if (!resp.ok) {
+        throw new Error(payload.detail || `Request failed (${resp.status})`);
+      }
+
+      if (payload.gemini_status) applyStatusPayload(payload.gemini_status);
+      if (payload.quota) applyStatusPayload({ quota: payload.quota });
+      setProgressStage(2);
+
+      if (!isFollowup) {
+        await fetchRecentTopics();
+        stopProgressIndicator();
+        if (payload.topic) {
+          renderActiveConcept(payload.topic, displayLabel || msg);
+        } else if (payload.slug) {
+          await loadSavedTopic(payload.slug);
+        }
+      } else {
+        stopProgressIndicator();
+        state.chatHistory = Array.isArray(payload.chat_history) ? payload.chat_history : state.chatHistory;
+        if (state.activeDetail && payload.downloads) {
+          state.activeDetail.downloads = payload.downloads;
+        }
+        renderFollowupTurns(state.chatHistory);
+        syncAllExportToolbars();
+        el.chatScroll.scrollTop = el.chatScroll.scrollHeight;
+      }
+
+      if (Array.isArray(payload.generated_downloads) && payload.generated_downloads.length > 0) {
+        const labels = payload.generated_downloads.map((d) => d.label).join(", ");
+        showToast(`Built ${labels} — ready to download in chat.`, "success");
+      }
+    } catch (err) {
+      stopProgressIndicator();
+      el.followupTurns.querySelectorAll(".pending-user-turn").forEach((n) => n.remove());
+      showError(err.message || "Request failed.");
+      if (state.activeDetail) {
+        el.assistantTurn.classList.remove("hidden");
+      } else {
+        el.chatThread.classList.add("hidden");
+        el.welcomeScreen.classList.remove("hidden");
+      }
+    }
+  }
+
+  // ---------------------------------------------------------------------------
+  // Event Binding & Boot
+  // ---------------------------------------------------------------------------
+  function bindEvents() {
+    el.sidebarToggleBtn.addEventListener("click", () => {
+      if (isNarrowScreen()) closeMobileSidebar();
+      else setSidebarCollapsed(!state.sidebarCollapsed);
+    });
+
+    el.mobileMenuBtn.addEventListener("click", openMobileSidebar);
+    el.sidebarBackdrop.addEventListener("click", closeMobileSidebar);
+
+    el.newConceptBtn.addEventListener("click", () => {
+      closeMobileSidebar();
+      showWelcomeScreen();
+    });
+
+    el.themeToggleBtn.addEventListener("click", () => {
+      applyTheme(state.theme === "dark" ? "light" : "dark");
+    });
+
+    el.dismissApiNoticeBtn.addEventListener("click", () => {
+      state.noticeDismissed = true;
+      el.apiFallbackBanner.classList.add("hidden");
+    });
+
+    el.dismissMobileBannerBtn.addEventListener("click", () => {
+      state.mobileBannerDismissed = true;
+      updateMobileDesktopBanner();
+    });
+
+    el.plansBtn.addEventListener("click", () => {
+      closeMobileSidebar();
+      openPlansModal();
+    });
+    el.headerPlansBtn.addEventListener("click", () => openPlansModal());
+    el.closePlansModalBtn.addEventListener("click", closePlansModal);
+    el.plansModal.addEventListener("click", (evt) => {
+      if (evt.target === el.plansModal) closePlansModal();
+    });
+
+    el.devTierSelect.addEventListener("change", () => {
+      switchDevTier(el.devTierSelect.value);
+    });
+
+    el.byokSettingsBtn.addEventListener("click", () => {
+      closeMobileSidebar();
+      syncByokUi();
+      el.byokModal.classList.remove("hidden");
+    });
+    el.closeByokModalBtn.addEventListener("click", () => el.byokModal.classList.add("hidden"));
+    el.byokModal.addEventListener("click", (evt) => {
+      if (evt.target === el.byokModal) el.byokModal.classList.add("hidden");
+    });
+    el.byokForm.addEventListener("submit", async (evt) => {
+      evt.preventDefault();
+      saveByokKeys({
+        gemini: el.byokGeminiInput.value,
+        groq: el.byokGroqInput.value,
+        openrouter: el.byokOpenRouterInput.value,
+      });
+      el.byokModal.classList.add("hidden");
+      await fetchStatus();
+      showToast("API keys saved in browser localStorage.", "success");
+    });
+    el.clearByokBtn.addEventListener("click", async () => {
+      saveByokKeys({ gemini: "", groq: "", openrouter: "" });
+      await fetchStatus();
+      showToast("Cleared browser BYOK API keys.", "info");
+    });
+
+    document.querySelectorAll(".mode-pill").forEach((pill) => {
+      pill.addEventListener("click", () => {
+        state.aiMode = pill.getAttribute("data-mode") || "fast";
+        document.querySelectorAll(".mode-pill").forEach((p) => p.classList.toggle("active", p === pill));
+        if (state.aiMode === "pro_skills") {
+          el.promptInput.placeholder = "Describe PyAEDT HFSS geometry (e.g. '2.4 GHz patch on Rogers 5880') or RF trade-off...";
+        } else if (state.aiMode === "deep_research") {
+          el.promptInput.placeholder = "Ask an RF engineering question for Deep Research + web citations...";
+        } else {
+          el.promptInput.placeholder = "Ask any RF concept, attach .s1p/.s2p, or switch to Pro Skills...";
+        }
+      });
+    });
+
+    el.attachTouchstoneBtn.addEventListener("click", () => el.touchstoneFileInput.click());
+    el.touchstoneFileInput.addEventListener("change", async () => {
+      const file = el.touchstoneFileInput.files && el.touchstoneFileInput.files[0];
+      el.touchstoneFileInput.value = "";
+      if (!file) return;
+      const content = await file.text();
+      await analyzeTouchstonePayload(file.name, content);
+    });
+
+    el.loadSamplePatchBtn.addEventListener("click", () => loadTouchstoneSample("patch"));
+    el.loadSampleMimoBtn.addEventListener("click", () => loadTouchstoneSample("mimo"));
+
+    el.showLMatchToggle.addEventListener("change", () => {
+      drawSmithAndSweep();
+      if (el.showLMatchToggle.checked) startLMatchAnimation();
+    });
+
+    el.exportTouchstonePdfBtn.addEventListener("click", async () => {
+      if (!state.rfAnalysis) return;
+      const aid = state.rfAnalysis.analysis_id;
+      showToast("Building Touchstone PDF Report...", "info");
+      try {
+        const resp = await apiFetch(`/api/rf/report/${encodeURIComponent(aid)}/pdf`, { method: "POST" });
+        const data = await resp.json().catch(() => ({}));
+        if (resp.status === 402 && data.upgrade_required) {
+          openPlansModal(data.detail);
+          return;
+        }
+        if (!resp.ok) throw new Error(data.detail || "Failed to build PDF report");
+        triggerBrowserDownload(data.download_url, `rf_touchstone_report_${aid}.pdf`);
+        showToast("Touchstone PDF report download started.", "success");
+      } catch (err) {
+        showToast(err.message || "Report build failed.", "error");
+      }
+    });
+
+    const handleCanvasHover = (canvasEl, evt) => {
+      if (!state.rfAnalysis) return;
+      const pts = (state.rfAnalysis.sweeps && state.rfAnalysis.sweeps.smith_raw) || [];
+      if (pts.length === 0) return;
+      const rect = canvasEl.getBoundingClientRect();
+      const x = evt.clientX - rect.left;
+      const y = evt.clientY - rect.top;
+
+      if (canvasEl === el.smithCanvas) {
+        const cx = rect.width * 0.5;
+        const cy = rect.height * 0.5;
+        const rad = Math.min(rect.width, rect.height) * 0.41;
+        const re = (x - cx) / rad;
+        const im = -(y - cy) / rad;
+        let bestIdx = 0;
+        let bestDist = Infinity;
+        pts.forEach((p, idx) => {
+          const d = (p.re - re) * (p.re - re) + (p.im - im) * (p.im - im);
+          if (d < bestDist) {
+            bestDist = d;
+            bestIdx = idx;
+          }
+        });
+        updateTouchstoneHover(bestIdx);
+      } else {
+        const padL = 46;
+        const pw = Math.max(80, rect.width - padL - 16);
+        const norm = Math.max(0, Math.min(1, (x - padL) / pw));
+        const idx = Math.min(pts.length - 1, Math.round(norm * (pts.length - 1)));
+        updateTouchstoneHover(idx);
+      }
+    };
+
+    el.smithCanvas.addEventListener("mousemove", (evt) => handleCanvasHover(el.smithCanvas, evt));
+    el.sweepCanvas.addEventListener("mousemove", (evt) => handleCanvasHover(el.sweepCanvas, evt));
+
+    el.copySkillCodeBtn.addEventListener("click", async () => {
+      if (!state.skillRun) return;
+      await copyTextToClipboard(state.skillRun.artifact_content || state.skillRun.markdown || "");
+      showToast("Copied generated script to clipboard.", "success");
+    });
+
+    el.downloadSkillFileBtn.addEventListener("click", () => {
+      if (!state.skillRun || !state.skillRun.download_url) return;
+      triggerBrowserDownload(state.skillRun.download_url, state.skillRun.artifact_filename || "pyaedt_script.py");
+    });
+
+    document.querySelectorAll(".canvas-tab").forEach((tabBtn) => {
+      tabBtn.addEventListener("click", () => {
+        switchCanvasTab(tabBtn.getAttribute("data-canvas-tab") || "motion");
+      });
+    });
+
+    el.promptInput.addEventListener("input", updateSendButtonState);
+
+    el.promptForm.addEventListener("submit", (evt) => {
+      evt.preventDefault();
+      const q = el.promptInput.value.trim();
+      if (q) submitMessage(q, q, false);
+    });
+
+    el.openCanvasChip.addEventListener("click", () => setCanvasOpen(!state.canvasOpen));
+    el.headerCanvasBtn.addEventListener("click", () => setCanvasOpen(!state.canvasOpen));
+    el.canvasCloseBtn.addEventListener("click", () => setCanvasOpen(false));
+
+    el.canvasRefreshBtn.addEventListener("click", () => {
+      if (state.canvasTab === "motion" && state.activeDetail && state.activeDetail.motion_url) {
+        el.motionFrame.src = `${state.activeDetail.motion_url}?r=${Date.now()}`;
+      } else if (state.canvasTab === "smith" && state.rfAnalysis) {
+        drawSmithAndSweep();
+        startLMatchAnimation();
+      }
+    });
+
+    el.canvasFullscreenBtn.addEventListener("click", () => {
+      setCanvasFullscreen(!state.canvasFullscreen);
+    });
+
+    el.motionFrame.addEventListener("load", syncIframeTheme);
+
+    el.sectionNav.querySelectorAll(".sec-pill").forEach((pill) => {
+      pill.addEventListener("click", () => {
+        const targetId = pill.getAttribute("data-target");
+        const targetEl = targetId ? document.getElementById(targetId) : null;
+        el.sectionNav.querySelectorAll(".sec-pill").forEach((p) => p.classList.toggle("active", p === pill));
+        if (targetEl) targetEl.scrollIntoView({ behavior: "smooth", block: "start" });
+      });
+    });
+
+    window.addEventListener("resize", () => {
+      updateMobileDesktopBanner();
+      el.canvasResizer.classList.toggle("hidden", !state.canvasOpen || window.innerWidth < 1024);
+      if (state.canvasOpen && state.canvasTab === "smith" && state.rfAnalysis) {
+        drawSmithAndSweep();
+      }
+    });
+
+    window.addEventListener("keydown", (evt) => {
+      if (evt.key === "Escape") {
+        if (state.canvasFullscreen) setCanvasFullscreen(false);
+        if (!el.plansModal.classList.contains("hidden")) closePlansModal();
+        if (!el.byokModal.classList.contains("hidden")) el.byokModal.classList.add("hidden");
+      }
+    });
+  }
+
+  async function boot() {
+    initTheme();
+    loadByokKeys();
+    try {
+      if (window.localStorage.getItem(SIDEBAR_STORAGE_KEY) === "1" && !isNarrowScreen()) {
+        setSidebarCollapsed(true);
+      }
+      const savedWidth = window.localStorage.getItem(CANVAS_WIDTH_STORAGE_KEY);
+      if (savedWidth) applyCanvasWidthPct(savedWidth);
+    } catch (_err) {
+      // Ignore
+    }
+
+    updateMobileDesktopBanner();
+    initCanvasResizer();
+    renderSuggestionCards();
+    updateSendButtonState();
+    bindEvents();
+
+    await fetchStatus();
+    try {
+      await fetchRecentTopics();
+    } catch (err) {
+      showError(err.message || "Unable to connect to Concept Studio API.");
+    }
+  }
+
+  boot();
+})();

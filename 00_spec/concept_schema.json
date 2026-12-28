@@ -1,0 +1,424 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://local.rf-telecom-agent/schemas/concept_schema.json",
+  "title": "RF & Telecom Concept Learning Bundle Specification",
+  "description": "Canonical data contract shared by the explainer (01_explainer), motion engine (02_motion), artifact packager (03_artifacts), QA verifier (04_qa), and CLI orchestrator (run_tutor.py).",
+  "type": "object",
+  "additionalProperties": false,
+  "required": [
+    "schema_version",
+    "topic_title",
+    "topic_slug",
+    "domain_category",
+    "difficulty_level",
+    "keywords",
+    "intuition",
+    "equations",
+    "physical_parameters",
+    "summary_table",
+    "hfss_lab_insights",
+    "motion_storyboard",
+    "cue_cards",
+    "units_glossary"
+  ],
+  "properties": {
+    "schema_version": {
+      "type": "string",
+      "const": "1.0.0"
+    },
+    "topic_title": {
+      "type": "string",
+      "minLength": 5
+    },
+    "topic_slug": {
+      "type": "string",
+      "pattern": "^[a-z0-9]+(?:_[a-z0-9]+)*$",
+      "minLength": 3,
+      "maxLength": 80
+    },
+    "domain_category": {
+      "type": "string",
+      "enum": [
+        "transmission_lines",
+        "waveguides",
+        "antennas_arrays",
+        "impedance_matching",
+        "mimo_isolation",
+        "radar_gpr_pulses",
+        "rf_systems_general"
+      ]
+    },
+    "difficulty_level": {
+      "type": "string",
+      "enum": ["undergraduate", "graduate", "practitioner"]
+    },
+    "keywords": {
+      "type": "array",
+      "minItems": 3,
+      "items": {
+        "type": "string",
+        "minLength": 2
+      }
+    },
+    "intuition": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "summary_30s",
+        "physical_analogy",
+        "key_takeaways",
+        "common_misconceptions"
+      ],
+      "properties": {
+        "summary_30s": {
+          "type": "string",
+          "minLength": 80
+        },
+        "physical_analogy": {
+          "type": "string",
+          "minLength": 60
+        },
+        "key_takeaways": {
+          "type": "array",
+          "minItems": 3,
+          "maxItems": 6,
+          "items": {
+            "type": "string",
+            "minLength": 15
+          }
+        },
+        "common_misconceptions": {
+          "type": "array",
+          "minItems": 2,
+          "items": {
+            "type": "object",
+            "additionalProperties": false,
+            "required": ["misconception", "correction"],
+            "properties": {
+              "misconception": { "type": "string", "minLength": 15 },
+              "correction": { "type": "string", "minLength": 20 }
+            }
+          }
+        }
+      }
+    },
+    "equations": {
+      "type": "array",
+      "minItems": 4,
+      "items": {
+        "type": "object",
+        "additionalProperties": false,
+        "required": [
+          "id",
+          "step_number",
+          "title",
+          "latex",
+          "derivation_notes",
+          "variables",
+          "typical_value_example"
+        ],
+        "properties": {
+          "id": {
+            "type": "string",
+            "pattern": "^eq[0-9]+$"
+          },
+          "step_number": {
+            "type": "integer",
+            "minimum": 1
+          },
+          "title": {
+            "type": "string",
+            "minLength": 4
+          },
+          "latex": {
+            "type": "string",
+            "minLength": 3,
+            "description": "Raw LaTeX expression without outer $ or $$ delimiters; prefer Matplotlib-mathtext-compatible macros (\\mathrm{} instead of \\text{})."
+          },
+          "derivation_notes": {
+            "type": "string",
+            "minLength": 30
+          },
+          "variables": {
+            "type": "array",
+            "minItems": 1,
+            "items": {
+              "type": "object",
+              "additionalProperties": false,
+              "required": ["symbol", "meaning", "unit"],
+              "properties": {
+                "symbol": { "type": "string", "minLength": 1 },
+                "meaning": { "type": "string", "minLength": 3 },
+                "unit": { "type": "string", "minLength": 1 }
+              }
+            }
+          },
+          "typical_value_example": {
+            "type": "string",
+            "minLength": 15
+          }
+        }
+      }
+    },
+    "physical_parameters": {
+      "type": "array",
+      "minItems": 3,
+      "maxItems": 6,
+      "items": {
+        "type": "object",
+        "additionalProperties": false,
+        "required": [
+          "name",
+          "label",
+          "symbol",
+          "unit",
+          "min",
+          "max",
+          "default",
+          "step",
+          "description",
+          "interactive_slider"
+        ],
+        "properties": {
+          "name": {
+            "type": "string",
+            "pattern": "^[a-z][a-z0-9_]*$"
+          },
+          "label": { "type": "string", "minLength": 3 },
+          "symbol": { "type": "string", "minLength": 1 },
+          "unit": { "type": "string", "minLength": 1 },
+          "min": { "type": "number" },
+          "max": { "type": "number" },
+          "default": { "type": "number" },
+          "step": { "type": "number", "exclusiveMinimum": 0 },
+          "description": { "type": "string", "minLength": 10 },
+          "interactive_slider": { "type": "boolean" }
+        }
+      }
+    },
+    "summary_table": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["caption", "headers", "rows"],
+      "properties": {
+        "caption": { "type": "string", "minLength": 10 },
+        "headers": {
+          "type": "array",
+          "minItems": 3,
+          "items": { "type": "string", "minLength": 1 }
+        },
+        "rows": {
+          "type": "array",
+          "minItems": 3,
+          "items": {
+            "type": "array",
+            "minItems": 3,
+            "items": { "type": "string" }
+          }
+        }
+      }
+    },
+    "hfss_lab_insights": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "ansys_hfss_setup",
+        "hardware_vna_tips",
+        "debugging_checklist"
+      ],
+      "properties": {
+        "ansys_hfss_setup": {
+          "type": "array",
+          "minItems": 3,
+          "items": { "type": "string", "minLength": 20 }
+        },
+        "hardware_vna_tips": {
+          "type": "array",
+          "minItems": 3,
+          "items": { "type": "string", "minLength": 20 }
+        },
+        "debugging_checklist": {
+          "type": "array",
+          "minItems": 3,
+          "items": {
+            "type": "object",
+            "additionalProperties": false,
+            "required": ["symptom", "likely_cause", "fix"],
+            "properties": {
+              "symptom": { "type": "string", "minLength": 10 },
+              "likely_cause": { "type": "string", "minLength": 10 },
+              "fix": { "type": "string", "minLength": 10 }
+            }
+          }
+        }
+      }
+    },
+    "motion_storyboard": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "engine_type",
+        "render_mode",
+        "title",
+        "subtitle",
+        "duration_sec",
+        "fps",
+        "total_frames",
+        "visual_elements",
+        "readout_metrics",
+        "keyframe_timestamps",
+        "beats"
+      ],
+      "properties": {
+        "engine_type": {
+          "type": "string",
+          "enum": [
+            "standing_wave_tline",
+            "waveguide_te10",
+            "smith_stub_matching",
+            "phased_array_steering",
+            "mimo_dgs_isolation",
+            "gpr_monocycle_pulse",
+            "generic_rf_wave"
+          ]
+        },
+        "render_mode": {
+          "type": "string",
+          "enum": ["canvas_2d", "svg_2d", "canvas_3d_iso"]
+        },
+        "title": { "type": "string", "minLength": 5 },
+        "subtitle": { "type": "string", "minLength": 10 },
+        "duration_sec": {
+          "type": "number",
+          "minimum": 1.0,
+          "maximum": 10.0
+        },
+        "fps": {
+          "type": "integer",
+          "minimum": 40,
+          "maximum": 60
+        },
+        "total_frames": {
+          "type": "integer",
+          "minimum": 40,
+          "maximum": 360
+        },
+        "visual_elements": {
+          "type": "array",
+          "minItems": 2,
+          "items": {
+            "type": "object",
+            "additionalProperties": false,
+            "required": ["id", "label", "color_hex", "description"],
+            "properties": {
+              "id": { "type": "string", "minLength": 1 },
+              "label": { "type": "string", "minLength": 2 },
+              "color_hex": {
+                "type": "string",
+                "pattern": "^#[0-9A-Fa-f]{6}$"
+              },
+              "description": { "type": "string", "minLength": 10 }
+            }
+          }
+        },
+        "readout_metrics": {
+          "type": "array",
+          "minItems": 3,
+          "items": {
+            "type": "object",
+            "additionalProperties": false,
+            "required": ["key", "label", "unit", "formula_note"],
+            "properties": {
+              "key": { "type": "string", "minLength": 1 },
+              "label": { "type": "string", "minLength": 2 },
+              "unit": { "type": "string", "minLength": 1 },
+              "formula_note": { "type": "string", "minLength": 3 }
+            }
+          }
+        },
+        "keyframe_timestamps": {
+          "type": "object",
+          "additionalProperties": false,
+          "required": ["frame_start", "frame_mid", "frame_peak"],
+          "properties": {
+            "frame_start": { "$ref": "#/$defs/keyframe_spec" },
+            "frame_mid": { "$ref": "#/$defs/keyframe_spec" },
+            "frame_peak": { "$ref": "#/$defs/keyframe_spec" }
+          }
+        },
+        "beats": {
+          "type": "array",
+          "minItems": 3,
+          "items": {
+            "type": "object",
+            "additionalProperties": false,
+            "required": ["t_start", "t_end", "narration", "highlight"],
+            "properties": {
+              "t_start": { "type": "number", "minimum": 0.0, "maximum": 1.0 },
+              "t_end": { "type": "number", "minimum": 0.0, "maximum": 1.0 },
+              "narration": { "type": "string", "minLength": 15 },
+              "highlight": { "type": "string", "minLength": 5 }
+            }
+          }
+        }
+      }
+    },
+    "cue_cards": {
+      "type": "array",
+      "minItems": 5,
+      "items": {
+        "type": "object",
+        "additionalProperties": false,
+        "required": ["id", "question", "answer", "tags", "difficulty"],
+        "properties": {
+          "id": { "type": "string", "pattern": "^Q[0-9]+$" },
+          "question": { "type": "string", "minLength": 15 },
+          "answer": { "type": "string", "minLength": 15 },
+          "tags": {
+            "type": "array",
+            "minItems": 1,
+            "items": { "type": "string", "minLength": 2 }
+          },
+          "difficulty": {
+            "type": "string",
+            "enum": ["core", "applied", "lab_debug"]
+          }
+        }
+      }
+    },
+    "units_glossary": {
+      "type": "array",
+      "minItems": 4,
+      "items": {
+        "type": "object",
+        "additionalProperties": false,
+        "required": ["symbol", "name", "convention"],
+        "properties": {
+          "symbol": { "type": "string", "minLength": 1 },
+          "name": { "type": "string", "minLength": 3 },
+          "convention": { "type": "string", "minLength": 10 }
+        }
+      }
+    }
+  },
+  "$defs": {
+    "keyframe_spec": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["filename", "t_norm", "caption", "annotation"],
+      "properties": {
+        "filename": {
+          "type": "string",
+          "enum": ["frame_start.png", "frame_mid.png", "frame_peak.png"]
+        },
+        "t_norm": {
+          "type": "number",
+          "minimum": 0.0,
+          "maximum": 1.0
+        },
+        "caption": { "type": "string", "minLength": 10 },
+        "annotation": { "type": "string", "minLength": 8 }
+      }
+    }
+  }
+}

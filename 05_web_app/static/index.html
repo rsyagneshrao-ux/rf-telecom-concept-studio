@@ -1,0 +1,554 @@
+<!DOCTYPE html>
+<html lang="en" data-theme="dark">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1.0">
+  <title>RF &amp; Telecom Concept Studio</title>
+  <link rel="stylesheet" href="/static/styles.css">
+</head>
+<body>
+  <div class="studio-shell" id="studioShell">
+    <!-- Collapsible Left Sidebar (260px -> 68px slim icon rail) -->
+    <aside class="sidebar" id="sidebar" aria-label="Concept navigation">
+      <div class="sidebar-top">
+        <button id="sidebarToggleBtn" class="icon-btn" type="button" title="Toggle sidebar" aria-label="Collapse or expand sidebar" aria-expanded="true">
+          <svg viewBox="0 0 24 24" width="20" height="20" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round">
+            <line x1="4" y1="6" x2="20" y2="6" />
+            <line x1="4" y1="12" x2="20" y2="12" />
+            <line x1="4" y1="18" x2="20" y2="18" />
+          </svg>
+        </button>
+        <div class="sidebar-brand">
+          <span class="brand-dot" aria-hidden="true"></span>
+          <span class="brand-name">RF Studio</span>
+        </div>
+      </div>
+
+      <div class="sidebar-action">
+        <button id="newConceptBtn" class="new-concept-btn" type="button" title="New Concept">
+          <svg viewBox="0 0 24 24" width="18" height="18" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round">
+            <line x1="12" y1="5" x2="12" y2="19" />
+            <line x1="5" y1="12" x2="19" y2="12" />
+          </svg>
+          <span class="sidebar-label">New Concept</span>
+        </button>
+      </div>
+
+      <div class="sidebar-recent">
+        <div class="recent-header">
+          <span class="sidebar-label">Recent</span>
+          <span id="recentCount" class="recent-count sidebar-label">0</span>
+        </div>
+        <nav id="recentList" class="recent-list" aria-label="Recent concepts">
+          <div class="recent-empty sidebar-label">Loading recent concepts...</div>
+        </nav>
+      </div>
+
+      <div class="sidebar-footer">
+        <button id="plansBtn" class="footer-btn" type="button" title="Plans &amp; Quarterly INR Tiers" aria-label="Open plans and upgrade modal">
+          <span class="footer-icon" aria-hidden="true">
+            <svg viewBox="0 0 24 24" width="18" height="18" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round">
+              <polygon points="12 2 15.09 8.26 22 9.27 17 14.14 18.18 21.02 12 17.77 5.82 21.02 7 14.14 2 9.27 8.91 8.26 12 2" />
+            </svg>
+          </span>
+          <span class="sidebar-label footer-split">
+            <span>Plans</span>
+            <span id="sidebarTierPill" class="tier-mini-pill">RF Pro</span>
+          </span>
+        </button>
+
+        <button id="byokSettingsBtn" class="footer-btn" type="button" title="Use my own API key (BYOK)" aria-label="Open API key settings">
+          <span class="footer-icon" aria-hidden="true">
+            <svg viewBox="0 0 24 24" width="18" height="18" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round">
+              <path d="M21 2l-2 2m-7.61 7.61a5.5 5.5 0 1 1-7.778 7.778 5.5 5.5 0 0 1 7.777-7.777zm0 0L15.5 7.5m0 0l3 3L22 7l-3-3m-3.5 3.5L19 4" />
+            </svg>
+          </span>
+          <span class="sidebar-label footer-split">
+            <span>API Keys (BYOK)</span>
+            <span id="byokStatusDot" class="byok-dot hidden" title="BYOK keys active"></span>
+          </span>
+        </button>
+
+        <button id="themeToggleBtn" class="footer-btn" type="button" title="Switch Light / Dark theme" aria-label="Toggle Light and Dark theme">
+          <span id="themeIcon" class="footer-icon" aria-hidden="true"></span>
+          <span id="themeLabel" class="sidebar-label">Light mode</span>
+        </button>
+      </div>
+    </aside>
+
+    <div id="sidebarBackdrop" class="sidebar-backdrop hidden" aria-hidden="true"></div>
+
+    <!-- Main Workspace: Chat Column + Resizable Right Canvas Side Panel -->
+    <div class="workspace" id="workspace">
+      <!-- Left / Center Chat Pane -->
+      <div class="chat-pane" id="chatPane">
+        <header class="workspace-header">
+          <div class="header-left">
+            <button id="mobileMenuBtn" class="icon-btn mobile-only" type="button" aria-label="Open menu">
+              <svg viewBox="0 0 24 24" width="20" height="20" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round">
+                <line x1="4" y1="6" x2="20" y2="6" />
+                <line x1="4" y1="12" x2="20" y2="12" />
+                <line x1="4" y1="18" x2="20" y2="18" />
+              </svg>
+            </button>
+            <div class="studio-title-wrap">
+              <span class="studio-title">RF &amp; Telecom Concept Studio</span>
+              <span id="modeBadge" class="studio-badge">Thinking Mode</span>
+              <span id="quotaBadge" class="studio-badge hidden" title="Daily Free quota"></span>
+            </div>
+          </div>
+
+          <div class="header-right">
+            <!-- Dev Tier Switcher (visible only when DEV_MODE=true) -->
+            <div id="devTierSwitcher" class="dev-tier-box hidden" role="group" aria-label="Developer tier switcher">
+              <span class="dev-tag">DEV</span>
+              <select id="devTierSelect" class="dev-tier-select" aria-label="Switch active subscription tier">
+                <option value="free">Free (₹0)</option>
+                <option value="student_plus">Student+ (₹49)</option>
+                <option value="rf_pro">RF Pro (₹100)</option>
+              </select>
+            </div>
+
+            <button id="headerPlansBtn" class="upgrade-chip" type="button" title="View quarterly INR plans">
+              <span id="headerTierText">RF Pro</span>
+            </button>
+
+            <button id="headerCanvasBtn" class="canvas-chip hidden" type="button">
+              <span class="live-dot" aria-hidden="true"></span>
+              <span id="headerCanvasBtnText">Open Studio Canvas</span>
+            </button>
+          </div>
+        </header>
+
+        <!-- Narrow / Mobile Banner (< 1024px) -->
+        <div id="mobileDesktopBanner" class="mobile-desktop-banner hidden" role="note">
+          <span>Best experienced on a laptop or desktop &mdash; tap Fullscreen to inspect animations and charts.</span>
+          <button id="dismissMobileBannerBtn" class="icon-btn sm" type="button" aria-label="Dismiss screen size tip">
+            <svg viewBox="0 0 24 24" width="14" height="14" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round">
+              <line x1="18" y1="6" x2="6" y2="18" />
+              <line x1="6" y1="6" x2="18" y2="18" />
+            </svg>
+          </button>
+        </div>
+
+        <!-- Clean Fallback Notice when AI API Key is missing -->
+        <div id="apiFallbackBanner" class="api-notice hidden" role="note" aria-label="AI API configuration notice">
+          <div class="api-notice-body">
+            <svg viewBox="0 0 24 24" width="16" height="16" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+              <circle cx="12" cy="12" r="10" />
+              <line x1="12" y1="16" x2="12" y2="12" />
+              <line x1="12" y1="8" x2="12.01" y2="8" />
+            </svg>
+            <span>
+              <strong>Offline RF Mode active:</strong> Add <code>GEMINI_API_KEY</code> (or <code>GROQ_API_KEY</code> / <code>OPENROUTER_API_KEY</code>) in <code>.env</code> or click <strong>API Keys (BYOK)</strong> to enable live reasoning &amp; web citations.
+            </span>
+          </div>
+          <button id="dismissApiNoticeBtn" class="icon-btn sm" type="button" aria-label="Dismiss API key notice" title="Dismiss">
+            <svg viewBox="0 0 24 24" width="15" height="15" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round">
+              <line x1="18" y1="6" x2="6" y2="18" />
+              <line x1="6" y1="6" x2="18" y2="18" />
+            </svg>
+          </button>
+        </div>
+
+        <!-- Scrollable Content Area -->
+        <main class="chat-scroll" id="chatScroll">
+          <!-- Centered Welcome Screen (Empty State) -->
+          <section class="welcome-screen" id="welcomeScreen" aria-label="Welcome">
+            <div class="welcome-inner">
+              <div class="welcome-eyebrow">
+                <span class="sparkle-badge" aria-hidden="true">
+                  <svg viewBox="0 0 24 24" width="16" height="16" fill="currentColor">
+                    <path d="M12 2l2.2 6.8L21 11l-6.8 2.2L12 20l-2.2-6.8L3 11l6.8-2.2L12 2z" />
+                  </svg>
+                </span>
+                <span>RF &amp; Telecom Motion Tutor &middot; Touchstone Analyzer &middot; PyAEDT Lab</span>
+              </div>
+
+              <h1 class="welcome-greeting">What RF or telecom problem should we master today?</h1>
+              <p class="welcome-subtitle">
+                Fast chat with good-teacher explanations, 60 fps HTML5 Canvas physics labs, interactive Touchstone <code>.s1p / .s2p</code> Smith Chart L-matching, Ansys HFSS PyAEDT automation scripts, and on-demand PDF, DOCX, Video &amp; Anki exports.
+              </p>
+
+              <div class="suggestion-grid" id="suggestionGrid" role="group" aria-label="Suggested RF concepts">
+                <!-- Populated in app.js -->
+              </div>
+            </div>
+          </section>
+
+          <!-- Active Multi-Turn Chat Thread -->
+          <section class="chat-thread hidden" id="chatThread" aria-label="Active concept study thread">
+            <div class="thread-container" id="threadContainer">
+              <div class="user-turn" id="initialUserTurn">
+                <div class="user-bubble" id="userPromptBubble"></div>
+              </div>
+
+              <article class="assistant-turn hidden" id="assistantTurn">
+                <div class="assistant-avatar" aria-hidden="true">
+                  <svg viewBox="0 0 24 24" width="18" height="18" fill="currentColor">
+                    <path d="M12 2l2.2 6.8L21 11l-6.8 2.2L12 20l-2.2-6.8L3 11l6.8-2.2L12 2z" />
+                  </svg>
+                </div>
+                <div class="assistant-body">
+                  <!-- Collapsible "Show thinking" Drawer -->
+                  <div id="initialThinkingSlot"></div>
+
+                  <div class="response-header">
+                    <h2 id="responseTitle" class="response-title"></h2>
+                    <div id="responseMeta" class="meta-row"></div>
+                  </div>
+
+                  <!-- Open Studio Canvas Chip -->
+                  <div class="response-action-bar">
+                    <button id="openCanvasChip" class="canvas-chip primary-chip" type="button">
+                      <span class="live-dot" aria-hidden="true"></span>
+                      <span id="openCanvasChipText">Open Studio Canvas</span>
+                    </button>
+                    <span class="fast-hint">Artifacts build on demand when exported</span>
+                  </div>
+
+                  <!-- Optional Rich AI Prose Response + Citations -->
+                  <div id="initialDeepMarkdown" class="deep-prose-card hidden"></div>
+                  <div id="initialCitationsSlot" class="citations-row hidden"></div>
+
+                  <!-- Optional Download Cards if Initial Prompt Requested a File -->
+                  <div id="initialDownloadCards" class="chat-download-cards hidden"></div>
+
+                  <!-- Section Jump Pills -->
+                  <nav class="section-nav" id="sectionNav" aria-label="Study sections">
+                    <button type="button" class="sec-pill active" data-target="sec-intuition">Intuition</button>
+                    <button type="button" class="sec-pill" data-target="sec-math">Math &amp; Equations</button>
+                    <button type="button" class="sec-pill" data-target="sec-hfss">HFSS &amp; Hardware</button>
+                    <button type="button" class="sec-pill" data-target="sec-cues">Cue Cards</button>
+                  </nav>
+
+                  <!-- Structured Sections -->
+                  <div id="sec-intuition" class="rf-section"></div>
+                  <div id="sec-math" class="rf-section"></div>
+                  <div id="sec-hfss" class="rf-section"></div>
+                  <div id="sec-cues" class="rf-section"></div>
+
+                  <!-- Accessible One-Click Export Toolbar Under Assistant Response -->
+                  <div id="initialExportToolbar" class="export-toolbar" role="group" aria-label="Export study artifacts"></div>
+                </div>
+              </article>
+
+              <!-- Multi-Turn Follow-Up Messages Container -->
+              <div id="followupTurns" class="followup-turns"></div>
+
+              <!-- Live Generating Shimmer Skeleton -->
+              <div class="assistant-turn hidden" id="generatingTurn" aria-live="polite">
+                <div class="assistant-avatar pulsing" aria-hidden="true">
+                  <svg viewBox="0 0 24 24" width="18" height="18" fill="currentColor">
+                    <path d="M12 2l2.2 6.8L21 11l-6.8 2.2L12 20l-2.2-6.8L3 11l6.8-2.2L12 2z" />
+                  </svg>
+                </div>
+                <div class="assistant-body generating-card">
+                  <div class="gen-heading" id="genCardTitle">Thinking through RF physics...</div>
+                  <div class="shimmer-line w-85"></div>
+                  <div class="shimmer-line w-70"></div>
+                  <div class="shimmer-line w-55"></div>
+                </div>
+              </div>
+            </div>
+          </section>
+        </main>
+
+        <!-- Floating Bottom Pill Prompt Bar (Always Anchored) -->
+        <div class="prompt-dock" id="promptDock">
+          <div class="prompt-dock-inner">
+            <!-- Smooth Shimmer Progress Indicator -->
+            <div id="progressTray" class="progress-tray hidden" role="status" aria-live="polite">
+              <div class="progress-steps" id="progressSteps">
+                <span class="prog-step" data-stage="0">Thinking</span>
+                <span class="prog-arrow" aria-hidden="true">&rarr;</span>
+                <span class="prog-step" data-stage="1">Explaining RF Physics</span>
+                <span class="prog-arrow" aria-hidden="true">&rarr;</span>
+                <span class="prog-step" data-stage="2">Preparing Canvas</span>
+              </div>
+              <div class="progress-track">
+                <div class="progress-shimmer"></div>
+              </div>
+            </div>
+
+            <div id="errorBanner" class="error-banner hidden" role="alert"></div>
+
+            <!-- Mode Switcher & Touchstone Quick Actions -->
+            <div class="prompt-controls-row">
+              <div class="mode-switcher" role="group" aria-label="AI Reasoning Mode">
+                <button type="button" class="mode-pill active" data-mode="fast" title="Fast Cue &amp; Physics Canvas">Fast</button>
+                <button type="button" class="mode-pill" data-mode="deep_research" title="Deep Research with Thinking + Web Citations">Deep Research</button>
+                <button type="button" class="mode-pill" data-mode="pro_skills" title="Ansys HFSS PyAEDT &amp; Deep RF Analysis Skills">Pro Skills</button>
+              </div>
+
+              <div class="sample-actions" role="group" aria-label="Touchstone VNA sample loaders">
+                <button id="loadSamplePatchBtn" type="button" class="sample-chip" title="Analyze 2.4 GHz mismatched patch .s1p">
+                  Load Sample Patch
+                </button>
+                <button id="loadSampleMimoBtn" type="button" class="sample-chip" title="Analyze 3.5 GHz 5G MIMO 2-port .s2p">
+                  Load Sample MIMO
+                </button>
+              </div>
+            </div>
+
+            <form id="promptForm" class="prompt-pill" autocomplete="off">
+              <input id="touchstoneFileInput" type="file" accept=".s1p,.s2p" class="hidden" aria-label="Upload Touchstone .s1p or .s2p file">
+              <button id="attachTouchstoneBtn" class="attach-btn" type="button" title="Attach Touchstone .s1p or .s2p file" aria-label="Attach Touchstone .s1p or .s2p file">
+                <svg viewBox="0 0 24 24" width="18" height="18" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round">
+                  <path d="M21.44 11.05l-9.19 9.19a6 6 0 0 1-8.49-8.49l9.19-9.19a4 4 0 0 1 5.66 5.66l-9.2 9.19a2 2 0 0 1-2.83-2.83l8.49-8.48" />
+                </svg>
+              </button>
+
+              <input
+                id="promptInput"
+                type="text"
+                placeholder="Ask any RF concept, attach .s1p/.s2p, or switch to Pro Skills..."
+                aria-label="Ask any RF, antenna, or telecom concept"
+              >
+              <button id="sendBtn" class="send-btn" type="submit" aria-label="Send message" title="Send (Enter)">
+                <svg viewBox="0 0 24 24" width="18" height="18" fill="none" stroke="currentColor" stroke-width="2.3" stroke-linecap="round" stroke-linejoin="round">
+                  <line x1="12" y1="19" x2="12" y2="5" />
+                  <polyline points="5 12 12 5 19 12" />
+                </svg>
+              </button>
+            </form>
+            <div class="prompt-footnote" id="promptFootnote">
+              Fast chat first &middot; Attach <code>.s1p/.s2p</code> for Smith Chart L-matching &middot; Say &ldquo;build a PDF&rdquo;, &ldquo;export 60fps video&rdquo;, or &ldquo;create Anki cards&rdquo;
+            </div>
+          </div>
+        </div>
+      </div>
+
+      <!-- Vertical Drag Resizer Handle (Desktop >= 1024px) -->
+      <div
+        id="canvasResizer"
+        class="canvas-resizer hidden"
+        role="separator"
+        aria-orientation="vertical"
+        aria-label="Resize Studio Canvas width"
+        tabindex="0"
+      ></div>
+
+      <!-- Right Resizable & Fullscreenable Canvas Side Panel (default ~54% on desktop) -->
+      <aside class="canvas-panel" id="canvasPanel" aria-label="Interactive RF Studio Canvas" aria-hidden="true">
+        <div class="canvas-panel-inner">
+          <header class="canvas-header">
+            <div class="canvas-header-top">
+              <div class="canvas-title-group">
+                <span class="live-dot" aria-hidden="true"></span>
+                <div class="canvas-titles">
+                  <h3 id="canvasTitle">Studio Canvas</h3>
+                  <p id="canvasSubtitle">Live 60 fps RF Simulator, Smith Chart &amp; PyAEDT</p>
+                </div>
+              </div>
+
+              <div class="canvas-controls">
+                <button id="canvasRefreshBtn" class="icon-btn sm" type="button" title="Refresh active view" aria-label="Refresh active view">
+                  <svg viewBox="0 0 24 24" width="16" height="16" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round">
+                    <polyline points="23 4 23 10 17 10" />
+                    <path d="M20.49 15a9 9 0 1 1-2.12-9.36L23 10" />
+                  </svg>
+                </button>
+                <button id="canvasFullscreenBtn" class="icon-btn sm" type="button" title="Toggle fullscreen" aria-label="Toggle Canvas fullscreen">
+                  <svg id="fullscreenIcon" viewBox="0 0 24 24" width="16" height="16" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round">
+                    <polyline points="15 3 21 3 21 9" />
+                    <polyline points="9 21 3 21 3 15" />
+                    <line x1="21" y1="3" x2="14" y2="10" />
+                    <line x1="3" y1="21" x2="10" y2="14" />
+                  </svg>
+                </button>
+                <a id="canvasPopoutLink" class="icon-btn sm" href="#" target="_blank" rel="noopener" title="Open Motion Lab in new tab" aria-label="Open motion lab in new tab">
+                  <svg viewBox="0 0 24 24" width="16" height="16" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round">
+                    <path d="M18 13v6a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2V8a2 2 0 0 1 2-2h6" />
+                    <polyline points="15 3 21 3 21 9" />
+                    <line x1="10" y1="14" x2="21" y2="3" />
+                  </svg>
+                </a>
+                <button id="canvasCloseBtn" class="icon-btn sm" type="button" title="Close Canvas" aria-label="Close Studio Canvas">
+                  <svg viewBox="0 0 24 24" width="17" height="17" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round">
+                    <line x1="18" y1="6" x2="6" y2="18" />
+                    <line x1="6" y1="6" x2="18" y2="18" />
+                  </svg>
+                </button>
+              </div>
+            </div>
+
+            <!-- Canvas Mode Tabs -->
+            <div class="canvas-tabs-row" role="tablist" aria-label="Studio Canvas views">
+              <button type="button" class="canvas-tab active" role="tab" aria-selected="true" data-canvas-tab="motion">Motion Lab</button>
+              <button type="button" class="canvas-tab" role="tab" aria-selected="false" data-canvas-tab="smith">Smith Chart &amp; S-Params</button>
+              <button type="button" class="canvas-tab" role="tab" aria-selected="false" data-canvas-tab="skill">Pro Skill / PyAEDT</button>
+            </div>
+
+            <!-- Accessible On-Demand Export Toolbar in Canvas Panel Header -->
+            <div class="canvas-export-row" id="canvasExportRow">
+              <div id="canvasExportToolbar" class="export-toolbar compact" role="group" aria-label="Export artifacts from Canvas header"></div>
+            </div>
+          </header>
+
+          <div class="canvas-body">
+            <!-- View 1: Motion Lab Iframe -->
+            <div id="canvasViewMotion" class="canvas-view active">
+              <iframe
+                id="motionFrame"
+                class="motion-frame"
+                title="Interactive RF Motion Simulator"
+              ></iframe>
+              <div id="motionEmptyState" class="canvas-empty hidden">
+                Select or ask an RF concept to launch the interactive 60 fps Motion Lab.
+              </div>
+            </div>
+
+            <!-- View 2: Interactive Smith Chart & S-Parameter Analyzer -->
+            <div id="canvasViewSmith" class="canvas-view hidden">
+              <div class="smith-workspace">
+                <div class="smith-toolbar">
+                  <div class="smith-toolbar-left">
+                    <span id="smithFilenameBadge" class="meta-pill mono">No Touchstone loaded</span>
+                    <label class="toggle-chip">
+                      <input type="checkbox" id="showLMatchToggle" checked>
+                      <span>Show L-Match Path</span>
+                    </label>
+                  </div>
+                  <div class="smith-toolbar-right">
+                    <button id="exportTouchstonePdfBtn" class="export-btn" type="button" aria-label="Export Touchstone PDF Report">
+                      Export PDF Report
+                    </button>
+                  </div>
+                </div>
+
+                <div id="smithEmptyState" class="canvas-empty">
+                  Attach a <code>.s1p</code> or <code>.s2p</code> Touchstone file below, or click <strong>Load Sample Patch</strong> / <strong>Load Sample MIMO</strong> to inspect live Smith Chart impedance matching.
+                </div>
+
+                <div id="smithDataContainer" class="smith-data-container hidden">
+                  <div class="smith-charts-grid">
+                    <div class="smith-chart-card">
+                      <div class="chart-card-head">
+                        <span>Interactive Smith Chart (Z<sub>0</sub> = <span id="smithZ0Label">50</span> &Omega;)</span>
+                        <span id="smithHoverReadout" class="hover-readout">Hover trace for Z<sub>in</sub> &amp; VSWR</span>
+                      </div>
+                      <div class="hi-canvas-wrap smith-square-wrap">
+                        <canvas id="smithCanvas"></canvas>
+                      </div>
+                    </div>
+
+                    <div class="smith-chart-card">
+                      <div class="chart-card-head">
+                        <span>S-Parameters &amp; Return Loss Sweep</span>
+                        <span id="sweepHoverReadout" class="hover-readout">Raw vs. Matched |S<sub>11</sub>| (dB)</span>
+                      </div>
+                      <div class="hi-canvas-wrap sweep-rect-wrap">
+                        <canvas id="sweepCanvas"></canvas>
+                      </div>
+                    </div>
+                  </div>
+
+                  <div id="smithKpiGrid" class="smith-kpi-grid"></div>
+                  <div id="lmatchReadoutCard" class="lmatch-card"></div>
+                </div>
+              </div>
+            </div>
+
+            <!-- View 3: Pro Skill / PyAEDT Script Canvas -->
+            <div id="canvasViewSkill" class="canvas-view hidden">
+              <div class="skill-workspace">
+                <div id="skillEmptyState" class="canvas-empty">
+                  Switch to <strong>Pro Skills</strong> in the prompt bar and ask for an Ansys HFSS PyAEDT script (e.g. <em>&ldquo;Generate a 2.4 GHz patch PyAEDT script on Rogers 5880&rdquo;</em>) or a Deep RF substrate trade-off analysis.
+                </div>
+
+                <div id="skillResultContainer" class="skill-result-container hidden">
+                  <div class="skill-header-bar">
+                    <div>
+                      <h4 id="skillResultTitle" class="skill-title"></h4>
+                      <span id="skillFilenameBadge" class="meta-pill mono"></span>
+                    </div>
+                    <div class="skill-actions">
+                      <button id="copySkillCodeBtn" type="button" class="export-btn" aria-label="Copy PyAEDT script">Copy Script</button>
+                      <button id="downloadSkillFileBtn" type="button" class="export-btn ready" aria-label="Download generated Python script">Download .py</button>
+                    </div>
+                  </div>
+
+                  <div id="skillParamsGrid" class="skill-params-grid"></div>
+
+                  <div class="skill-code-wrap">
+                    <pre id="skillCodeViewer" class="skill-code-pre"></pre>
+                  </div>
+
+                  <div id="skillChecklistCard" class="card-block">
+                    <h4>Ansys HFSS &amp; Bench Verification Checklist</h4>
+                    <ul id="skillChecklistList" class="check-list"></ul>
+                  </div>
+                </div>
+              </div>
+            </div>
+          </div>
+        </div>
+      </aside>
+    </div>
+  </div>
+
+  <!-- Plans & Quarterly INR Pricing Modal -->
+  <div id="plansModal" class="modal-backdrop hidden" role="dialog" aria-modal="true" aria-labelledby="plansModalTitle">
+    <div class="modal-card modal-lg">
+      <div class="modal-header">
+        <div>
+          <h3 id="plansModalTitle">RF &amp; Telecom Studio Plans (Quarterly INR)</h3>
+          <p class="modal-subtitle">Built for RF students, antenna engineers, and microwave labs &middot; Instant BYOK support on every tier</p>
+        </div>
+        <button id="closePlansModalBtn" class="icon-btn sm" type="button" aria-label="Close plans modal">
+          <svg viewBox="0 0 24 24" width="18" height="18" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round">
+            <line x1="18" y1="6" x2="6" y2="18" />
+            <line x1="6" y1="6" x2="18" y2="18" />
+          </svg>
+        </button>
+      </div>
+      <div id="plansGrid" class="plans-grid"></div>
+      <div id="checkoutStatusBox" class="checkout-status hidden"></div>
+    </div>
+  </div>
+
+  <!-- Settings / BYOK Modal ("Use my own API key") -->
+  <div id="byokModal" class="modal-backdrop hidden" role="dialog" aria-modal="true" aria-labelledby="byokModalTitle">
+    <div class="modal-card">
+      <div class="modal-header">
+        <div>
+          <h3 id="byokModalTitle">Use My Own API Key (BYOK)</h3>
+          <p class="modal-subtitle">Keys stay strictly in your browser <code>localStorage</code> and are never logged or saved on disk. Providing a key bypasses the Free daily limit.</p>
+        </div>
+        <button id="closeByokModalBtn" class="icon-btn sm" type="button" aria-label="Close API key settings">
+          <svg viewBox="0 0 24 24" width="18" height="18" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round">
+            <line x1="18" y1="6" x2="6" y2="18" />
+            <line x1="6" y1="6" x2="18" y2="18" />
+          </svg>
+        </button>
+      </div>
+
+      <form id="byokForm" class="byok-form">
+        <label class="field-label">
+          <span>Gemini API Key (<code>X-Gemini-Key</code>)</span>
+          <input id="byokGeminiInput" type="password" class="field-input" placeholder="AIza..." autocomplete="off">
+        </label>
+        <label class="field-label">
+          <span>Groq API Key (<code>X-Groq-Key</code> &mdash; fast fallback)</span>
+          <input id="byokGroqInput" type="password" class="field-input" placeholder="gsk_..." autocomplete="off">
+        </label>
+        <label class="field-label">
+          <span>OpenRouter API Key (<code>X-OpenRouter-Key</code> &mdash; reasoning fallback)</span>
+          <input id="byokOpenRouterInput" type="password" class="field-input" placeholder="sk-or-..." autocomplete="off">
+        </label>
+
+        <div class="modal-actions">
+          <button id="clearByokBtn" type="button" class="mini-btn">Clear Keys</button>
+          <button type="submit" class="canvas-chip primary-chip">Save in Browser</button>
+        </div>
+      </form>
+    </div>
+  </div>
+
+  <!-- Accessible Export & Status Toast -->
+  <div id="toastBanner" class="toast-banner hidden" role="status" aria-live="polite"></div>
+
+  <script src="/static/app.js"></script>
+</body>
+</html>
