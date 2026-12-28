@@ -13,6 +13,7 @@ from __future__ import annotations
 
 import argparse
 import ast
+import base64
 import csv
 import importlib
 import io
@@ -35,8 +36,16 @@ PROJECT_ROOT = QA_DIR.parent
 OUTPUTS_DIR = PROJECT_ROOT / "outputs"
 RF_ANALYSES_DIR = OUTPUTS_DIR / "_rf_analyses"
 SKILL_RUNS_DIR = OUTPUTS_DIR / "_skill_runs"
+BILLING_DIR = OUTPUTS_DIR / "_billing"
 STATIC_DIR = PROJECT_ROOT / "05_web_app" / "static"
 NODE_FALLBACK_EXE = Path(r"C:\Program Files\nodejs\node.exe")
+
+QA_OWNER_UPI = "qa.owner@upi"
+QA_ADMIN_PASSWORD = "qa-secret-admin-pass"
+TINY_PNG_BYTES = base64.b64decode(
+    "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mP8z8BQDwAEhQGAhKmMIQAAAABJRU5ErkJggg=="
+)
+RFPRO_CODE_RE = re.compile(r"^RFPRO-[A-Z0-9]{4}-[A-Z0-9]{4}$")
 
 TEMP_TOPIC = "Wilkinson Power Divider QA Test"
 TEMP_SLUG_EXPECTED = "wilkinson_power_divider_qa_test"
@@ -115,12 +124,13 @@ class QARunner:
         path: str,
         *,
         json_body: dict[str, Any] | None = None,
+        raw_body: bytes | None = None,
         headers: dict[str, str] | None = None,
         timeout: float = 90.0,
     ) -> tuple[int, dict[str, str], bytes]:
         url = f"{self.base_url}{path}" if path.startswith("/") else f"{self.base_url}/{path}"
         hdrs = dict(headers or {})
-        data: bytes | None = None
+        data: bytes | None = raw_body
         if json_body is not None:
             data = json.dumps(json_body).encode("utf-8")
             hdrs.setdefault("Content-Type", "application/json")
@@ -143,6 +153,7 @@ class QARunner:
         path: str,
         *,
         json_body: dict[str, Any] | None = None,
+        raw_body: bytes | None = None,
         headers: dict[str, str] | None = None,
         timeout: float = 90.0,
     ) -> tuple[int, dict[str, str], Any]:
@@ -150,6 +161,7 @@ class QARunner:
             method,
             path,
             json_body=json_body,
+            raw_body=raw_body,
             headers=headers,
             timeout=timeout,
         )
@@ -158,6 +170,29 @@ class QARunner:
         except Exception:
             parsed = body.decode("utf-8", errors="replace")
         return status, resp_headers, parsed
+
+
+def _build_multipart_form(
+    fields: dict[str, str],
+    file_part: tuple[str, str, str, bytes] | None = None,
+) -> tuple[str, bytes]:
+    """Encode a simple multipart/form-data payload using stdlib only."""
+    boundary = "----RFStudioQABoundary987654321"
+    chunks: list[bytes] = []
+    for name, val in fields.items():
+        chunks.append(f"--{boundary}\r\n".encode("ascii"))
+        chunks.append(f'Content-Disposition: form-data; name="{name}"\r\n\r\n'.encode("utf-8"))
+        chunks.append(val.encode("utf-8") + b"\r\n")
+    if file_part is not None:
+        field_name, filename, content_type, data = file_part
+        chunks.append(f"--{boundary}\r\n".encode("ascii"))
+        chunks.append(
+            f'Content-Disposition: form-data; name="{field_name}"; filename="{filename}"\r\n'.encode("utf-8")
+        )
+        chunks.append(f"Content-Type: {content_type}\r\n\r\n".encode("ascii"))
+        chunks.append(data + b"\r\n")
+    chunks.append(f"--{boundary}--\r\n".encode("ascii"))
+    return f"multipart/form-data; boundary={boundary}", b"".join(chunks)
 
 
 def _wait_for_server(
@@ -322,6 +357,11 @@ def run_suite(host: str, port: int) -> int:
     pre_outputs = {p.name for p in OUTPUTS_DIR.iterdir()} if OUTPUTS_DIR.is_dir() else set()
     pre_rf_files = {p.name for p in RF_ANALYSES_DIR.iterdir()} if RF_ANALYSES_DIR.is_dir() else set()
     pre_skill_dirs = {p.name for p in SKILL_RUNS_DIR.iterdir()} if SKILL_RUNS_DIR.is_dir() else set()
+    had_billing_dir = BILLING_DIR.is_dir()
+    billing_backup_dir: Path | None = None
+    if had_billing_dir:
+        billing_backup_dir = Path(tempfile.mkdtemp(prefix="rf_qa_billbak_"))
+        shutil.copytree(BILLING_DIR, billing_backup_dir / "_billing")
 
     print("=" * 78, flush=True)
     print(f"RF & Telecom Concept Studio — Full QA Verification ({base_url})", flush=True)
@@ -332,6 +372,8 @@ def run_suite(host: str, port: int) -> int:
     # (avoids Windows PIPE buffer deadlocks under verbose uvicorn access logging).
     env = os.environ.copy()
     env["DEV_MODE"] = "true"
+    env["OWNER_UPI_ID"] = QA_OWNER_UPI
+    env["ADMIN_PASSWORD"] = QA_ADMIN_PASSWORD
     env.setdefault("PYTHONIOENCODING", "utf-8")
 
     cmd = [
@@ -389,9 +431,10 @@ def run_suite(host: str, port: int) -> int:
             runner.run_check("1-Static", "node_js_syntax_check", _check_node_syntax)
 
             def _check_static_offline_zero_cdn() -> str:
-                paths = ("/", "/static/styles.css", "/static/app.js")
+                paths = ("/", "/admin", "/static/styles.css", "/static/app.js")
                 sizes: list[str] = []
                 index_html = ""
+                admin_html = ""
                 for p in paths:
                     status, _, raw = runner.request("GET", p)
                     assert status == 200, f"GET {p} returned HTTP {status}"
@@ -401,11 +444,25 @@ def run_suite(host: str, port: int) -> int:
                     sizes.append(f"{p}={len(raw)}B")
                     if p == "/":
                         index_html = text
+                    elif p == "/admin":
+                        admin_html = text
                 assert ("RF &amp; Telecom" in index_html or "RF & Telecom" in index_html), (
                     "GET / missing 'RF &amp; Telecom' / 'RF & Telecom'"
                 )
                 assert "motionFrame" in index_html, "GET / missing 'motionFrame'"
-                return f"200 OK, zero http(s):// URLs across {', '.join(sizes)}; title & motionFrame verified"
+                assert "₹299" in index_html and "₹49" in index_html, (
+                    "GET / Plans modal missing ₹299 or ₹49 Pro pricing"
+                )
+                assert "Student Plus" not in index_html and "Razorpay" not in index_html, (
+                    "GET / still references removed Student Plus or Razorpay copy"
+                )
+                assert "RFPRO" in index_html or "redeemCodeInput" in index_html, (
+                    "GET / missing Pro Access Code redemption input"
+                )
+                assert "ADMIN_PASSWORD" in admin_html and "/api/admin/login" in admin_html, (
+                    "GET /admin missing login form hooks"
+                )
+                return f"200 OK, zero http(s):// URLs across {', '.join(sizes)}; 2-plan modal & /admin verified"
 
             runner.run_check("1-Static", "offline_zero_cdn_and_dom_hooks", _check_static_offline_zero_cdn)
 
@@ -723,44 +780,61 @@ def run_suite(host: str, port: int) -> int:
             runner.run_check("5-Skills", "run_deep_research_skill", _check_skill_deep_research)
 
             # ==================================================================
-            # 6. Tier Pricing, Access Gating, Dev Tier Switcher, Rate Limiter & BYOK
+            # 6. Simplified 2-Plan Pricing (Free vs Pro), Direct UPI QR,
+            #    Student Verification, Private /admin Panel & 90-Day Redeem
             # ==================================================================
             def _check_plans_catalog() -> str:
                 st, _, data = runner.request_json("GET", "/api/plans")
                 assert st == 200, f"GET /api/plans failed ({st}): {data}"
                 assert data.get("dev_mode") is True, f"Expected dev_mode=True, got {data.get('dev_mode')!r}"
+                assert "razorpay_configured" not in data, f"Old razorpay_configured field still present: {data.keys()}"
                 tiers = data.get("tiers") or {}
-                assert tiers["free"]["price_inr"] == 0, f"Free price != 0: {tiers.get('free')}"
-                sp = tiers["student_plus"]
-                assert 30 <= sp["price_inr"] <= 50 and sp["billing_period"] == "3 months", (
-                    f"Unexpected student_plus pricing: {sp}"
+                assert set(tiers.keys()) == {"free", "pro"}, (
+                    f"Expected strictly 2 tiers ('free', 'pro'), got {sorted(tiers.keys())}"
                 )
-                pro = tiers["rf_pro"]
-                assert pro["price_inr"] == 100 and pro["billing_period"] == "3 months", (
-                    f"Unexpected rf_pro pricing: {pro}"
+                assert tiers["free"]["price_inr"] == 0, f"Free price != 0: {tiers.get('free')}"
+                assert tiers["free"]["features"].get("motion_60fps") is True, "Free tier must include 60fps animations"
+                pro = tiers["pro"]
+                assert pro["price_inr"] == 299 and pro["student_price_inr"] == 49, (
+                    f"Unexpected Pro pricing: {pro}"
+                )
+                assert pro["billing_period"] == "3 months" and pro.get("duration_days") == 90, (
+                    f"Unexpected Pro duration: {pro}"
+                )
+                assert data.get("owner_upi_id") == QA_OWNER_UPI and data.get("upi_configured") is True, (
+                    f"Expected configured OWNER_UPI_ID={QA_OWNER_UPI}, got {data.get('owner_upi_id')!r}"
                 )
                 return (
-                    f"dev_mode=True; free=₹{tiers['free']['price_inr']}, "
-                    f"student_plus=₹{sp['price_inr']}/{sp['billing_period']}, "
-                    f"rf_pro=₹{pro['price_inr']}/{pro['billing_period']}"
+                    f"dev_mode=True; strictly 2 plans: free=₹0 (60fps=True), "
+                    f"pro=₹{pro['price_inr']}/3mo (student=₹{pro['student_price_inr']}/3mo), "
+                    f"UPI={data['owner_upi_id']}"
                 )
 
-            runner.run_check("6-Tiers", "plans_pricing_and_dev_mode", _check_plans_catalog)
+            runner.run_check("6-Tiers", "two_plan_catalog_and_dev_mode", _check_plans_catalog)
 
-            def _check_tier_gating_and_byok() -> str:
+            def _check_tier_gating_free_motion_and_byok() -> str:
                 mini_s1p = "# GHz S RI R 50\n2.40 -0.35 0.25\n2.45 -0.28 0.22\n2.50 -0.34 0.20\n"
+                motion_slug = temp_slug or STANDING_WAVES_SLUG
 
-                # 6a. Switch to FREE tier -> block skills & Touchstone analyzer
+                # 6a. Switch to FREE tier -> 60fps animations work, Pro features return 402
                 st_sw, _, sw_data = runner.request_json("POST", "/api/dev/tier", json_body={"tier": "free"})
                 assert st_sw == 200 and sw_data.get("active_tier") == "free", f"Switch to free failed: {st_sw} {sw_data}"
 
+                # 60 fps animations MUST work in Free mode!
+                st_mot, _, mot_body = runner.request("GET", f"/api/motion/{motion_slug}")
+                mot_text = mot_body.decode("utf-8", errors="replace")
+                assert st_mot == 200 and "<canvas" in mot_text.lower(), (
+                    f"Free mode must allow 60fps interactive animations on /api/motion/{motion_slug} (got {st_mot})"
+                )
+
+                # Pro features must be gated with 402 + upgrade_required
                 st_sk, _, sk_data = runner.request_json(
                     "POST",
                     "/api/skills/run",
                     json_body={"skill_id": "hfss_pyaedt", "query": "2.4 GHz patch"},
                 )
-                assert st_sk in (402, 403) and sk_data.get("upgrade_required") is True, (
-                    f"Free tier should block /api/skills/run with 402/403 + upgrade_required: got {st_sk} {sk_data}"
+                assert st_sk == 402 and sk_data.get("upgrade_required") is True, (
+                    f"Free tier should block /api/skills/run with 402 + upgrade_required: got {st_sk} {sk_data}"
                 )
 
                 st_rf, _, rf_data = runner.request_json(
@@ -768,8 +842,13 @@ def run_suite(host: str, port: int) -> int:
                     "/api/rf/analyze",
                     json_body={"filename": "gated.s1p", "content": mini_s1p},
                 )
-                assert st_rf in (402, 403) and rf_data.get("upgrade_required") is True, (
-                    f"Free tier should block /api/rf/analyze with 402/403 + upgrade_required: got {st_rf} {rf_data}"
+                assert st_rf == 402 and rf_data.get("upgrade_required") is True, (
+                    f"Free tier should block /api/rf/analyze with 402 + upgrade_required: got {st_rf} {rf_data}"
+                )
+
+                st_ex, _, ex_data = runner.request_json("POST", f"/api/export/{motion_slug}/pdf")
+                assert st_ex == 402 and ex_data.get("upgrade_required") is True, (
+                    f"Free tier should block /api/export/.../pdf with 402 + upgrade_required: got {st_ex} {ex_data}"
                 )
 
                 # Verify Free daily quota status & BYOK bypass without making outbound API calls
@@ -786,19 +865,19 @@ def run_suite(host: str, port: int) -> int:
                     f"Expected BYOK header to bypass Free quota: {q2}"
                 )
 
-                # 6b. Switch to STUDENT_PLUS -> Touchstone allowed, Pro Skills still gated
-                st_sw2, _, sw2 = runner.request_json("POST", "/api/dev/tier", json_body={"tier": "student_plus"})
-                assert st_sw2 == 200 and sw2.get("active_tier") == "student_plus", (
-                    f"Switch to student_plus failed: {st_sw2} {sw2}"
+                # 6b. Switch to PRO -> Touchstone & Pro Skills allowed
+                st_sw2, _, sw2 = runner.request_json("POST", "/api/dev/tier", json_body={"tier": "pro"})
+                assert st_sw2 == 200 and sw2.get("active_tier") == "pro", (
+                    f"Switch to pro failed: {st_sw2} {sw2}"
                 )
 
                 st_rf2, _, rf2 = runner.request_json(
                     "POST",
                     "/api/rf/analyze",
-                    json_body={"filename": "student_plus_test.s1p", "content": mini_s1p},
+                    json_body={"filename": "pro_test.s1p", "content": mini_s1p},
                 )
                 assert st_rf2 == 200 and rf2.get("analysis_id"), (
-                    f"student_plus should allow /api/rf/analyze: got {st_rf2} {rf2}"
+                    f"pro should allow /api/rf/analyze: got {st_rf2} {rf2}"
                 )
                 runner.created_analysis_ids.add(rf2["analysis_id"])
 
@@ -807,57 +886,196 @@ def run_suite(host: str, port: int) -> int:
                     "/api/skills/run",
                     json_body={"skill_id": "hfss_pyaedt", "query": "2.4 GHz patch"},
                 )
-                assert st_sk2 in (402, 403) and sk2.get("upgrade_required") is True, (
-                    f"student_plus should block hfss_pyaedt with 402/403 + upgrade_required: got {st_sk2} {sk2}"
+                assert st_sk2 == 200 and sk2.get("run_id"), (
+                    f"pro should allow /api/skills/run: got {st_sk2} {sk2}"
+                )
+                runner.created_skill_run_ids.add(sk2["run_id"])
+
+                return (
+                    f"free allowed 60fps motion(200) & blocked skills({st_sk})/rf({st_rf})/export({st_ex}), "
+                    f"BYOK bypassed quota; pro allowed rf(200) & skills(200)"
                 )
 
-                # 6c. Restore RF_PRO -> Pro Skills allowed
-                st_sw3, _, sw3 = runner.request_json("POST", "/api/dev/tier", json_body={"tier": "rf_pro"})
-                assert st_sw3 == 200 and sw3.get("active_tier") == "rf_pro", (
-                    f"Restore to rf_pro failed: {st_sw3} {sw3}"
+            runner.run_check("6-Tiers", "free_motion_pro_gating_and_byok", _check_tier_gating_free_motion_and_byok)
+
+            def _check_upi_student_admin_and_redeem() -> str:
+                # 1. Verify UPI payment info & dynamic PNG QR for both ₹299 Standard and ₹49 Student
+                st_u1, _, u_std = runner.request_json("GET", "/api/billing/upi-info?plan=standard")
+                assert st_u1 == 200 and u_std.get("amount_inr") == 299, f"Standard UPI info failed: {st_u1} {u_std}"
+                expected_std_uri = f"upi://pay?pa={QA_OWNER_UPI}&pn=RF%20Telecom%20Studio&am=299&cu=INR&tn=RFPro3Months"
+                assert u_std.get("upi_uri") == expected_std_uri, f"Unexpected std UPI URI: {u_std.get('upi_uri')}"
+
+                st_u2, _, u_stu = runner.request_json("GET", "/api/billing/upi-info?plan=student")
+                assert st_u2 == 200 and u_stu.get("amount_inr") == 49, f"Student UPI info failed: {st_u2} {u_stu}"
+                expected_stu_uri = f"upi://pay?pa={QA_OWNER_UPI}&pn=RF%20Telecom%20Studio&am=49&cu=INR&tn=RFPro3Months"
+                assert u_stu.get("upi_uri") == expected_stu_uri, f"Unexpected student UPI URI: {u_stu.get('upi_uri')}"
+
+                for plan_q in ("standard", "student"):
+                    st_qr, qr_hdrs, qr_bytes = runner.request("GET", f"/api/billing/upi-qr?plan={plan_q}")
+                    assert st_qr == 200, f"GET /api/billing/upi-qr?plan={plan_q} failed ({st_qr})"
+                    assert qr_hdrs.get("content-type", "").startswith("image/png"), (
+                        f"Unexpected QR content-type: {qr_hdrs.get('content-type')!r}"
+                    )
+                    assert qr_bytes.startswith(b"\x89PNG"), "UPI QR response is not a valid PNG"
+
+                # 2. Submit Standard ₹299 payment (JSON)
+                st_s1, _, sub_std = runner.request_json(
+                    "POST",
+                    "/api/billing/submit-payment",
+                    json_body={
+                        "plan_type": "standard",
+                        "email": "rf.engineer@company.com",
+                        "utr": "412345678900",
+                    },
+                )
+                assert st_s1 == 200 and sub_std.get("status") == "submitted" and sub_std.get("amount_inr") == 299, (
+                    f"Standard payment submission failed: {st_s1} {sub_std}"
                 )
 
-                st_sk3, _, sk3 = runner.request_json(
+                # 3. Student ₹49 submission WITHOUT proof must fail with HTTP 400
+                st_s_bad, _, sub_bad = runner.request_json(
+                    "POST",
+                    "/api/billing/submit-payment",
+                    json_body={
+                        "plan_type": "student",
+                        "email": "student@iitb.ac.in",
+                        "utr": "412345678901",
+                    },
+                )
+                assert st_s_bad == 400, f"Student submission without proof should fail 400, got {st_s_bad} {sub_bad}"
+
+                # 4. Student ₹49 submission WITH multipart PNG proof + college email
+                mp_ct, mp_body = _build_multipart_form(
+                    {
+                        "plan_type": "student",
+                        "email": "student@iitb.ac.in",
+                        "utr": "412345678901",
+                    },
+                    file_part=("proof", "college_id.png", "image/png", TINY_PNG_BYTES),
+                )
+                st_s2, _, sub_stu = runner.request_json(
+                    "POST",
+                    "/api/billing/submit-payment",
+                    raw_body=mp_body,
+                    headers={"Content-Type": mp_ct},
+                )
+                assert st_s2 == 200 and sub_stu.get("status") == "submitted", (
+                    f"Student multipart submission failed: {st_s2} {sub_stu}"
+                )
+                assert sub_stu.get("amount_inr") == 49 and sub_stu.get("proof_uploaded") is True, (
+                    f"Unexpected student submission metadata: {sub_stu}"
+                )
+                assert sub_stu.get("is_college_email") is True, f"Expected .ac.in flagged as college email: {sub_stu}"
+                stu_sub_id = sub_stu["submission_id"]
+
+                # 5. Admin authentication: reject bad password, accept configured ADMIN_PASSWORD
+                st_bad_auth, _, _ = runner.request_json(
+                    "POST",
+                    "/api/admin/login",
+                    json_body={"password": "wrong-password"},
+                )
+                assert st_bad_auth == 401, f"Expected 401 on wrong admin password, got {st_bad_auth}"
+
+                st_unauth, _, _ = runner.request_json("GET", "/api/admin/submissions")
+                assert st_unauth == 401, f"Expected 401 on unauthenticated /api/admin/submissions, got {st_unauth}"
+
+                st_login, _, login_data = runner.request_json(
+                    "POST",
+                    "/api/admin/login",
+                    json_body={"password": QA_ADMIN_PASSWORD},
+                )
+                assert st_login == 200 and login_data.get("token"), f"Admin login failed: {st_login} {login_data}"
+                admin_hdrs = {"X-Admin-Token": login_data["token"]}
+
+                # 6. List submissions & preview uploaded College ID proof
+                st_list, _, list_data = runner.request_json("GET", "/api/admin/submissions", headers=admin_hdrs)
+                assert st_list == 200, f"GET /api/admin/submissions failed: {st_list} {list_data}"
+                sub_ids = {s.get("submission_id") for s in list_data.get("submissions", [])}
+                assert stu_sub_id in sub_ids and sub_std["submission_id"] in sub_ids, (
+                    f"Submissions missing from admin list: {sub_ids}"
+                )
+
+                st_pr, pr_hdrs, pr_bytes = runner.request(
+                    "GET",
+                    f"/api/admin/proof/{stu_sub_id}",
+                    headers=admin_hdrs,
+                )
+                assert st_pr == 200 and pr_hdrs.get("content-type", "").startswith("image/png"), (
+                    f"Admin proof preview failed: {st_pr} {pr_hdrs}"
+                )
+                assert pr_bytes.startswith(b"\x89PNG"), "Admin proof bytes did not match PNG signature"
+
+                # 7. Approve student submission -> generates unique 90-day RFPRO-XXXX-XXXX code
+                st_app, _, app_data = runner.request_json(
+                    "POST",
+                    f"/api/admin/submissions/{stu_sub_id}/approve",
+                    headers=admin_hdrs,
+                )
+                assert st_app == 200 and app_data.get("status") == "approved", (
+                    f"Admin approve failed: {st_app} {app_data}"
+                )
+                approved_code = str(app_data.get("access_code") or "")
+                assert RFPRO_CODE_RE.match(approved_code), (
+                    f"Approved access code has invalid format: {approved_code!r}"
+                )
+
+                # 8. Also test direct owner 90-day code generation
+                st_own, _, own_data = runner.request_json(
+                    "POST",
+                    "/api/admin/codes/generate",
+                    json_body={"note": "QA Owner Test", "email": "owner@example.com", "plan_type": "owner"},
+                    headers=admin_hdrs,
+                )
+                assert st_own == 200 and RFPRO_CODE_RE.match(str(own_data.get("code") or "")), (
+                    f"Owner code generation failed: {st_own} {own_data}"
+                )
+                assert own_data["code"] != approved_code, "Owner generated code collided with approved code"
+
+                # 9. Redeem approved code via /api/billing/redeem (sets 90-day cookie)
+                st_red, red_hdrs, red_data = runner.request_json(
+                    "POST",
+                    "/api/billing/redeem",
+                    json_body={"code": approved_code},
+                )
+                assert st_red == 200 and red_data.get("valid") is True and red_data.get("active_tier") == "pro", (
+                    f"Redeem failed: {st_red} {red_data}"
+                )
+                assert int(red_data.get("days_remaining", 0)) >= 89, f"Unexpected days_remaining: {red_data}"
+                assert f"rf_pro_code={approved_code}" in (red_hdrs.get("set-cookie") or ""), (
+                    f"Missing rf_pro_code Set-Cookie header: {red_hdrs.get('set-cookie')!r}"
+                )
+
+                # 10. Confirm redeemed code unlocks Pro even when X-Studio-Tier is 'free'
+                mini_s1p = "# GHz S RI R 50\n2.40 -0.35 0.25\n2.45 -0.28 0.22\n2.50 -0.34 0.20\n"
+                pro_code_hdrs = {"X-Studio-Tier": "free", "X-Pro-Code": approved_code}
+                st_unlock_rf, _, unlock_rf = runner.request_json(
+                    "POST",
+                    "/api/rf/analyze",
+                    json_body={"filename": "code_unlocked.s1p", "content": mini_s1p},
+                    headers=pro_code_hdrs,
+                )
+                assert st_unlock_rf == 200 and unlock_rf.get("analysis_id"), (
+                    f"Redeemed Pro code failed to unlock /api/rf/analyze on free tier: {st_unlock_rf} {unlock_rf}"
+                )
+                runner.created_analysis_ids.add(unlock_rf["analysis_id"])
+
+                st_unlock_sk, _, unlock_sk = runner.request_json(
                     "POST",
                     "/api/skills/run",
                     json_body={"skill_id": "hfss_pyaedt", "query": "2.4 GHz patch"},
+                    headers=pro_code_hdrs,
                 )
-                assert st_sk3 == 200 and sk3.get("run_id"), (
-                    f"rf_pro should allow /api/skills/run: got {st_sk3} {sk3}"
+                assert st_unlock_sk == 200 and unlock_sk.get("run_id"), (
+                    f"Redeemed Pro code failed to unlock /api/skills/run on free tier: {st_unlock_sk} {unlock_sk}"
                 )
-                runner.created_skill_run_ids.add(sk3["run_id"])
+                runner.created_skill_run_ids.add(unlock_sk["run_id"])
 
                 return (
-                    f"free blocked skills({st_sk}) & rf({st_rf}), BYOK bypassed quota; "
-                    f"student_plus allowed rf(200) & blocked skills({st_sk2}); "
-                    f"rf_pro restored & allowed skills(200)"
+                    f"UPI QR(₹299 & ₹49 PNG), submit-payment(std+student proof), /admin login+proof+approve"
+                    f"({approved_code}), owner code({own_data['code']}), redeem(90d cookie) & Pro unlock verified"
                 )
 
-            runner.run_check("6-Tiers", "dev_tier_gating_rate_limit_and_byok", _check_tier_gating_and_byok)
-
-            def _check_billing_placeholders() -> str:
-                st_c, _, cdata = runner.request_json(
-                    "POST",
-                    "/api/billing/checkout",
-                    json_body={"tier_id": "student_plus", "email": "rf.student@example.edu"},
-                )
-                assert st_c == 200, f"POST /api/billing/checkout failed ({st_c}): {cdata}"
-                assert cdata.get("order_id") and cdata.get("currency") == "INR", f"Unexpected checkout payload: {cdata}"
-                assert 30 <= int(cdata.get("amount_inr", 0)) <= 50, f"Unexpected checkout amount: {cdata}"
-
-                st_w, _, wdata = runner.request_json(
-                    "POST",
-                    "/api/billing/webhook/razorpay",
-                    json_body={"event": "payment.captured", "payload": {}},
-                )
-                assert st_w == 200, f"POST /api/billing/webhook/razorpay failed ({st_w}): {wdata}"
-                assert wdata.get("status") and wdata.get("message"), f"Unexpected webhook payload: {wdata}"
-                return (
-                    f"checkout order={cdata['order_id']} (₹{cdata['amount_inr']} INR, {cdata['status']}); "
-                    f"webhook status={wdata['status']}"
-                )
-
-            runner.run_check("6-Tiers", "razorpay_checkout_and_webhook_placeholders", _check_billing_placeholders)
+            runner.run_check("6-Tiers", "upi_qr_student_verification_admin_and_redeem", _check_upi_student_admin_and_redeem)
 
         # ======================================================================
         # 7. Storage Fallback & Deployment Hygiene
@@ -937,9 +1155,9 @@ def run_suite(host: str, port: int) -> int:
                 "SUPABASE_KEY",
                 "SUPABASE_BUCKET",
                 "DEV_MODE",
-                "STUDENT_PLUS_PRICE_INR",
-                "RAZORPAY_KEY_ID",
-                "RAZORPAY_WEBHOOK_SECRET",
+                "FREE_DAILY_LIMIT",
+                "OWNER_UPI_ID",
+                "ADMIN_PASSWORD",
             )
             missing = [k for k in required_keys if f"{k}=" not in text]
             assert not missing, f".env.example missing keys: {missing}"
@@ -956,10 +1174,10 @@ def run_suite(host: str, port: int) -> int:
         runner.run_check("7-Hygiene", "env_example_placeholders_and_no_secrets", _check_env_example)
 
     finally:
-        # Best-effort restore rf_pro before shutting down server
+        # Best-effort restore pro before shutting down server
         if server_healthy and proc.poll() is None:
             try:
-                runner.request_json("POST", "/api/dev/tier", json_body={"tier": "rf_pro"}, timeout=5.0)
+                runner.request_json("POST", "/api/dev/tier", json_body={"tier": "pro"}, timeout=5.0)
             except Exception:
                 pass
 
@@ -978,13 +1196,21 @@ def run_suite(host: str, port: int) -> int:
             pass
         shutil.rmtree(tmp_log_dir, ignore_errors=True)
 
-        # Clean up temporary bundles, RF analyses, and Pro Skill runs created during QA
+        # Clean up temporary bundles, RF analyses, Pro Skill runs, and QA billing state
         cleanup_err: str | None = None
         removed_items: list[str] = []
         try:
             removed_items = _cleanup_qa_artifacts(runner, pre_outputs, pre_rf_files, pre_skill_dirs)
+            if BILLING_DIR.exists():
+                shutil.rmtree(BILLING_DIR, ignore_errors=False)
+                removed_items.append("outputs/_billing/ (QA test records)")
+            if had_billing_dir and billing_backup_dir is not None:
+                shutil.copytree(billing_backup_dir / "_billing", BILLING_DIR)
         except Exception as exc:
             cleanup_err = f"{type(exc).__name__}: {exc}"
+        finally:
+            if billing_backup_dir is not None:
+                shutil.rmtree(billing_backup_dir, ignore_errors=True)
 
     # Verify cleanup succeeded (outside server lifetime)
     def _verify_cleanup() -> str:

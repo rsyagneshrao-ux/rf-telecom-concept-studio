@@ -8,9 +8,10 @@ Key capabilities:
   (Gemini Thinking + Google Search Grounding, Groq fast fallback, OpenRouter fallback, or
   transparent offline synthesis), honoring optional ``X-Gemini-Key``, ``X-Groq-Key``, and
   ``X-OpenRouter-Key`` headers without ever logging or persisting user keys.
-- Tiered Access & Rate Limiting: Quarterly INR plans (Free ₹0, Student Plus ₹49, RF Pro ₹100)
-  with ``DEV_MODE`` tier switching, IP/session daily quota on Free without BYOK, and
-  Razorpay/UPI checkout & webhook placeholders.
+- Simplified 2-Plan Access & Direct UPI Billing: Free (₹0 / forever — 60 fps animations always
+  free!) vs. Pro Plan (₹299 / 3 months, or ₹49 / 3 months for Verified Students) with Direct
+  UPI QR code payments, Student ID/Fee Receipt verification, private ``/admin`` owner approval
+  panel, and 90-day ``RFPRO-XXXX-XXXX`` access codes.
 - Touchstone (.s1p/.s2p) Analyzer & Pro Skills (PyAEDT / Deep Research): Wired cleanly via
   ``importlib.import_module`` with graceful handling for parallel sibling modules.
 """
@@ -18,6 +19,7 @@ Key capabilities:
 from __future__ import annotations
 
 import asyncio
+import base64
 import email.parser
 import email.policy
 import importlib
@@ -37,7 +39,7 @@ from fastapi.responses import FileResponse, JSONResponse, Response
 from fastapi.staticfiles import StaticFiles
 from pydantic import BaseModel, Field
 
-from . import plans
+from . import billing_store, plans
 from .rate_limiter import rate_limiter
 
 WEB_APP_DIR = Path(__file__).resolve().parent
@@ -200,10 +202,22 @@ class DevTierRequest(BaseModel):
     tier: str = Field(..., min_length=2, max_length=32)
 
 
-class CheckoutRequest(BaseModel):
-    tier_id: str = Field(..., min_length=2, max_length=32)
-    email: str | None = None
-    upi_id: str | None = None
+class RedeemCodeRequest(BaseModel):
+    code: str = Field(..., min_length=6, max_length=40)
+
+
+class AdminLoginRequest(BaseModel):
+    password: str = Field(..., min_length=1, max_length=200)
+
+
+class AdminRejectRequest(BaseModel):
+    reason: str = Field(default="", max_length=400)
+
+
+class AdminGenerateCodeRequest(BaseModel):
+    note: str = Field(default="Owner Pro Access", max_length=200)
+    email: str = Field(default="", max_length=200)
+    plan_type: str = Field(default="owner", max_length=32)
 
 
 class SkillRunRequest(BaseModel):
@@ -254,8 +268,37 @@ def _client_key(request: Request) -> str:
     return "local"
 
 
+def _extract_pro_code(request: Request) -> str | None:
+    hdr = (request.headers.get("X-Pro-Code") or "").strip()
+    if hdr:
+        return hdr
+    cookie_code = (request.cookies.get("rf_pro_code") or "").strip()
+    return cookie_code or None
+
+
+def _active_pro_access(request: Request) -> dict[str, Any] | None:
+    code = _extract_pro_code(request)
+    return billing_store.is_code_active(code)
+
+
 def _active_tier(request: Request) -> str:
-    return plans.resolve_request_tier(request.headers.get("X-Studio-Tier"))
+    pro_access = _active_pro_access(request)
+    return plans.resolve_request_tier(
+        request.headers.get("X-Studio-Tier"),
+        pro_code_valid=bool(pro_access),
+    )
+
+
+def _require_admin(request: Request) -> None:
+    if not billing_store.is_admin_configured():
+        raise HTTPException(
+            status_code=503,
+            detail="ADMIN_PASSWORD is not configured in environment / .env.",
+        )
+    token = request.headers.get("X-Admin-Token")
+    password = request.headers.get("X-Admin-Password")
+    if not billing_store.verify_admin_credentials(token=token, password=password):
+        raise HTTPException(status_code=401, detail="Unauthorized: invalid admin credentials.")
 
 
 def _upgrade_response(tier_id: str, feature_key: str, msg: str | None = None, status_code: int = 402) -> JSONResponse:
@@ -579,7 +622,7 @@ def _sync_bundle_to_cloud(slug: str, file_path: Path, content_type: str, tier_id
         pass
 
 
-def _build_single_artifact_locked(slug: str, normalized_fmt: str, tier_id: str = "rf_pro") -> dict[str, Any]:
+def _build_single_artifact_locked(slug: str, normalized_fmt: str, tier_id: str = "pro") -> dict[str, Any]:
     """Build ONLY the requested artifact format on demand and return its metadata."""
     if normalized_fmt not in EXPORTABLE_FORMATS:
         raise HTTPException(
@@ -779,6 +822,38 @@ def _parse_multipart_upload(content_type: str, body: bytes) -> tuple[str, str] |
     return filename, file_text
 
 
+def _parse_payment_multipart(content_type: str, body: bytes) -> tuple[dict[str, str], str | None, bytes | None]:
+    """Parse multipart/form-data fields + binary proof file using stdlib email parser."""
+    raw_msg = (
+        b"Content-Type: "
+        + content_type.encode("latin-1", errors="ignore")
+        + b"\r\nMIME-Version: 1.0\r\n\r\n"
+        + body
+    )
+    msg = email.parser.BytesParser(policy=email.policy.default).parsebytes(raw_msg)
+    if not msg.is_multipart():
+        return {}, None, None
+
+    fields: dict[str, str] = {}
+    proof_filename: str | None = None
+    proof_bytes: bytes | None = None
+
+    for part in msg.iter_parts():
+        name = part.get_param("name", header="content-disposition") or ""
+        part_fn = part.get_filename()
+        payload = part.get_payload(decode=True)
+        if payload is None:
+            continue
+        if part_fn or name in ("proof", "file", "proof_file"):
+            if part_fn:
+                proof_filename = Path(part_fn).name
+            proof_bytes = payload
+        elif name:
+            fields[name] = payload.decode("utf-8", errors="replace").strip()
+
+    return fields, proof_filename, proof_bytes
+
+
 def _save_rf_analysis(analysis: dict[str, Any]) -> None:
     aid = analysis["analysis_id"]
     with _ANALYSIS_LOCK:
@@ -841,6 +916,7 @@ def health_check() -> dict[str, str]:
 @app.get("/api/status")
 def api_status(request: Request) -> dict[str, Any]:
     byok = _extract_byok_keys(request)
+    pro_access = _active_pro_access(request)
     tier = _active_tier(request)
     has_byok = bool(byok)
     provider = _get_provider_status(byok)
@@ -851,13 +927,17 @@ def api_status(request: Request) -> dict[str, Any]:
         else {"backend": "local", "configured": False, "bucket": "rf-studio-bundles", "local_root": str(OUTPUTS_DIR)}
     )
     quota = rate_limiter.peek_usage(_client_key(request), tier, has_byok=has_byok)
+    upi_id, upi_configured = billing_store.get_owner_upi_id()
     return {
         **provider,
         "dev_mode": plans.is_dev_mode(),
         "active_tier": tier,
+        "pro_access": pro_access,
         "has_byok": has_byok,
         "quota": quota,
         "storage_status": storage_status,
+        "owner_upi_id": upi_id,
+        "upi_configured": upi_configured,
         "tiers": plans.get_tiers_catalog(),
     }
 
@@ -865,15 +945,19 @@ def api_status(request: Request) -> dict[str, Any]:
 @app.get("/api/plans")
 def get_plans(request: Request) -> dict[str, Any]:
     byok = _extract_byok_keys(request)
+    pro_access = _active_pro_access(request)
     tier = _active_tier(request)
     quota = rate_limiter.peek_usage(_client_key(request), tier, has_byok=bool(byok))
-    rzp_key = os.getenv("RAZORPAY_KEY_ID", "").strip()
+    upi_id, upi_configured = billing_store.get_owner_upi_id()
     return {
         "tiers": plans.get_tiers_catalog(),
         "active_tier": tier,
+        "pro_access": pro_access,
         "dev_mode": plans.is_dev_mode(),
-        "student_plus_price_inr": plans.get_student_plus_price_inr(),
-        "razorpay_configured": bool(rzp_key and not rzp_key.startswith("your_")),
+        "owner_upi_id": upi_id,
+        "upi_configured": upi_configured,
+        "upi_standard": billing_store.build_upi_payment_info("standard"),
+        "upi_student": billing_store.build_upi_payment_info("student"),
         "quota": quota,
     }
 
@@ -896,26 +980,175 @@ def switch_dev_tier(req: DevTierRequest) -> dict[str, Any]:
     }
 
 
-@app.post("/api/billing/checkout")
-def billing_checkout(req: CheckoutRequest) -> dict[str, Any]:
+# ---------------------------------------------------------------------------
+# Direct UPI QR Payment, Student Verification & Pro Access Code Redemption
+# ---------------------------------------------------------------------------
+@app.get("/api/billing/upi-info")
+def billing_upi_info(plan: str = Query(default="standard")) -> dict[str, Any]:
     try:
-        return plans.create_razorpay_checkout(
-            req.tier_id,
-            customer_email=req.email,
-            upi_id=req.upi_id,
+        return billing_store.build_upi_payment_info(plan)
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
+
+
+@app.get("/api/billing/upi-qr")
+def billing_upi_qr(plan: str = Query(default="standard")) -> Response:
+    try:
+        png_bytes = billing_store.render_upi_qr_png(plan)
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
+    except Exception as exc:
+        raise HTTPException(status_code=500, detail=f"Failed to generate UPI QR code: {exc}") from exc
+    return Response(
+        content=png_bytes,
+        media_type="image/png",
+        headers={"Cache-Control": "no-store"},
+    )
+
+
+@app.post("/api/billing/submit-payment")
+async def billing_submit_payment(request: Request) -> dict[str, Any]:
+    content_type = (request.headers.get("content-type") or "").lower()
+    raw_body = await request.body()
+    if not raw_body:
+        raise HTTPException(status_code=400, detail="Empty submission body.")
+
+    if len(raw_body) > billing_store.MAX_PROOF_BYTES + 262144:
+        raise HTTPException(status_code=413, detail="Submission exceeds the 5 MB proof file limit.")
+
+    plan_type = "standard"
+    email_val = ""
+    utr_val = ""
+    proof_filename: str | None = None
+    proof_bytes: bytes | None = None
+
+    if "multipart/form-data" in content_type:
+        fields, proof_filename, proof_bytes = _parse_payment_multipart(
+            request.headers.get("content-type") or "",
+            raw_body,
+        )
+        plan_type = fields.get("plan_type") or fields.get("plan") or "standard"
+        email_val = fields.get("email") or ""
+        utr_val = fields.get("utr") or ""
+    elif "application/json" in content_type:
+        try:
+            payload = json.loads(raw_body.decode("utf-8"))
+        except Exception as exc:
+            raise HTTPException(status_code=400, detail=f"Invalid JSON payload: {exc}") from exc
+        if not isinstance(payload, dict):
+            raise HTTPException(status_code=400, detail="Expected JSON object.")
+        plan_type = str(payload.get("plan_type") or payload.get("plan") or "standard")
+        email_val = str(payload.get("email") or "")
+        utr_val = str(payload.get("utr") or "")
+        if payload.get("proof_base64"):
+            proof_filename = str(payload.get("proof_filename") or "student_proof.png")
+            try:
+                proof_bytes = base64.b64decode(str(payload["proof_base64"]))
+            except Exception as exc:
+                raise HTTPException(status_code=400, detail=f"Invalid proof_base64 data: {exc}") from exc
+    else:
+        raise HTTPException(status_code=400, detail="Use multipart/form-data or application/json.")
+
+    try:
+        return billing_store.submit_payment(
+            plan_type=plan_type,
+            email=email_val,
+            utr=utr_val,
+            proof_filename=proof_filename,
+            proof_bytes=proof_bytes,
         )
     except ValueError as exc:
         raise HTTPException(status_code=400, detail=str(exc)) from exc
 
 
-@app.post("/api/billing/webhook/razorpay")
-async def razorpay_webhook(request: Request) -> dict[str, Any]:
-    body = await request.body()
-    sig = request.headers.get("X-Razorpay-Signature")
-    result = plans.verify_razorpay_webhook(body, sig)
-    if result["configured"] and not result["verified"]:
-        raise HTTPException(status_code=400, detail=result["message"])
-    return result
+@app.post("/api/billing/redeem")
+def billing_redeem_code(req: RedeemCodeRequest) -> JSONResponse:
+    try:
+        result = billing_store.redeem_code(req.code)
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
+
+    resp = JSONResponse(status_code=200, content=result)
+    resp.set_cookie(
+        key="rf_pro_code",
+        value=result["code"],
+        max_age=plans.PRO_DURATION_DAYS * 86400,
+        samesite="lax",
+        httponly=False,
+    )
+    return resp
+
+
+# ---------------------------------------------------------------------------
+# Private Owner Approval Panel (/admin)
+# ---------------------------------------------------------------------------
+@app.get("/admin", include_in_schema=False)
+def serve_admin_panel() -> FileResponse:
+    admin_path = STATIC_DIR / "admin.html"
+    if not admin_path.is_file():
+        raise HTTPException(status_code=500, detail="Admin panel admin.html is missing.")
+    return FileResponse(admin_path, media_type="text/html; charset=utf-8")
+
+
+@app.post("/api/admin/login")
+def admin_login(req: AdminLoginRequest) -> dict[str, Any]:
+    if not billing_store.is_admin_configured():
+        raise HTTPException(
+            status_code=503,
+            detail="ADMIN_PASSWORD is not configured in environment / .env.",
+        )
+    if not billing_store.verify_admin_password(req.password):
+        raise HTTPException(status_code=401, detail="Invalid ADMIN_PASSWORD.")
+    token = billing_store.create_admin_token()
+    return {"authenticated": True, "token": token}
+
+
+@app.get("/api/admin/submissions")
+def admin_list_submissions(request: Request) -> dict[str, Any]:
+    _require_admin(request)
+    return billing_store.list_submissions_and_codes()
+
+
+@app.get("/api/admin/proof/{submission_id}")
+def admin_preview_proof(submission_id: str, request: Request) -> FileResponse:
+    _require_admin(request)
+    try:
+        proof_path, mime = billing_store.get_proof_file(submission_id)
+    except FileNotFoundError as exc:
+        raise HTTPException(status_code=404, detail=str(exc)) from exc
+    return FileResponse(path=proof_path, media_type=mime)
+
+
+@app.post("/api/admin/submissions/{submission_id}/approve")
+def admin_approve_submission(submission_id: str, request: Request) -> dict[str, Any]:
+    _require_admin(request)
+    try:
+        return billing_store.approve_submission(submission_id)
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
+    except LookupError as exc:
+        raise HTTPException(status_code=404, detail=str(exc)) from exc
+
+
+@app.post("/api/admin/submissions/{submission_id}/reject")
+def admin_reject_submission(submission_id: str, req: AdminRejectRequest, request: Request) -> dict[str, Any]:
+    _require_admin(request)
+    try:
+        return billing_store.reject_submission(submission_id, reason=req.reason)
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
+    except LookupError as exc:
+        raise HTTPException(status_code=404, detail=str(exc)) from exc
+
+
+@app.post("/api/admin/codes/generate")
+def admin_generate_code(req: AdminGenerateCodeRequest, request: Request) -> dict[str, Any]:
+    _require_admin(request)
+    return billing_store.generate_owner_code(
+        note=req.note,
+        email=req.email,
+        plan_type=req.plan_type,
+    )
 
 
 @app.get("/api/topics")
@@ -964,7 +1197,7 @@ async def _handle_new_concept(
             content=plans.build_upgrade_payload(
                 tier_id,
                 "exports",
-                "On-demand PDF, DOCX, 60fps Video & Anki exports require Student Plus (₹49 / 3 months) or RF Pro.",
+                "On-demand PDF, DOCX, 60fps Video & Anki CSV exports require the Pro Plan (₹299 / 3 months — or ₹49 / 3 months for Verified Students).",
             ),
         )  # type: ignore[return-value]
 
@@ -1051,7 +1284,7 @@ async def generate_topic(req: GenerateRequest, request: Request) -> Any:
                 **plans.build_upgrade_payload(
                     tier,
                     "deep_research_unlimited",
-                    f"Free daily limit ({quota['limit']}/day) reached. Upgrade to Student Plus (₹49 / 3 months) or add your own API key (BYOK) for unlimited queries.",
+                    f"Free daily limit ({quota['limit']}/day) reached. Upgrade to Pro (₹299 / 3 months — ₹49 for Verified Students) or add your own API key (BYOK) for unlimited queries.",
                 ),
                 "quota": quota,
             },
@@ -1090,7 +1323,7 @@ async def chat_endpoint(req: ChatRequest, request: Request) -> Any:
                 **plans.build_upgrade_payload(
                     tier,
                     "deep_research_unlimited",
-                    f"Free daily limit ({quota['limit']}/day) reached. Upgrade to Student Plus (₹49 / 3 months) or add your own API key (BYOK) for unlimited queries.",
+                    f"Free daily limit ({quota['limit']}/day) reached. Upgrade to Pro (₹299 / 3 months — ₹49 for Verified Students) or add your own API key (BYOK) for unlimited queries.",
                 ),
                 "quota": quota,
             },
@@ -1191,7 +1424,7 @@ async def export_artifact_on_demand(slug: str, fmt: str, request: Request) -> An
         return _upgrade_response(
             tier,
             "exports",
-            "On-demand PDF, DOCX, 60fps Video & Anki CSV exports require Student Plus (₹49 / 3 months) or RF Pro.",
+            "On-demand PDF, DOCX, 60fps Video & Anki CSV exports require the Pro Plan (₹299 / 3 months — or ₹49 / 3 months for Verified Students).",
         )
 
     normalized = _normalize_format(fmt)
@@ -1326,7 +1559,7 @@ def list_rf_samples(request: Request) -> dict[str, Any]:
     return {
         "samples": samples,
         "unlocked": plans.has_feature(tier, "touchstone_analyzer"),
-        "tier_required": "student_plus",
+        "tier_required": "pro",
     }
 
 
@@ -1453,7 +1686,7 @@ def list_pro_skills(request: Request) -> dict[str, Any]:
                 "id": "hfss_pyaedt",
                 "name": "Ansys HFSS & PyAEDT Automation",
                 "category": "em_automation",
-                "tier_required": "rf_pro",
+                "tier_required": "pro",
                 "description": "Generates parameterized PyAEDT Hfss Python scripts with Optimetrics and PSO optimization hooks.",
                 "downloadable_ext": ".py",
             },
@@ -1461,7 +1694,7 @@ def list_pro_skills(request: Request) -> dict[str, Any]:
                 "id": "deep_research",
                 "name": "Deep RF Research & Substrate Trade-Off",
                 "category": "research",
-                "tier_required": "rf_pro",
+                "tier_required": "pro",
                 "description": "Multi-step RF trade-off matrices, tolerance sensitivity & VNA lab debugging playbooks.",
                 "downloadable_ext": ".md",
             },
@@ -1470,7 +1703,7 @@ def list_pro_skills(request: Request) -> dict[str, Any]:
         skills = reg.list_skills()
     return {
         "skills": skills,
-        "tier_required": "rf_pro",
+        "tier_required": "pro",
         "unlocked": plans.has_feature(tier, "pro_skills"),
     }
 
@@ -1482,7 +1715,7 @@ async def run_pro_skill(req: SkillRunRequest, request: Request) -> Any:
         return _upgrade_response(
             tier,
             "pro_skills",
-            "Ansys HFSS PyAEDT Automation and Deep RF Research skills require the RF Pro plan (₹100 / 3 months).",
+            "Ansys HFSS PyAEDT Automation and Deep RF Research skills require the Pro Plan (₹299 / 3 months — or ₹49 / 3 months for Verified Students).",
         )
 
     reg = _require_optional("08_skills.skill_registry", "RF Pro Skill Registry")

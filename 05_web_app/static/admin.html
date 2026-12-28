@@ -1,0 +1,734 @@
+<!DOCTYPE html>
+<html lang="en" data-theme="dark">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1.0">
+  <title>RF &amp; Telecom Studio — Owner Approval Panel (/admin)</title>
+  <style>
+    :root {
+      --bg: #131314;
+      --surface: #1e1f20;
+      --surface-elev: #282a2c;
+      --surface-hover: #323539;
+      --border: rgba(255, 255, 255, 0.10);
+      --border-strong: rgba(255, 255, 255, 0.18);
+      --text: #e3e3e3;
+      --muted: #c4c7c5;
+      --dim: #8e918f;
+      --accent: #8ab4f8;
+      --accent-soft: rgba(138, 180, 248, 0.15);
+      --emerald: #6ee7b7;
+      --emerald-soft: rgba(110, 231, 183, 0.14);
+      --amber: #fcd34d;
+      --amber-soft: rgba(252, 211, 77, 0.14);
+      --danger: #f28b82;
+      --danger-soft: rgba(242, 139, 130, 0.14);
+      --violet: #c58af9;
+      --font-sans: "Inter", -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, system-ui, sans-serif;
+      --font-mono: ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace;
+    }
+    * { box-sizing: border-box; }
+    body {
+      margin: 0;
+      min-height: 100vh;
+      background: var(--bg);
+      color: var(--text);
+      font-family: var(--font-sans);
+      line-height: 1.5;
+    }
+    .hidden { display: none !important; }
+    code {
+      font-family: var(--font-mono);
+      background: var(--surface-elev);
+      color: var(--accent);
+      padding: 2px 7px;
+      border-radius: 6px;
+      font-size: 0.88em;
+    }
+    .shell {
+      max-width: 1180px;
+      margin: 0 auto;
+      padding: 24px 20px 56px;
+    }
+    .topbar {
+      display: flex;
+      flex-wrap: wrap;
+      align-items: center;
+      justify-content: space-between;
+      gap: 12px;
+      padding-bottom: 18px;
+      border-bottom: 1px solid var(--border);
+      margin-bottom: 24px;
+    }
+    .topbar h1 {
+      margin: 0;
+      font-size: 1.35rem;
+      font-weight: 600;
+    }
+    .topbar p {
+      margin: 3px 0 0;
+      font-size: 0.85rem;
+      color: var(--muted);
+    }
+    .top-actions {
+      display: flex;
+      align-items: center;
+      gap: 8px;
+      flex-wrap: wrap;
+    }
+    .btn {
+      cursor: pointer;
+      display: inline-flex;
+      align-items: center;
+      gap: 6px;
+      padding: 8px 14px;
+      border-radius: 999px;
+      border: 1px solid var(--border-strong);
+      background: var(--surface-elev);
+      color: var(--text);
+      font-family: inherit;
+      font-size: 0.83rem;
+      font-weight: 500;
+      text-decoration: none;
+      transition: background 0.15s ease, border-color 0.15s ease;
+    }
+    .btn:hover:not(:disabled) {
+      background: var(--surface-hover);
+      border-color: var(--accent);
+    }
+    .btn:disabled { opacity: 0.55; cursor: not-allowed; }
+    .btn-primary {
+      background: var(--accent);
+      border-color: var(--accent);
+      color: #131314;
+      font-weight: 600;
+    }
+    .btn-primary:hover:not(:disabled) {
+      background: #a8c7fa;
+      border-color: #a8c7fa;
+    }
+    .btn-approve {
+      background: var(--emerald-soft);
+      border-color: rgba(110, 231, 183, 0.4);
+      color: var(--emerald);
+      font-weight: 600;
+    }
+    .btn-approve:hover:not(:disabled) {
+      background: var(--emerald);
+      color: #0b1612;
+    }
+    .btn-danger {
+      background: var(--danger-soft);
+      border-color: rgba(242, 139, 130, 0.35);
+      color: var(--danger);
+    }
+    .btn-danger:hover:not(:disabled) {
+      background: var(--danger);
+      color: #1a0b0a;
+    }
+    .btn-sm { padding: 5px 11px; font-size: 0.77rem; }
+
+    /* Login Card */
+    .login-wrap {
+      max-width: 440px;
+      margin: 72px auto 0;
+      background: var(--surface);
+      border: 1px solid var(--border);
+      border-radius: 20px;
+      padding: 28px 26px;
+    }
+    .login-wrap h2 { margin: 0 0 6px; font-size: 1.2rem; }
+    .login-wrap p { margin: 0 0 18px; font-size: 0.86rem; color: var(--muted); }
+    .field-input {
+      width: 100%;
+      padding: 10px 14px;
+      border-radius: 12px;
+      border: 1px solid var(--border-strong);
+      background: var(--bg);
+      color: var(--text);
+      font-family: inherit;
+      font-size: 0.92rem;
+      margin-bottom: 12px;
+    }
+    .field-input:focus { outline: 2px solid var(--accent); border-color: var(--accent); }
+    .alert {
+      padding: 10px 14px;
+      border-radius: 12px;
+      font-size: 0.84rem;
+      margin-bottom: 14px;
+      border: 1px solid var(--border);
+    }
+    .alert-error {
+      background: var(--danger-soft);
+      border-color: rgba(242, 139, 130, 0.4);
+      color: var(--danger);
+    }
+    .alert-success {
+      background: var(--emerald-soft);
+      border-color: rgba(110, 231, 183, 0.4);
+      color: var(--emerald);
+    }
+
+    /* Stats Grid */
+    .stats-grid {
+      display: grid;
+      grid-template-columns: repeat(auto-fit, minmax(180px, 1fr));
+      gap: 12px;
+      margin-bottom: 22px;
+    }
+    .stat-card {
+      background: var(--surface);
+      border: 1px solid var(--border);
+      border-radius: 16px;
+      padding: 14px 16px;
+    }
+    .stat-label { font-size: 0.76rem; color: var(--dim); text-transform: uppercase; letter-spacing: 0.04em; }
+    .stat-val { font-size: 1.55rem; font-weight: 600; margin-top: 4px; }
+
+    .section-card {
+      background: var(--surface);
+      border: 1px solid var(--border);
+      border-radius: 18px;
+      padding: 18px 20px;
+      margin-bottom: 20px;
+    }
+    .section-head {
+      display: flex;
+      flex-wrap: wrap;
+      align-items: center;
+      justify-content: space-between;
+      gap: 10px;
+      margin-bottom: 14px;
+    }
+    .section-head h2 { margin: 0; font-size: 1.04rem; font-weight: 600; }
+
+    .sub-list { display: flex; flex-direction: column; gap: 12px; }
+    .sub-card {
+      background: var(--bg);
+      border: 1px solid var(--border);
+      border-radius: 14px;
+      padding: 14px 16px;
+      display: flex;
+      flex-wrap: wrap;
+      align-items: center;
+      justify-content: space-between;
+      gap: 14px;
+    }
+    .sub-info { flex: 1 1 360px; min-width: 0; }
+    .sub-title-row {
+      display: flex;
+      flex-wrap: wrap;
+      align-items: center;
+      gap: 8px;
+      margin-bottom: 6px;
+    }
+    .sub-email { font-weight: 600; font-size: 0.94rem; }
+    .pill {
+      font-size: 0.72rem;
+      font-weight: 600;
+      padding: 2px 9px;
+      border-radius: 999px;
+      border: 1px solid var(--border);
+      background: var(--surface-elev);
+      color: var(--muted);
+    }
+    .pill-pending { background: var(--amber-soft); color: var(--amber); border-color: rgba(252,211,77,0.35); }
+    .pill-approved { background: var(--emerald-soft); color: var(--emerald); border-color: rgba(110,231,183,0.35); }
+    .pill-rejected { background: var(--danger-soft); color: var(--danger); border-color: rgba(242,139,130,0.35); }
+    .pill-student { background: var(--accent-soft); color: var(--accent); border-color: rgba(138,180,248,0.35); }
+    .sub-meta {
+      font-size: 0.81rem;
+      color: var(--muted);
+      display: flex;
+      flex-wrap: wrap;
+      gap: 12px;
+    }
+    .sub-actions {
+      display: flex;
+      flex-wrap: wrap;
+      align-items: center;
+      gap: 8px;
+    }
+
+    .table-wrap {
+      overflow-x: auto;
+      border: 1px solid var(--border);
+      border-radius: 12px;
+      background: var(--bg);
+    }
+    table { width: 100%; border-collapse: collapse; font-size: 0.84rem; }
+    th, td {
+      padding: 10px 12px;
+      text-align: left;
+      border-bottom: 1px solid var(--border);
+    }
+    th {
+      background: var(--surface-elev);
+      color: var(--muted);
+      font-size: 0.75rem;
+      text-transform: uppercase;
+      letter-spacing: 0.04em;
+    }
+    tbody tr:last-child td { border-bottom: none; }
+
+    /* Proof Preview Modal */
+    .modal-backdrop {
+      position: fixed;
+      inset: 0;
+      background: rgba(0, 0, 0, 0.72);
+      display: flex;
+      align-items: center;
+      justify-content: center;
+      padding: 20px;
+      z-index: 50;
+    }
+    .modal-box {
+      width: min(860px, 100%);
+      max-height: 90vh;
+      background: var(--surface);
+      border: 1px solid var(--border-strong);
+      border-radius: 18px;
+      display: flex;
+      flex-direction: column;
+      overflow: hidden;
+    }
+    .modal-head {
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      padding: 12px 16px;
+      border-bottom: 1px solid var(--border);
+    }
+    .modal-body {
+      flex: 1 1 auto;
+      overflow: auto;
+      padding: 16px;
+      text-align: center;
+      background: var(--bg);
+    }
+    .modal-body img {
+      max-width: 100%;
+      max-height: 74vh;
+      border-radius: 10px;
+    }
+    .modal-body iframe {
+      width: 100%;
+      height: 72vh;
+      border: none;
+      border-radius: 10px;
+      background: #ffffff;
+    }
+    .empty-msg {
+      padding: 24px 12px;
+      text-align: center;
+      color: var(--dim);
+      font-size: 0.88rem;
+    }
+  </style>
+</head>
+<body>
+  <div class="shell">
+    <header class="topbar">
+      <div>
+        <h1>RF &amp; Telecom Studio &mdash; Owner Approval Panel</h1>
+        <p>Verify direct UPI payments &amp; College Student proofs, then mint 90-day <code>RFPRO-XXXX-XXXX</code> access codes.</p>
+      </div>
+      <div class="top-actions">
+        <a href="/" class="btn">&larr; Back to Studio</a>
+        <button id="refreshBtn" type="button" class="btn hidden">Refresh</button>
+        <button id="logoutBtn" type="button" class="btn hidden">Sign Out</button>
+      </div>
+    </header>
+
+    <!-- Login Gate -->
+    <section id="loginSection" class="login-wrap">
+      <h2>Owner Sign In</h2>
+      <p>Enter the <code>ADMIN_PASSWORD</code> configured in your environment / <code>.env</code> file.</p>
+      <div id="loginError" class="alert alert-error hidden" role="alert"></div>
+      <form id="loginForm">
+        <input id="passwordInput" type="password" class="field-input" placeholder="ADMIN_PASSWORD" autocomplete="current-password" required>
+        <button id="loginSubmitBtn" type="submit" class="btn btn-primary" style="width:100%; justify-content:center;">Unlock Admin Panel</button>
+      </form>
+    </section>
+
+    <!-- Authenticated Dashboard -->
+    <main id="dashboardSection" class="hidden">
+      <div id="bannerMsg" class="alert alert-success hidden" role="status"></div>
+
+      <div class="stats-grid">
+        <div class="stat-card">
+          <div class="stat-label">Pending Approvals</div>
+          <div id="statPending" class="stat-val" style="color:var(--amber);">0</div>
+        </div>
+        <div class="stat-card">
+          <div class="stat-label">Approved Payments</div>
+          <div id="statApproved" class="stat-val" style="color:var(--emerald);">0</div>
+        </div>
+        <div class="stat-card">
+          <div class="stat-label">Active Pro Codes</div>
+          <div id="statCodes" class="stat-val" style="color:var(--accent);">0</div>
+        </div>
+        <div class="stat-card">
+          <div class="stat-label">Configured Owner UPI</div>
+          <div id="statUpi" class="stat-val" style="font-size:0.98rem; font-family:var(--font-mono); margin-top:10px; word-break:break-all;">--</div>
+        </div>
+      </div>
+
+      <!-- Pending & Recent Payment Submissions -->
+      <section class="section-card">
+        <div class="section-head">
+          <h2>UPI Payment &amp; Student Verification Submissions</h2>
+          <button id="mintOwnerCodeBtn" type="button" class="btn btn-primary btn-sm">+ Generate Owner 90-Day Pro Code</button>
+        </div>
+        <div id="submissionsList" class="sub-list"></div>
+      </section>
+
+      <!-- Active Pro Access Codes -->
+      <section class="section-card">
+        <div class="section-head">
+          <h2>Generated 90-Day Pro Access Codes</h2>
+        </div>
+        <div class="table-wrap">
+          <table>
+            <thead>
+              <tr>
+                <th>Code</th>
+                <th>Plan</th>
+                <th>Email / Note</th>
+                <th>Expires</th>
+                <th>Redeems</th>
+                <th>Action</th>
+              </tr>
+            </thead>
+            <tbody id="codesTableBody"></tbody>
+          </table>
+        </div>
+      </section>
+    </main>
+  </div>
+
+  <!-- Proof Preview Modal -->
+  <div id="proofModal" class="modal-backdrop hidden" role="dialog" aria-modal="true" aria-label="Uploaded Student Proof Preview">
+    <div class="modal-box">
+      <div class="modal-head">
+        <strong id="proofModalTitle">Student Proof Preview</strong>
+        <button id="closeProofModalBtn" type="button" class="btn btn-sm">Close</button>
+      </div>
+      <div id="proofModalBody" class="modal-body"></div>
+    </div>
+  </div>
+
+  <script>
+    (() => {
+      "use strict";
+      const TOKEN_KEY = "rf_studio_admin_token";
+      let adminToken = window.sessionStorage.getItem(TOKEN_KEY) || "";
+      let activeProofBlobUrl = null;
+
+      const el = {
+        loginSection: document.getElementById("loginSection"),
+        loginForm: document.getElementById("loginForm"),
+        passwordInput: document.getElementById("passwordInput"),
+        loginError: document.getElementById("loginError"),
+        dashboardSection: document.getElementById("dashboardSection"),
+        refreshBtn: document.getElementById("refreshBtn"),
+        logoutBtn: document.getElementById("logoutBtn"),
+        bannerMsg: document.getElementById("bannerMsg"),
+        statPending: document.getElementById("statPending"),
+        statApproved: document.getElementById("statApproved"),
+        statCodes: document.getElementById("statCodes"),
+        statUpi: document.getElementById("statUpi"),
+        mintOwnerCodeBtn: document.getElementById("mintOwnerCodeBtn"),
+        submissionsList: document.getElementById("submissionsList"),
+        codesTableBody: document.getElementById("codesTableBody"),
+        proofModal: document.getElementById("proofModal"),
+        proofModalTitle: document.getElementById("proofModalTitle"),
+        proofModalBody: document.getElementById("proofModalBody"),
+        closeProofModalBtn: document.getElementById("closeProofModalBtn"),
+      };
+
+      function esc(val) {
+        return String(val == null ? "" : val)
+          .replace(/&/g, "&amp;")
+          .replace(/</g, "&lt;")
+          .replace(/>/g, "&gt;")
+          .replace(/"/g, "&quot;")
+          .replace(/'/g, "&#39;");
+      }
+
+      function showBanner(msg, isError) {
+        el.bannerMsg.className = `alert ${isError ? "alert-error" : "alert-success"}`;
+        el.bannerMsg.textContent = msg;
+        el.bannerMsg.classList.remove("hidden");
+      }
+
+      async function copyText(txt) {
+        if (navigator.clipboard && navigator.clipboard.writeText) {
+          await navigator.clipboard.writeText(txt);
+        }
+        showBanner(`Copied ${txt} to clipboard.`, false);
+      }
+
+      function authHeaders(extra) {
+        return Object.assign({ "X-Admin-Token": adminToken }, extra || {});
+      }
+
+      function setSignedIn(signedIn) {
+        el.loginSection.classList.toggle("hidden", signedIn);
+        el.dashboardSection.classList.toggle("hidden", !signedIn);
+        el.refreshBtn.classList.toggle("hidden", !signedIn);
+        el.logoutBtn.classList.toggle("hidden", !signedIn);
+      }
+
+      function closeProofModal() {
+        el.proofModal.classList.add("hidden");
+        el.proofModalBody.innerHTML = "";
+        if (activeProofBlobUrl) {
+          URL.revokeObjectURL(activeProofBlobUrl);
+          activeProofBlobUrl = null;
+        }
+      }
+
+      async function openProofPreview(submissionId, originalName, mime) {
+        try {
+          const resp = await fetch(`/api/admin/proof/${encodeURIComponent(submissionId)}`, {
+            headers: authHeaders(),
+          });
+          if (!resp.ok) {
+            const err = await resp.json().catch(() => ({}));
+            throw new Error(err.detail || `Failed to fetch proof (${resp.status})`);
+          }
+          const blob = await resp.blob();
+          if (activeProofBlobUrl) URL.revokeObjectURL(activeProofBlobUrl);
+          activeProofBlobUrl = URL.createObjectURL(blob);
+          el.proofModalTitle.textContent = originalName || `Proof (${submissionId})`;
+          const resolvedMime = (mime || blob.type || "").toLowerCase();
+          if (resolvedMime.includes("pdf")) {
+            el.proofModalBody.innerHTML = `<iframe src="${activeProofBlobUrl}" title="Uploaded PDF Proof"></iframe>`;
+          } else {
+            el.proofModalBody.innerHTML = `<img src="${activeProofBlobUrl}" alt="Uploaded Student ID or Fee Receipt">`;
+          }
+          el.proofModal.classList.remove("hidden");
+        } catch (err) {
+          showBanner(err.message || "Could not preview uploaded proof.", true);
+        }
+      }
+
+      async function approveSubmission(submissionId) {
+        try {
+          const resp = await fetch(`/api/admin/submissions/${encodeURIComponent(submissionId)}/approve`, {
+            method: "POST",
+            headers: authHeaders(),
+          });
+          const data = await resp.json().catch(() => ({}));
+          if (!resp.ok) throw new Error(data.detail || "Approval failed");
+          showBanner(`Approved! Generated 90-day Pro Access Code: ${data.access_code}`, false);
+          await loadDashboard();
+        } catch (err) {
+          showBanner(err.message || "Could not approve submission.", true);
+        }
+      }
+
+      async function rejectSubmission(submissionId) {
+        try {
+          const resp = await fetch(`/api/admin/submissions/${encodeURIComponent(submissionId)}/reject`, {
+            method: "POST",
+            headers: authHeaders({ "Content-Type": "application/json" }),
+            body: JSON.stringify({ reason: "Payment or student verification could not be confirmed." }),
+          });
+          const data = await resp.json().catch(() => ({}));
+          if (!resp.ok) throw new Error(data.detail || "Reject failed");
+          showBanner(`Marked submission ${submissionId} as rejected.`, false);
+          await loadDashboard();
+        } catch (err) {
+          showBanner(err.message || "Could not reject submission.", true);
+        }
+      }
+
+      async function loadDashboard() {
+        const resp = await fetch("/api/admin/submissions", {
+          headers: authHeaders(),
+          cache: "no-store",
+        });
+        if (resp.status === 401 || resp.status === 403) {
+          adminToken = "";
+          window.sessionStorage.removeItem(TOKEN_KEY);
+          setSignedIn(false);
+          return;
+        }
+        const data = await resp.json().catch(() => ({}));
+        if (!resp.ok) {
+          showBanner(data.detail || "Failed to load admin data.", true);
+          return;
+        }
+
+        setSignedIn(true);
+        const stats = data.stats || {};
+        el.statPending.textContent = String(stats.pending || 0);
+        el.statApproved.textContent = String(stats.approved || 0);
+        el.statCodes.textContent = String(stats.active_codes || 0);
+        el.statUpi.textContent = data.upi_configured
+          ? data.owner_upi_id
+          : `${data.owner_upi_id} (set OWNER_UPI_ID)`;
+
+        const subs = data.submissions || [];
+        if (subs.length === 0) {
+          el.submissionsList.innerHTML = '<div class="empty-msg">No payment submissions yet.</div>';
+        } else {
+          el.submissionsList.innerHTML = "";
+          subs.forEach((s) => {
+            const card = document.createElement("div");
+            card.className = "sub-card";
+            const statusClass =
+              s.status === "approved"
+                ? "pill-approved"
+                : s.status === "rejected"
+                ? "pill-rejected"
+                : "pill-pending";
+            const planBadge =
+              s.plan_type === "student"
+                ? '<span class="pill pill-student">Student ₹49 / 3 mo</span>'
+                : '<span class="pill">Standard ₹299 / 3 mo</span>';
+            const emailBadge = s.is_college_email
+              ? '<span class="pill pill-approved">College Email</span>'
+              : '<span class="pill pill-pending">Non-Institutional Email</span>';
+            const dateStr = (s.created_at || "").slice(0, 19).replace("T", " ");
+
+            card.innerHTML = `
+              <div class="sub-info">
+                <div class="sub-title-row">
+                  <span class="sub-email">${esc(s.email)}</span>
+                  <span class="pill ${statusClass}">${esc(s.status)}</span>
+                  ${planBadge}
+                  ${s.plan_type === "student" ? emailBadge : ""}
+                </div>
+                <div class="sub-meta">
+                  <span>UTR: <code>${esc(s.utr)}</code></span>
+                  <span>Submitted: ${esc(dateStr)} UTC</span>
+                  ${s.access_code ? `<span>Code: <code>${esc(s.access_code)}</code></span>` : ""}
+                </div>
+              </div>
+              <div class="sub-actions"></div>
+            `;
+
+            const actions = card.querySelector(".sub-actions");
+            if (s.proof_stored_name) {
+              const prevBtn = document.createElement("button");
+              prevBtn.type = "button";
+              prevBtn.className = "btn btn-sm";
+              prevBtn.textContent = "Preview Proof";
+              prevBtn.addEventListener("click", () =>
+                openProofPreview(s.submission_id, s.proof_original_name, s.proof_mime)
+              );
+              actions.appendChild(prevBtn);
+            }
+
+            if (s.status === "pending") {
+              const appBtn = document.createElement("button");
+              appBtn.type = "button";
+              appBtn.className = "btn btn-sm btn-approve";
+              appBtn.textContent = "Approve";
+              appBtn.addEventListener("click", () => approveSubmission(s.submission_id));
+              actions.appendChild(appBtn);
+
+              const rejBtn = document.createElement("button");
+              rejBtn.type = "button";
+              rejBtn.className = "btn btn-sm btn-danger";
+              rejBtn.textContent = "Reject";
+              rejBtn.addEventListener("click", () => rejectSubmission(s.submission_id));
+              actions.appendChild(rejBtn);
+            } else if (s.access_code) {
+              const copyBtn = document.createElement("button");
+              copyBtn.type = "button";
+              copyBtn.className = "btn btn-sm btn-primary";
+              copyBtn.textContent = "Copy Code";
+              copyBtn.addEventListener("click", () => copyText(s.access_code));
+              actions.appendChild(copyBtn);
+            }
+
+            el.submissionsList.appendChild(card);
+          });
+        }
+
+        const codes = data.codes || [];
+        if (codes.length === 0) {
+          el.codesTableBody.innerHTML = '<tr><td colspan="6" class="empty-msg">No Pro Access Codes generated yet.</td></tr>';
+        } else {
+          el.codesTableBody.innerHTML = "";
+          codes.forEach((c) => {
+            const tr = document.createElement("tr");
+            tr.innerHTML = `
+              <td><code>${esc(c.code)}</code></td>
+              <td>${esc(c.plan_type)}</td>
+              <td>${esc(c.email || c.note || "--")}</td>
+              <td>${esc((c.expires_at || "").slice(0, 10))}</td>
+              <td>${esc(c.redeem_count || 0)}</td>
+              <td><button type="button" class="btn btn-sm" data-copy="${esc(c.code)}">Copy</button></td>
+            `;
+            tr.querySelector("button").addEventListener("click", () => copyText(c.code));
+            el.codesTableBody.appendChild(tr);
+          });
+        }
+      }
+
+      el.loginForm.addEventListener("submit", async (evt) => {
+        evt.preventDefault();
+        el.loginError.classList.add("hidden");
+        const password = el.passwordInput.value;
+        try {
+          const resp = await fetch("/api/admin/login", {
+            method: "POST",
+            headers: { "Content-Type": "application/json" },
+            body: JSON.stringify({ password }),
+          });
+          const data = await resp.json().catch(() => ({}));
+          if (!resp.ok) throw new Error(data.detail || "Login failed");
+          adminToken = data.token;
+          window.sessionStorage.setItem(TOKEN_KEY, adminToken);
+          el.passwordInput.value = "";
+          await loadDashboard();
+        } catch (err) {
+          el.loginError.textContent = err.message || "Invalid password.";
+          el.loginError.classList.remove("hidden");
+        }
+      });
+
+      el.mintOwnerCodeBtn.addEventListener("click", async () => {
+        try {
+          const resp = await fetch("/api/admin/codes/generate", {
+            method: "POST",
+            headers: authHeaders({ "Content-Type": "application/json" }),
+            body: JSON.stringify({ note: "Owner direct Pro unlock code", plan_type: "owner" }),
+          });
+          const data = await resp.json().catch(() => ({}));
+          if (!resp.ok) throw new Error(data.detail || "Code generation failed");
+          showBanner(`Generated 90-day Owner Pro Code: ${data.code}`, false);
+          await loadDashboard();
+        } catch (err) {
+          showBanner(err.message || "Could not generate code.", true);
+        }
+      });
+
+      el.refreshBtn.addEventListener("click", loadDashboard);
+      el.logoutBtn.addEventListener("click", () => {
+        adminToken = "";
+        window.sessionStorage.removeItem(TOKEN_KEY);
+        setSignedIn(false);
+      });
+      el.closeProofModalBtn.addEventListener("click", closeProofModal);
+      el.proofModal.addEventListener("click", (evt) => {
+        if (evt.target === el.proofModal) closeProofModal();
+      });
+      window.addEventListener("keydown", (evt) => {
+        if (evt.key === "Escape" && !el.proofModal.classList.contains("hidden")) closeProofModal();
+      });
+
+      if (adminToken) {
+        loadDashboard();
+      } else {
+        setSignedIn(false);
+      }
+    })();
+  </script>
+</body>
+</html>

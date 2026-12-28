@@ -49,15 +49,20 @@
 
   const TIER_LABELS = {
     free: "Free",
-    student_plus: "Student Plus",
-    rf_pro: "RF Pro",
+    pro: "Pro",
   };
+  const PRO_CODE_STORAGE_KEY = "rf_studio_pro_code";
 
   const state = {
     theme: "dark",
     sidebarCollapsed: false,
     devMode: false,
-    activeTier: "rf_pro",
+    activeTier: "pro",
+    proAccess: null,
+    proCode: "",
+    proPlanOption: "standard",
+    ownerUpiId: "",
+    upiConfigured: false,
     tiers: {},
     quota: null,
     byokKeys: { gemini: "", groq: "", openrouter: "" },
@@ -187,6 +192,27 @@
     closePlansModalBtn: document.getElementById("closePlansModalBtn"),
     plansGrid: document.getElementById("plansGrid"),
     checkoutStatusBox: document.getElementById("checkoutStatusBox"),
+    upiPaymentSection: document.getElementById("upiPaymentSection"),
+    upiPanelTitle: document.getElementById("upiPanelTitle"),
+    upiPanelSub: document.getElementById("upiPanelSub"),
+    upiBackBtn: document.getElementById("upiBackBtn"),
+    upiAmountBadge: document.getElementById("upiAmountBadge"),
+    upiQrImage: document.getElementById("upiQrImage"),
+    upiIdCode: document.getElementById("upiIdCode"),
+    copyUpiIdBtn: document.getElementById("copyUpiIdBtn"),
+    upiDeepLinkBtn: document.getElementById("upiDeepLinkBtn"),
+    upiPaymentForm: document.getElementById("upiPaymentForm"),
+    upiEmailLabel: document.getElementById("upiEmailLabel"),
+    upiEmailInput: document.getElementById("upiEmailInput"),
+    upiEmailHint: document.getElementById("upiEmailHint"),
+    upiUtrInput: document.getElementById("upiUtrInput"),
+    studentProofGroup: document.getElementById("studentProofGroup"),
+    upiProofInput: document.getElementById("upiProofInput"),
+    upiSubmitBtn: document.getElementById("upiSubmitBtn"),
+    redeemCodeForm: document.getElementById("redeemCodeForm"),
+    redeemCodeInput: document.getElementById("redeemCodeInput"),
+    redeemCodeBtn: document.getElementById("redeemCodeBtn"),
+    redeemActiveNote: document.getElementById("redeemActiveNote"),
     byokModal: document.getElementById("byokModal"),
     closeByokModalBtn: document.getElementById("closeByokModalBtn"),
     byokForm: document.getElementById("byokForm"),
@@ -405,11 +431,33 @@
     el.byokOpenRouterInput.value = state.byokKeys.openrouter;
   }
 
+  function loadProCode() {
+    try {
+      state.proCode = (window.localStorage.getItem(PRO_CODE_STORAGE_KEY) || "").trim().toUpperCase();
+    } catch (_err) {
+      state.proCode = "";
+    }
+  }
+
+  function saveProCode(code) {
+    state.proCode = (code || "").trim().toUpperCase();
+    try {
+      if (state.proCode) {
+        window.localStorage.setItem(PRO_CODE_STORAGE_KEY, state.proCode);
+      } else {
+        window.localStorage.removeItem(PRO_CODE_STORAGE_KEY);
+      }
+    } catch (_err) {
+      // Ignore
+    }
+  }
+
   function buildRequestHeaders(extraHeaders) {
     const hdrs = Object.assign({}, extraHeaders || {});
     if (state.byokKeys.gemini) hdrs["X-Gemini-Key"] = state.byokKeys.gemini;
     if (state.byokKeys.groq) hdrs["X-Groq-Key"] = state.byokKeys.groq;
     if (state.byokKeys.openrouter) hdrs["X-OpenRouter-Key"] = state.byokKeys.openrouter;
+    if (state.proCode) hdrs["X-Pro-Code"] = state.proCode;
     if (state.devMode && state.activeTier) hdrs["X-Studio-Tier"] = state.activeTier;
     return hdrs;
   }
@@ -603,10 +651,17 @@
     }
     if (status.active_tier) {
       state.activeTier = status.active_tier;
-      el.devTierSelect.value = state.activeTier;
+      el.devTierSelect.value = state.activeTier === "free" ? "free" : "pro";
       const lbl = TIER_LABELS[state.activeTier] || state.activeTier;
       el.sidebarTierPill.textContent = lbl;
       el.headerTierText.textContent = lbl;
+    }
+    if (status.pro_access !== undefined) {
+      state.proAccess = status.pro_access;
+    }
+    if (status.owner_upi_id) {
+      state.ownerUpiId = status.owner_upi_id;
+      state.upiConfigured = Boolean(status.upi_configured);
     }
     if (status.tiers) {
       state.tiers = status.tiers;
@@ -639,68 +694,194 @@
     }
   }
 
+  function isInstitutionalEmail(email) {
+    const lower = (email || "").trim().toLowerCase();
+    const parts = lower.split("@");
+    if (parts.length !== 2 || !parts[1].includes(".")) return false;
+    const domain = parts[1];
+    const suffixes = [".edu", ".ac.in", ".edu.in", ".ernet.in", ".res.in", ".ac.uk", ".edu.au", ".edu.sg"];
+    if (suffixes.some((s) => domain.endsWith(s))) return true;
+    const personal = ["gmail.com", "yahoo.com", "outlook.com", "hotmail.com", "icloud.com", "protonmail.com"];
+    return !personal.includes(domain) && (domain.includes("college") || domain.includes("univ") || domain.includes("iit") || domain.includes("nit"));
+  }
+
+  function updateEmailHint() {
+    if (state.proPlanOption !== "student") {
+      el.upiEmailHint.classList.add("hidden");
+      return;
+    }
+    const val = el.upiEmailInput.value.trim();
+    if (!val || !val.includes("@")) {
+      el.upiEmailHint.textContent = "Use your institutional college email (.edu, .ac.in, .edu.in) if available.";
+      el.upiEmailHint.className = "email-hint";
+      return;
+    }
+    if (isInstitutionalEmail(val)) {
+      el.upiEmailHint.textContent = "College / institutional email domain recognized.";
+      el.upiEmailHint.className = "email-hint good";
+    } else {
+      el.upiEmailHint.textContent = "Non-institutional domain — admin will verify using your uploaded College ID / Fee Receipt.";
+      el.upiEmailHint.className = "email-hint warn";
+    }
+  }
+
+  async function openUpiPaymentFlow(planOption) {
+    state.proPlanOption = planOption === "student" ? "student" : "standard";
+    const isStudent = state.proPlanOption === "student";
+
+    el.plansGrid.classList.add("hidden");
+    el.upiPaymentSection.classList.remove("hidden");
+    el.checkoutStatusBox.classList.add("hidden");
+
+    el.upiPanelTitle.textContent = isStudent
+      ? "College Student Pro — Direct UPI (₹49 / 3 months)"
+      : "Pro Plan — Direct UPI (₹299 / 3 months)";
+    el.upiPanelSub.textContent = isStudent
+      ? "Scan QR to pay ₹49, then enter your college email, 12-digit UTR, and upload College ID or Fee Receipt."
+      : "Scan QR to pay ₹299, then enter your email and 12-digit UPI UTR below for approval.";
+    el.upiAmountBadge.textContent = isStudent ? "₹49 / 3 months (Student)" : "₹299 / 3 months";
+    el.upiEmailLabel.textContent = isStudent
+      ? "College Email Address (.edu / .ac.in / .edu.in)"
+      : "Email Address (for receiving your 90-day Pro code)";
+    el.upiEmailInput.placeholder = isStudent ? "student@college.ac.in" : "you@example.com";
+    el.studentProofGroup.classList.toggle("hidden", !isStudent);
+    el.upiProofInput.required = isStudent;
+    updateEmailHint();
+
+    try {
+      const resp = await apiFetch(`/api/billing/upi-info?plan=${encodeURIComponent(state.proPlanOption)}`);
+      const info = await resp.json();
+      if (!resp.ok) throw new Error(info.detail || "Unable to load UPI details");
+      state.ownerUpiId = info.owner_upi_id;
+      state.upiConfigured = Boolean(info.upi_configured);
+      el.upiIdCode.textContent = info.owner_upi_id;
+      el.upiDeepLinkBtn.href = info.upi_uri;
+      el.upiQrImage.src = `${info.qr_url}&t=${Date.now()}`;
+    } catch (err) {
+      showToast(err.message || "Could not load UPI QR code.", "error");
+    }
+  }
+
+  function renderRedeemStripNote() {
+    if (state.proAccess && state.proAccess.code) {
+      const exp = (state.proAccess.expires_at || "").slice(0, 10);
+      el.redeemActiveNote.innerHTML = `Active code <code>${escapeHtml(state.proAccess.code)}</code> &mdash; valid until ${escapeHtml(exp)} (${escapeHtml(state.proAccess.days_remaining)} days left).`;
+    } else {
+      el.redeemActiveNote.innerHTML = "Enter your 90-day <code>RFPRO-XXXX-XXXX</code> code to unlock Pro in this browser.";
+    }
+  }
+
   function renderPlansModal() {
     const catalog = state.tiers || {};
-    const order = ["free", "student_plus", "rf_pro"];
+    const freeTier = catalog.free || {
+      id: "free",
+      name: "Free",
+      price_inr: 0,
+      billing_period: "forever",
+      highlights: [
+        "Fast Chat & limited daily Deep Research queries",
+        "60 fps interactive HTML5 Canvas animations (always free!)",
+        "Built-in RF & Telecom concept presets",
+        "BYOK (Bring Your Own Gemini / Groq / OpenRouter Key)",
+      ],
+    };
+    const proTier = catalog.pro || {
+      id: "pro",
+      name: "Pro Plan",
+      price_inr: 299,
+      student_price_inr: 49,
+      billing_period: "3 months",
+      highlights: [
+        "Unlimited Deep Research with grounded web citations",
+        "Touchstone .s1p / .s2p Analyzer & Live Smith Chart L-Match",
+        "Ansys HFSS & PyAEDT Automation Skill + downloadable .py scripts",
+        "Deep RF Research & Substrate Trade-Off Skill",
+        "Unlimited on-demand PDF, DOCX, 60 fps Video, and Anki CSV exports",
+      ],
+    };
+
+    el.upiPaymentSection.classList.add("hidden");
+    el.plansGrid.classList.remove("hidden");
     el.plansGrid.innerHTML = "";
-    el.checkoutStatusBox.classList.add("hidden");
-    el.checkoutStatusBox.textContent = "";
+    renderRedeemStripNote();
 
-    order.forEach((tid) => {
-      const tier = catalog[tid];
-      if (!tier) return;
-      const isCurrent = state.activeTier === tid;
-      const card = document.createElement("div");
-      card.className = `plan-card ${isCurrent ? "active-plan" : ""}`;
-      const highlightsHtml = (tier.highlights || [])
-        .map((h) => `<li>${escapeHtml(h)}</li>`)
-        .join("");
-
-      const actionBtnHtml = isCurrent
-        ? `<button type="button" class="export-btn ready" disabled>Current Active Plan</button>`
-        : tid === "free"
-        ? `<button type="button" class="export-btn" data-switch-tier="free">Switch to Free</button>`
-        : `<button type="button" class="canvas-chip primary-chip" data-checkout-tier="${escapeHtml(tid)}">Pay ₹${escapeHtml(tier.price_inr)} via Razorpay / UPI</button>`;
-
-      card.innerHTML = `
-        <div>
-          <div class="plan-name-row">
-            <span class="plan-name">${escapeHtml(tier.name)}</span>
-            ${isCurrent ? '<span class="tier-mini-pill">Active</span>' : ""}
-          </div>
-          <div class="plan-price">₹${escapeHtml(tier.price_inr)} <span class="plan-period">/ ${escapeHtml(tier.billing_period)}</span></div>
-          <ul class="plan-list">${highlightsHtml}</ul>
+    // Card 1: Free (₹0 / forever)
+    const isFreeActive = state.activeTier === "free";
+    const freeCard = document.createElement("div");
+    freeCard.className = `plan-card ${isFreeActive ? "active-plan" : ""}`;
+    const freeList = (freeTier.highlights || []).map((h) => `<li>${escapeHtml(h)}</li>`).join("");
+    const freeBtnHtml = isFreeActive
+      ? `<button type="button" class="export-btn ready" disabled>Current Active Plan</button>`
+      : `<button type="button" class="export-btn" data-switch-tier="free">Switch to Free</button>`;
+    freeCard.innerHTML = `
+      <div>
+        <div class="plan-name-row">
+          <span class="plan-name">${escapeHtml(freeTier.name)}</span>
+          ${isFreeActive ? '<span class="tier-mini-pill">Active</span>' : ""}
         </div>
-        <div>${actionBtnHtml}</div>
-      `;
-      el.plansGrid.appendChild(card);
-    });
+        <div class="plan-price">₹0 <span class="plan-period">/ forever</span></div>
+        <ul class="plan-list">${freeList}</ul>
+      </div>
+      <div>${freeBtnHtml}</div>
+    `;
+    el.plansGrid.appendChild(freeCard);
 
-    el.plansGrid.querySelectorAll("[data-checkout-tier]").forEach((btn) => {
-      btn.addEventListener("click", async () => {
-        const tierId = btn.getAttribute("data-checkout-tier");
-        if (!tierId) return;
-        try {
-          const resp = await apiFetch("/api/billing/checkout", {
-            method: "POST",
-            headers: { "Content-Type": "application/json" },
-            body: JSON.stringify({ tier_id: tierId }),
-          });
-          const data = await resp.json();
-          if (!resp.ok) throw new Error(data.detail || "Checkout failed");
-          el.checkoutStatusBox.innerHTML = `
-            <strong>Order ${escapeHtml(data.order_id)}</strong> &mdash; ${escapeHtml(data.tier_name)}
-            (₹${escapeHtml(data.amount_inr)} / ${escapeHtml(data.billing_period)}).
-            <br>${escapeHtml(data.message)}
-          `;
-          el.checkoutStatusBox.classList.remove("hidden");
-        } catch (err) {
-          showToast(err.message || "Checkout unavailable.", "error");
+    // Card 2: Pro Plan (₹299 Standard / ₹49 Verified Student toggle)
+    const isProActive = state.activeTier === "pro";
+    const isStudent = state.proPlanOption === "student";
+    const activePrice = isStudent ? (proTier.student_price_inr || 49) : (proTier.price_inr || 299);
+    const proCard = document.createElement("div");
+    proCard.className = `plan-card ${isProActive ? "active-plan" : ""}`;
+    const proList = (proTier.highlights || []).map((h) => `<li>${escapeHtml(h)}</li>`).join("");
+
+    proCard.innerHTML = `
+      <div>
+        <div class="plan-name-row">
+          <span class="plan-name">${escapeHtml(proTier.name)}</span>
+          ${isProActive ? '<span class="tier-mini-pill">Active</span>' : '<span class="tier-mini-pill">90 Days</span>'}
+        </div>
+
+        <div class="pro-toggle" role="tablist" aria-label="Choose Standard or Student pricing">
+          <button type="button" class="pro-toggle-btn ${!isStudent ? "active" : ""}" data-pro-opt="standard" role="tab" aria-selected="${!isStudent ? "true" : "false"}">
+            Standard User<br>₹${escapeHtml(proTier.price_inr || 299)} / 3 mo
+          </button>
+          <button type="button" class="pro-toggle-btn ${isStudent ? "active" : ""}" data-pro-opt="student" role="tab" aria-selected="${isStudent ? "true" : "false"}">
+            College Student<br>₹${escapeHtml(proTier.student_price_inr || 49)} / 3 mo
+          </button>
+        </div>
+
+        <div class="plan-price">₹${escapeHtml(activePrice)} <span class="plan-period">/ 3 months</span></div>
+        ${
+          isStudent
+            ? '<div class="student-req-note">Requires College Email + College ID Card or Fee Receipt</div>'
+            : ""
         }
+        <ul class="plan-list">${proList}</ul>
+      </div>
+      <div>
+        <button type="button" class="canvas-chip primary-chip" id="payViaUpiBtn">
+          Pay ₹${escapeHtml(activePrice)} via UPI
+        </button>
+      </div>
+    `;
+    el.plansGrid.appendChild(proCard);
+
+    // Wire Standard / Student toggle
+    proCard.querySelectorAll("[data-pro-opt]").forEach((btn) => {
+      btn.addEventListener("click", () => {
+        state.proPlanOption = btn.getAttribute("data-pro-opt") || "standard";
+        renderPlansModal();
       });
     });
 
-    const freeBtn = el.plansGrid.querySelector("[data-switch-tier='free']");
+    // Wire Pay via UPI button
+    const payBtn = proCard.querySelector("#payViaUpiBtn");
+    if (payBtn) {
+      payBtn.addEventListener("click", () => openUpiPaymentFlow(state.proPlanOption));
+    }
+
+    // Wire Switch to Free
+    const freeBtn = freeCard.querySelector("[data-switch-tier='free']");
     if (freeBtn) {
       freeBtn.addEventListener("click", () => {
         if (state.devMode) {
@@ -713,6 +894,8 @@
   }
 
   function openPlansModal(noticeMsg) {
+    el.checkoutStatusBox.classList.add("hidden");
+    el.checkoutStatusBox.textContent = "";
     renderPlansModal();
     if (noticeMsg) {
       el.checkoutStatusBox.textContent = noticeMsg;
@@ -723,6 +906,8 @@
 
   function closePlansModal() {
     el.plansModal.classList.add("hidden");
+    el.upiPaymentSection.classList.add("hidden");
+    el.plansGrid.classList.remove("hidden");
   }
 
   async function switchDevTier(tierId) {
@@ -2520,6 +2705,100 @@
       switchDevTier(el.devTierSelect.value);
     });
 
+    el.upiBackBtn.addEventListener("click", () => {
+      el.upiPaymentSection.classList.add("hidden");
+      el.plansGrid.classList.remove("hidden");
+    });
+
+    el.copyUpiIdBtn.addEventListener("click", async () => {
+      if (!state.ownerUpiId) return;
+      await copyTextToClipboard(state.ownerUpiId);
+      showToast(`Copied UPI ID: ${state.ownerUpiId}`, "success");
+    });
+
+    el.upiEmailInput.addEventListener("input", updateEmailHint);
+
+    el.upiPaymentForm.addEventListener("submit", async (evt) => {
+      evt.preventDefault();
+      const email = el.upiEmailInput.value.trim();
+      const utr = el.upiUtrInput.value.replace(/\s+/g, "");
+      if (!/^\d{12}$/.test(utr)) {
+        showToast("Please enter a valid 12-digit UPI UTR / Transaction Reference ID.", "error");
+        return;
+      }
+
+      const isStudent = state.proPlanOption === "student";
+      const file = el.upiProofInput.files && el.upiProofInput.files[0];
+      if (isStudent && !file) {
+        showToast("Please upload your College ID Card or Fee Receipt (.jpg, .png, or .pdf).", "error");
+        return;
+      }
+      if (file && file.size > 5 * 1024 * 1024) {
+        showToast("Proof file must be 5 MB or smaller.", "error");
+        return;
+      }
+
+      const formData = new FormData();
+      formData.append("plan_type", state.proPlanOption);
+      formData.append("email", email);
+      formData.append("utr", utr);
+      if (file) formData.append("proof", file, file.name);
+
+      el.upiSubmitBtn.disabled = true;
+      el.upiSubmitBtn.textContent = "Submitting...";
+      try {
+        const resp = await fetch("/api/billing/submit-payment", {
+          method: "POST",
+          headers: buildRequestHeaders(),
+          body: formData,
+        });
+        const data = await resp.json().catch(() => ({}));
+        if (!resp.ok) throw new Error(data.detail || "Submission failed");
+
+        el.upiPaymentForm.reset();
+        el.upiPaymentSection.classList.add("hidden");
+        el.plansGrid.classList.remove("hidden");
+        el.checkoutStatusBox.innerHTML = `
+          <strong>Submission ${escapeHtml(data.submission_id)} received!</strong>
+          (${escapeHtml(data.plan_type === "student" ? "Student ₹49" : "Standard ₹299")} &middot; UTR <code>${escapeHtml(data.utr)}</code>)<br>
+          ${escapeHtml(data.message)}
+        `;
+        el.checkoutStatusBox.classList.remove("hidden");
+        showToast("Payment verification submitted!", "success");
+      } catch (err) {
+        showToast(err.message || "Could not submit payment verification.", "error");
+      } finally {
+        el.upiSubmitBtn.disabled = false;
+        el.upiSubmitBtn.textContent = "Submit Payment for Verification";
+      }
+    });
+
+    el.redeemCodeForm.addEventListener("submit", async (evt) => {
+      evt.preventDefault();
+      const rawCode = el.redeemCodeInput.value.trim().toUpperCase();
+      if (!rawCode) return;
+      el.redeemCodeBtn.disabled = true;
+      try {
+        const resp = await apiFetch("/api/billing/redeem", {
+          method: "POST",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify({ code: rawCode }),
+        });
+        const data = await resp.json().catch(() => ({}));
+        if (!resp.ok) throw new Error(data.detail || "Invalid Pro Access Code");
+        saveProCode(data.code);
+        el.redeemCodeInput.value = "";
+        await fetchStatus();
+        renderPlansModal();
+        showToast(data.message || "Pro Plan unlocked for 90 days!", "success");
+        closePlansModal();
+      } catch (err) {
+        showToast(err.message || "Could not redeem access code.", "error");
+      } finally {
+        el.redeemCodeBtn.disabled = false;
+      }
+    });
+
     el.byokSettingsBtn.addEventListener("click", () => {
       closeMobileSidebar();
       syncByokUi();
@@ -2705,6 +2984,7 @@
   async function boot() {
     initTheme();
     loadByokKeys();
+    loadProCode();
     try {
       if (window.localStorage.getItem(SIDEBAR_STORAGE_KEY) === "1" && !isNarrowScreen()) {
         setSidebarCollapsed(true);

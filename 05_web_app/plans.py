@@ -1,21 +1,31 @@
-"""Subscription tier catalog, DEV_MODE switching, feature gating, and Razorpay/UPI helpers."""
+"""Simplified 2-plan subscription catalog (Free vs. Pro), DEV_MODE switching, and feature gating.
+
+Plans:
+- ``free`` (₹0 / forever): Fast Chat + limited daily Deep Research, 60 fps interactive HTML5
+  Canvas animations (always free), built-in RF presets, and BYOK API keys.
+- ``pro`` (₹299 / 3 months — or ₹49 / 3 months for Verified Students): Unlimited Deep Research
+  with grounded web citations, Touchstone .s1p/.s2p Analyzer & Live Smith Chart L-Match,
+  Ansys HFSS & PyAEDT Automation Skill + .py downloads, Deep RF Research & Substrate Trade-Off
+  Skill, and unlimited on-demand PDF, DOCX, 60 fps Video, and Anki CSV exports.
+"""
 
 from __future__ import annotations
 
-import hashlib
-import hmac
 import os
 import threading
-import uuid
 from typing import Any
 
-VALID_TIERS: tuple[str, ...] = ("free", "student_plus", "rf_pro")
+VALID_TIERS: tuple[str, ...] = ("free", "pro")
+
+PRO_STANDARD_PRICE_INR = 299
+PRO_STUDENT_PRICE_INR = 49
+PRO_DURATION_DAYS = 90
 
 _TRUE_VALUES = frozenset({"1", "true", "yes", "on"})
 _FALSE_VALUES = frozenset({"0", "false", "no", "off"})
 
 _DEV_LOCK = threading.Lock()
-_DEV_ACTIVE_TIER: str = "rf_pro"
+_DEV_ACTIVE_TIER: str = "pro"
 
 
 def is_dev_mode() -> bool:
@@ -29,16 +39,6 @@ def is_dev_mode() -> bool:
     return cleaned in _TRUE_VALUES
 
 
-def get_student_plus_price_inr() -> int:
-    """Read STUDENT_PLUS_PRICE_INR from env, clamped safely to [30, 50] INR."""
-    raw = os.getenv("STUDENT_PLUS_PRICE_INR", "49").strip()
-    try:
-        val = int(float(raw))
-    except ValueError:
-        val = 49
-    return max(30, min(50, val))
-
-
 def get_free_daily_limit() -> int:
     """Read FREE_DAILY_LIMIT from env (default 5)."""
     raw = os.getenv("FREE_DAILY_LIMIT", "5").strip()
@@ -50,8 +50,7 @@ def get_free_daily_limit() -> int:
 
 
 def get_tiers_catalog() -> dict[str, dict[str, Any]]:
-    """Return the quarterly INR tier catalog matching 00_spec/studio_contract.json."""
-    student_price = get_student_plus_price_inr()
+    """Return the simplified 2-plan INR catalog: Free (₹0) and Pro (₹299 / ₹49 Student)."""
     free_limit = get_free_daily_limit()
     return {
         "free": {
@@ -62,7 +61,7 @@ def get_tiers_catalog() -> dict[str, dict[str, Any]]:
             "daily_deep_limit": free_limit,
             "highlights": [
                 f"Fast Chat & up to {free_limit} Deep Research queries/day",
-                "Interactive 60 fps HTML5 Canvas physics animations",
+                "60 fps interactive HTML5 Canvas animations (always free!)",
                 "Built-in RF & Telecom concept presets",
                 "BYOK (Bring Your Own Gemini / Groq / OpenRouter Key)",
             ],
@@ -78,42 +77,20 @@ def get_tiers_catalog() -> dict[str, dict[str, Any]]:
                 "pro_skills": False,
             },
         },
-        "student_plus": {
-            "id": "student_plus",
-            "name": "Student Plus",
-            "price_inr": student_price,
-            "price_inr_range": [30, 50],
+        "pro": {
+            "id": "pro",
+            "name": "Pro Plan",
+            "price_inr": PRO_STANDARD_PRICE_INR,
+            "student_price_inr": PRO_STUDENT_PRICE_INR,
             "billing_period": "3 months",
+            "duration_days": PRO_DURATION_DAYS,
             "daily_deep_limit": None,
             "highlights": [
-                "Unlimited Deep Research + live grounded web citations",
-                "Touchstone (.s1p / .s2p) Analyzer & Interactive Smith Chart L-Match",
-                "Unlimited on-demand PDF, DOCX, 60 fps Video & Anki CSV exports",
-                "Supabase cloud study history & bundle sync",
-            ],
-            "features": {
-                "fast_chat": True,
-                "deep_research_limited": True,
-                "deep_research_unlimited": True,
-                "motion_60fps": True,
-                "byok": True,
-                "touchstone_analyzer": True,
-                "exports": True,
-                "cloud_storage": True,
-                "pro_skills": False,
-            },
-        },
-        "rf_pro": {
-            "id": "rf_pro",
-            "name": "RF Pro & Automation",
-            "price_inr": 100,
-            "billing_period": "3 months",
-            "daily_deep_limit": None,
-            "highlights": [
-                "Everything in Student Plus",
+                "Unlimited Deep Research with grounded web citations",
+                "Touchstone .s1p / .s2p Analyzer & Live Smith Chart L-Match",
                 "Ansys HFSS & PyAEDT Automation Skill + downloadable .py scripts",
                 "Deep RF Research & Substrate Trade-Off Skill",
-                "Priority access to future RF & Telecom skill packs",
+                "Unlimited on-demand PDF, DOCX, 60 fps Video, and Anki CSV exports",
             ],
             "features": {
                 "fast_chat": True,
@@ -154,15 +131,19 @@ def set_dev_tier(tier_id: str) -> str:
         return _DEV_ACTIVE_TIER
 
 
-def resolve_request_tier(header_tier: str | None = None) -> str:
-    """Resolve the active tier for a request.
+def resolve_request_tier(
+    header_tier: str | None = None,
+    pro_code_valid: bool = False,
+) -> str:
+    """Resolve the active tier ('free' or 'pro') for a request.
 
-    When DEV_MODE=true:
-      1. Honors valid X-Studio-Tier request header if provided.
-      2. Otherwise returns the in-memory dev tier (defaulting to 'rf_pro').
-    When DEV_MODE=false:
-      Always returns 'free' unless an authenticated billing session layer overrides it.
+    Priority:
+      1. A valid, non-expired 90-day Pro Access Code always unlocks 'pro'.
+      2. When DEV_MODE=true, honors X-Studio-Tier header ('free'|'pro') or in-memory dev tier.
+      3. Otherwise defaults to 'free'.
     """
+    if pro_code_valid:
+        return "pro"
     if is_dev_mode():
         override = normalize_tier(header_tier)
         if override is not None:
@@ -182,16 +163,21 @@ def required_tier_for_feature(feature_key: str) -> str:
     for tid in VALID_TIERS:
         if catalog[tid]["features"].get(feature_key):
             return tid
-    return "rf_pro"
+    return "pro"
 
 
-def build_upgrade_payload(tier_id: str, feature_key: str, custom_message: str | None = None) -> dict[str, Any]:
+def build_upgrade_payload(
+    tier_id: str,
+    feature_key: str,
+    custom_message: str | None = None,
+) -> dict[str, Any]:
     req_tier = required_tier_for_feature(feature_key)
     catalog = get_tiers_catalog()
     req_info = catalog[req_tier]
     detail = custom_message or (
-        f"This feature requires the {req_info['name']} plan "
-        f"(₹{req_info['price_inr']} / {req_info['billing_period']})."
+        "This feature requires the Pro Plan "
+        f"(₹{PRO_STANDARD_PRICE_INR} / 3 months — or ₹{PRO_STUDENT_PRICE_INR} / 3 months "
+        "for Verified Students)."
     )
     return {
         "detail": detail,
@@ -200,82 +186,7 @@ def build_upgrade_payload(tier_id: str, feature_key: str, custom_message: str | 
         "current_tier": tier_id,
         "required_tier": req_tier,
         "required_tier_name": req_info["name"],
-        "price_inr": req_info["price_inr"],
+        "price_inr": PRO_STANDARD_PRICE_INR,
+        "student_price_inr": PRO_STUDENT_PRICE_INR,
         "billing_period": req_info["billing_period"],
-    }
-
-
-def create_razorpay_checkout(
-    tier_id: str,
-    customer_email: str | None = None,
-    upi_id: str | None = None,
-) -> dict[str, Any]:
-    """Create a clean Razorpay / UPI checkout payload placeholder for quarterly INR billing."""
-    normalized = normalize_tier(tier_id)
-    if normalized not in ("student_plus", "rf_pro"):
-        raise ValueError("Checkout is only available for paid tiers: 'student_plus' or 'rf_pro'.")
-
-    catalog = get_tiers_catalog()
-    tier = catalog[normalized]
-    amount_inr = int(tier["price_inr"])
-    amount_paise = amount_inr * 100
-    razorpay_key_id = os.getenv("RAZORPAY_KEY_ID", "").strip()
-    configured = bool(razorpay_key_id and not razorpay_key_id.startswith("your_"))
-
-    order_id = f"order_rf_{uuid.uuid4().hex[:14]}"
-    upi_vpa = (upi_id or "rfstudio@upi").strip()
-    note = f"RF Studio {tier['name']} (3 months)"
-    upi_uri = (
-        f"upi://pay?pa={upi_vpa}&pn=RF%20Telecom%20Studio"
-        f"&am={amount_inr}&cu=INR&tn={note.replace(' ', '%20')}"
-    )
-
-    return {
-        "status": "checkout_ready" if configured else "placeholder_sandbox",
-        "configured": configured,
-        "provider": "razorpay_upi",
-        "order_id": order_id,
-        "razorpay_key_id": razorpay_key_id if configured else "rzp_test_placeholder",
-        "tier_id": normalized,
-        "tier_name": tier["name"],
-        "amount_inr": amount_inr,
-        "amount_paise": amount_paise,
-        "currency": "INR",
-        "billing_period": tier["billing_period"],
-        "customer_email": customer_email or "",
-        "upi_intent_uri": upi_uri,
-        "message": (
-            "Razorpay order initialized for UPI / Card / NetBanking checkout."
-            if configured
-            else "Razorpay placeholder ready. Set RAZORPAY_KEY_ID and RAZORPAY_WEBHOOK_SECRET in .env to enable live UPI payments."
-        ),
-    }
-
-
-def verify_razorpay_webhook(body_bytes: bytes, signature_header: str | None) -> dict[str, Any]:
-    """Verify Razorpay webhook HMAC-SHA256 signature (with clean placeholder behavior)."""
-    secret = os.getenv("RAZORPAY_WEBHOOK_SECRET", "").strip()
-    if not secret or secret.startswith("your_"):
-        return {
-            "verified": False,
-            "configured": False,
-            "status": "placeholder_ignored",
-            "message": "RAZORPAY_WEBHOOK_SECRET is not configured; webhook accepted as sandbox placeholder.",
-        }
-
-    if not signature_header:
-        return {
-            "verified": False,
-            "configured": True,
-            "status": "missing_signature",
-            "message": "Missing X-Razorpay-Signature header.",
-        }
-
-    expected = hmac.new(secret.encode("utf-8"), body_bytes, hashlib.sha256).hexdigest()
-    matched = hmac.compare_digest(expected, signature_header.strip())
-    return {
-        "verified": matched,
-        "configured": True,
-        "status": "verified" if matched else "invalid_signature",
-        "message": "Webhook signature verified." if matched else "Invalid Razorpay webhook signature.",
     }

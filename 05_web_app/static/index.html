@@ -45,7 +45,7 @@
       </div>
 
       <div class="sidebar-footer">
-        <button id="plansBtn" class="footer-btn" type="button" title="Plans &amp; Quarterly INR Tiers" aria-label="Open plans and upgrade modal">
+        <button id="plansBtn" class="footer-btn" type="button" title="Plans &amp; Pro UPI Upgrade" aria-label="Open plans and upgrade modal">
           <span class="footer-icon" aria-hidden="true">
             <svg viewBox="0 0 24 24" width="18" height="18" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round">
               <polygon points="12 2 15.09 8.26 22 9.27 17 14.14 18.18 21.02 12 17.77 5.82 21.02 7 14.14 2 9.27 8.91 8.26 12 2" />
@@ -53,7 +53,7 @@
           </span>
           <span class="sidebar-label footer-split">
             <span>Plans</span>
-            <span id="sidebarTierPill" class="tier-mini-pill">RF Pro</span>
+            <span id="sidebarTierPill" class="tier-mini-pill">Pro</span>
           </span>
         </button>
 
@@ -104,13 +104,12 @@
               <span class="dev-tag">DEV</span>
               <select id="devTierSelect" class="dev-tier-select" aria-label="Switch active subscription tier">
                 <option value="free">Free (₹0)</option>
-                <option value="student_plus">Student+ (₹49)</option>
-                <option value="rf_pro">RF Pro (₹100)</option>
+                <option value="pro">Pro (₹299 / ₹49 Student)</option>
               </select>
             </div>
 
-            <button id="headerPlansBtn" class="upgrade-chip" type="button" title="View quarterly INR plans">
-              <span id="headerTierText">RF Pro</span>
+            <button id="headerPlansBtn" class="upgrade-chip" type="button" title="View Free and Pro plans">
+              <span id="headerTierText">Pro</span>
             </button>
 
             <button id="headerCanvasBtn" class="canvas-chip hidden" type="button">
@@ -488,13 +487,13 @@
     </div>
   </div>
 
-  <!-- Plans & Quarterly INR Pricing Modal -->
+  <!-- 2-Plan Upgrade, Direct UPI QR & Student Verification Modal -->
   <div id="plansModal" class="modal-backdrop hidden" role="dialog" aria-modal="true" aria-labelledby="plansModalTitle">
     <div class="modal-card modal-lg">
       <div class="modal-header">
         <div>
-          <h3 id="plansModalTitle">RF &amp; Telecom Studio Plans (Quarterly INR)</h3>
-          <p class="modal-subtitle">Built for RF students, antenna engineers, and microwave labs &middot; Instant BYOK support on every tier</p>
+          <h3 id="plansModalTitle">RF &amp; Telecom Studio Plans</h3>
+          <p class="modal-subtitle">60 fps animations are always free &middot; Upgrade to Pro via Direct UPI (₹299 / 3 months, or ₹49 / 3 months for Verified Students)</p>
         </div>
         <button id="closePlansModalBtn" class="icon-btn sm" type="button" aria-label="Close plans modal">
           <svg viewBox="0 0 24 24" width="18" height="18" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round">
@@ -503,8 +502,71 @@
           </svg>
         </button>
       </div>
+
+      <div id="checkoutStatusBox" class="checkout-status hidden" role="status"></div>
+
+      <!-- Two-Plan Grid: Free vs Pro -->
       <div id="plansGrid" class="plans-grid"></div>
-      <div id="checkoutStatusBox" class="checkout-status hidden"></div>
+
+      <!-- Direct UPI QR & Verification Submission Form (opened via "Pay via UPI") -->
+      <div id="upiPaymentSection" class="upi-pay-panel hidden">
+        <div class="upi-panel-head">
+          <div>
+            <h4 id="upiPanelTitle">Pay via Direct UPI</h4>
+            <p id="upiPanelSub" class="modal-subtitle">Scan with GPay, PhonePe, Paytm, or BHIM, then submit your 12-digit UTR below.</p>
+          </div>
+          <button id="upiBackBtn" type="button" class="mini-btn">&larr; Back to Plans</button>
+        </div>
+
+        <div class="upi-layout">
+          <div class="upi-qr-card">
+            <div class="upi-amount-badge" id="upiAmountBadge">₹299 / 3 months</div>
+            <div class="upi-qr-frame">
+              <img id="upiQrImage" class="upi-qr-img" alt="Scannable UPI Payment QR Code">
+            </div>
+            <div class="upi-id-row">
+              <code id="upiIdCode">loading...</code>
+              <button id="copyUpiIdBtn" type="button" class="mini-btn">Copy UPI ID</button>
+            </div>
+            <a id="upiDeepLinkBtn" class="mini-btn upi-app-link" href="#">Open in UPI App</a>
+          </div>
+
+          <form id="upiPaymentForm" class="upi-form">
+            <label class="field-label">
+              <span id="upiEmailLabel">Email Address</span>
+              <input id="upiEmailInput" type="email" class="field-input" placeholder="you@college.ac.in" required autocomplete="email">
+              <span id="upiEmailHint" class="email-hint hidden"></span>
+            </label>
+
+            <label class="field-label">
+              <span>12-Digit UPI UTR / Transaction Reference ID</span>
+              <input id="upiUtrInput" type="text" class="field-input" inputmode="numeric" maxlength="12" pattern="\d{12}" placeholder="e.g. 412345678901" required>
+            </label>
+
+            <label id="studentProofGroup" class="field-label hidden">
+              <span>Upload College ID Card or Fee Receipt (<code>.jpg</code>, <code>.png</code>, <code>.pdf</code> &mdash; max 5 MB)</span>
+              <input id="upiProofInput" type="file" class="field-input" accept=".jpg,.jpeg,.png,.pdf">
+              <span class="student-note">Required for the ₹49 / 3 months College Student rate. Reviewed privately by the owner.</span>
+            </label>
+
+            <div class="upi-form-actions">
+              <button id="upiSubmitBtn" type="submit" class="canvas-chip primary-chip">Submit Payment for Verification</button>
+            </div>
+          </form>
+        </div>
+      </div>
+
+      <!-- Already Have a Pro Access Code? -->
+      <div class="redeem-strip">
+        <div class="redeem-head">
+          <strong>Already have a Pro Access Code?</strong>
+          <span id="redeemActiveNote" class="redeem-note">Enter your 90-day <code>RFPRO-XXXX-XXXX</code> code to unlock Pro in this browser.</span>
+        </div>
+        <form id="redeemCodeForm" class="redeem-form" autocomplete="off">
+          <input id="redeemCodeInput" type="text" class="field-input redeem-input" placeholder="RFPRO-XXXX-XXXX" maxlength="16" aria-label="Enter Pro Access Code">
+          <button id="redeemCodeBtn" type="submit" class="canvas-chip primary-chip">Unlock Pro</button>
+        </form>
+      </div>
     </div>
   </div>
 

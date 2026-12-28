@@ -1,4 +1,4 @@
-"""Thread-safe daily rate limiter for the Free tier (bypassed on paid plans & BYOK)."""
+"""Thread-safe daily rate limiter for the Free tier (bypassed on Pro & BYOK)."""
 
 from __future__ import annotations
 
@@ -27,11 +27,11 @@ class DailyRateLimiter:
 
     def peek_usage(self, client_key: str, tier_id: str, has_byok: bool = False) -> dict[str, Any]:
         """Inspect current quota status without consuming a unit."""
-        if tier_id in ("student_plus", "rf_pro"):
+        if tier_id == "pro":
             return {
                 "allowed": True,
                 "bypassed": True,
-                "reason": "paid_tier",
+                "reason": "pro_plan",
                 "limit": None,
                 "used": 0,
                 "remaining": None,
@@ -64,11 +64,11 @@ class DailyRateLimiter:
 
     def check_and_consume(self, client_key: str, tier_id: str, has_byok: bool = False) -> dict[str, Any]:
         """Atomically check quota and consume 1 request on Free tier without BYOK."""
-        if tier_id in ("student_plus", "rf_pro"):
+        if tier_id == "pro":
             return {
                 "allowed": True,
                 "bypassed": True,
-                "reason": "paid_tier",
+                "reason": "pro_plan",
                 "limit": None,
                 "used": 0,
                 "remaining": None,
