@@ -25,7 +25,7 @@
     code {
       font-family: var(--font-mono);
       background: var(--surface-elev);
-      color: var(--accent);
+      color: var(--accent-strong);
       border: 1px solid var(--border);
       padding: 2px 7px;
       border-radius: 6px;
@@ -121,7 +121,7 @@
     }
     .btn-approve:hover:not(:disabled) {
       background: var(--emerald);
-      color: #09090B;
+      color: var(--accent-ink);
     }
     .btn-danger {
       background: var(--danger-soft);
@@ -130,7 +130,7 @@
     }
     .btn-danger:hover:not(:disabled) {
       background: var(--danger);
-      color: #09090B;
+      color: #ffffff;
     }
     .btn-sm { padding: 5px 11px; font-size: 0.77rem; }
 
@@ -247,10 +247,10 @@
       background: var(--surface-elev);
       color: var(--muted);
     }
-    .pill-pending { background: var(--amber-soft); color: var(--amber); border-color: var(--accent-border); }
+    .pill-pending { background: var(--amber-soft); color: var(--accent-strong); border-color: var(--accent-border); }
     .pill-approved { background: var(--emerald-soft); color: var(--emerald); border-color: rgba(52, 211, 153, 0.38); }
     .pill-rejected { background: var(--danger-soft); color: var(--danger); border-color: rgba(248, 113, 113, 0.38); }
-    .pill-student { background: var(--accent-soft); color: var(--accent); border-color: var(--accent-border); }
+    .pill-student { background: var(--accent-soft); color: var(--accent-strong); border-color: var(--accent-border); }
     .sub-meta {
       font-size: 0.81rem;
       color: var(--muted);
@@ -353,6 +353,7 @@
         </div>
       </div>
       <div class="top-actions">
+        <button id="adminThemeBtn" type="button" class="btn">Light mode</button>
         <a href="/" class="btn">&larr; Back to Studio</a>
         <button id="refreshBtn" type="button" class="btn hidden">Refresh</button>
         <button id="logoutBtn" type="button" class="btn hidden">Sign Out</button>
@@ -444,12 +445,15 @@
     (() => {
       "use strict";
       const TOKEN_KEY = "rf_studio_admin_token";
+      const THEME_KEY = "rf_studio_theme";
       let adminToken = window.sessionStorage.getItem(TOKEN_KEY) || "";
       let activeProofBlobUrl = null;
 
       const el = {
+        adminThemeBtn: document.getElementById("adminThemeBtn"),
         loginSection: document.getElementById("loginSection"),
         loginForm: document.getElementById("loginForm"),
+        loginSubmitBtn: document.getElementById("loginSubmitBtn"),
         passwordInput: document.getElementById("passwordInput"),
         loginError: document.getElementById("loginError"),
         dashboardSection: document.getElementById("dashboardSection"),
@@ -485,11 +489,50 @@
         el.bannerMsg.classList.remove("hidden");
       }
 
-      async function copyText(txt) {
-        if (navigator.clipboard && navigator.clipboard.writeText) {
-          await navigator.clipboard.writeText(txt);
+      function applyTheme(theme) {
+        const t = theme === "light" ? "light" : "dark";
+        document.documentElement.setAttribute("data-theme", t);
+        if (el.adminThemeBtn) {
+          el.adminThemeBtn.textContent = t === "dark" ? "Light mode" : "Dark mode";
         }
-        showBanner(`Copied ${txt} to clipboard.`, false);
+        try {
+          window.localStorage.setItem(THEME_KEY, t);
+        } catch (_err) {
+          // Ignore
+        }
+      }
+
+      try {
+        applyTheme(window.localStorage.getItem(THEME_KEY) === "light" ? "light" : "dark");
+      } catch (_err) {
+        applyTheme("dark");
+      }
+
+      if (el.adminThemeBtn) {
+        el.adminThemeBtn.addEventListener("click", () => {
+          const cur = document.documentElement.getAttribute("data-theme") === "light" ? "light" : "dark";
+          applyTheme(cur === "dark" ? "light" : "dark");
+        });
+      }
+
+      async function copyText(txt) {
+        try {
+          if (navigator.clipboard && navigator.clipboard.writeText) {
+            await navigator.clipboard.writeText(txt);
+          } else {
+            const ta = document.createElement("textarea");
+            ta.value = txt;
+            ta.style.position = "fixed";
+            ta.style.left = "-9999px";
+            document.body.appendChild(ta);
+            ta.select();
+            document.execCommand("copy");
+            ta.remove();
+          }
+          showBanner(`Copied ${txt} to clipboard.`, false);
+        } catch (_err) {
+          showBanner("Could not copy to clipboard.", true);
+        }
       }
 
       function authHeaders(extra) {
@@ -565,7 +608,8 @@
         }
       }
 
-      async function approveSubmission(submissionId) {
+      async function approveSubmission(submissionId, btnEl) {
+        if (btnEl) btnEl.disabled = true;
         try {
           const resp = await fetch(`/api/admin/submissions/${encodeURIComponent(submissionId)}/approve`, {
             method: "POST",
@@ -577,10 +621,12 @@
           await loadDashboard();
         } catch (err) {
           showBanner(err.message || "Could not approve submission.", true);
+          if (btnEl) btnEl.disabled = false;
         }
       }
 
-      async function rejectSubmission(submissionId) {
+      async function rejectSubmission(submissionId, btnEl) {
+        if (btnEl) btnEl.disabled = true;
         try {
           const resp = await fetch(`/api/admin/submissions/${encodeURIComponent(submissionId)}/reject`, {
             method: "POST",
@@ -593,6 +639,7 @@
           await loadDashboard();
         } catch (err) {
           showBanner(err.message || "Could not reject submission.", true);
+          if (btnEl) btnEl.disabled = false;
         }
       }
 
@@ -679,14 +726,14 @@
               appBtn.type = "button";
               appBtn.className = "btn btn-sm btn-approve";
               appBtn.textContent = "Approve";
-              appBtn.addEventListener("click", () => approveSubmission(s.submission_id));
+              appBtn.addEventListener("click", () => approveSubmission(s.submission_id, appBtn));
               actions.appendChild(appBtn);
 
               const rejBtn = document.createElement("button");
               rejBtn.type = "button";
               rejBtn.className = "btn btn-sm btn-danger";
               rejBtn.textContent = "Reject";
-              rejBtn.addEventListener("click", () => rejectSubmission(s.submission_id));
+              rejBtn.addEventListener("click", () => rejectSubmission(s.submission_id, rejBtn));
               actions.appendChild(rejBtn);
             } else if (s.access_code) {
               const copyBtn = document.createElement("button");
@@ -726,6 +773,8 @@
         evt.preventDefault();
         el.loginError.classList.add("hidden");
         const password = el.passwordInput.value;
+        el.loginSubmitBtn.disabled = true;
+        el.loginSubmitBtn.textContent = "Unlocking...";
         try {
           const resp = await fetch("/api/admin/login", {
             method: "POST",
@@ -741,10 +790,14 @@
         } catch (err) {
           el.loginError.textContent = err.message || "Invalid password.";
           el.loginError.classList.remove("hidden");
+        } finally {
+          el.loginSubmitBtn.disabled = false;
+          el.loginSubmitBtn.textContent = "Unlock Admin Panel";
         }
       });
 
       el.mintOwnerCodeBtn.addEventListener("click", async () => {
+        el.mintOwnerCodeBtn.disabled = true;
         try {
           const resp = await fetch("/api/admin/codes/generate", {
             method: "POST",
@@ -757,10 +810,14 @@
           await loadDashboard();
         } catch (err) {
           showBanner(err.message || "Could not generate code.", true);
+        } finally {
+          el.mintOwnerCodeBtn.disabled = false;
         }
       });
 
-      el.refreshBtn.addEventListener("click", loadDashboard);
+      el.refreshBtn.addEventListener("click", () => {
+        loadDashboard().catch((err) => showBanner(err.message || "Refresh failed.", true));
+      });
       el.logoutBtn.addEventListener("click", () => {
         adminToken = "";
         window.sessionStorage.removeItem(TOKEN_KEY);
@@ -775,7 +832,7 @@
       });
 
       if (adminToken) {
-        loadDashboard();
+        loadDashboard().catch(() => setSignedIn(false));
       } else {
         setSignedIn(false);
       }

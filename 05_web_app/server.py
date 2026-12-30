@@ -130,8 +130,24 @@ _RF_ANALYSES: dict[str, dict[str, Any]] = {}
 _SKILL_RUNS: dict[str, dict[str, Any]] = {}
 
 _SLUG_RE = re.compile(r"^[a-z0-9]+(?:_[a-z0-9]+)*$")
-_EQ_ID_RE = re.compile(r"^eq[0-9]+$")
+_EQ_ID_RE = re.compile(r"^eq[0-9]{1,6}$")
 _ID_RE = re.compile(r"^[a-zA-Z0-9_-]{4,64}$")
+_MAX_SLUG_LEN = 120
+_MAX_TOUCHSTONE_BYTES = 10 * 1024 * 1024
+_PLACEHOLDER_BYOK_VALUES = frozenset(
+    {
+        "null",
+        "none",
+        "undefined",
+        "changeme",
+        "replace_me",
+        "your_gemini_api_key_here",
+        "your_openai_api_key_here",
+        "your_groq_api_key_here",
+        "your_openrouter_api_key_here",
+        "your-api-key-here",
+    }
+)
 
 ALLOWED_KEYFRAMES = frozenset({"frame_start.png", "frame_mid.png", "frame_peak.png"})
 
@@ -326,7 +342,7 @@ def _extract_byok_keys(request: Request | None) -> dict[str, str]:
     )
     for k, hdr in mapping:
         val = (request.headers.get(hdr) or "").strip()
-        if val:
+        if val and "\x00" not in val and val.lower() not in _PLACEHOLDER_BYOK_VALUES:
             out[k] = val
     return out
 
@@ -334,9 +350,9 @@ def _extract_byok_keys(request: Request | None) -> dict[str, str]:
 def _client_key(request: Request) -> str:
     forwarded = (request.headers.get("X-Forwarded-For") or "").split(",")[0].strip()
     if forwarded:
-        return forwarded
+        return forwarded[:128]
     if request.client and request.client.host:
-        return request.client.host
+        return str(request.client.host)[:128]
     return "local"
 
 
@@ -431,7 +447,22 @@ def _get_provider_status(
     }
 
 
+def _analyze_prompt_intent(message: str) -> dict[str, Any] | None:
+    router = _optional_import("01_explainer.model_router")
+    if router is not None and hasattr(router, "analyze_prompt_intent"):
+        try:
+            res = router.analyze_prompt_intent(message)
+            if isinstance(res, dict):
+                return res
+        except Exception:
+            pass
+    return None
+
+
 def _detect_exports(message: str) -> list[str]:
+    analysis = _analyze_prompt_intent(message)
+    if analysis is not None and isinstance(analysis.get("requested_exports"), list):
+        return [str(fmt) for fmt in analysis["requested_exports"] if fmt]
     router = _optional_import("01_explainer.model_router")
     if router is not None and hasattr(router, "detect_requested_exports"):
         return list(router.detect_requested_exports(message))
@@ -439,6 +470,9 @@ def _detect_exports(message: str) -> list[str]:
 
 
 def _is_export_only(message: str, formats: list[str]) -> bool:
+    analysis = _analyze_prompt_intent(message)
+    if analysis is not None and "export_only" in analysis:
+        return bool(analysis["export_only"]) and bool(formats)
     router = _optional_import("01_explainer.model_router")
     if router is not None and hasattr(router, "is_export_only_request"):
         return bool(router.is_export_only_request(message, formats))
@@ -473,6 +507,9 @@ def _route_ai_chat(
             preferred_model=pref_model,
         )
         res.setdefault("citations", [])
+        res.setdefault("error", None)
+        res.setdefault("error_code", None)
+        res.setdefault("intent", None)
         return res
 
     res = gemini_engine.generate_deep_response(
@@ -483,6 +520,9 @@ def _route_ai_chat(
     )
     res.setdefault("citations", [])
     res.setdefault("provider", "gemini" if res.get("mode") == "gemini_thinking" else "offline")
+    res.setdefault("error", None)
+    res.setdefault("error_code", None)
+    res.setdefault("intent", None)
     return res
 
 
@@ -523,7 +563,7 @@ def _record_cloud_artifact_url(bundle_dir: Path, fmt: str, public_url: str) -> d
 
 def _restore_bundle_from_cloud_if_missing(slug: str) -> Path | None:
     """Rehydrate a concept bundle from Supabase ``study_concepts`` / ``rf-artifacts`` after restarts."""
-    if not slug or not _SLUG_RE.match(slug):
+    if not slug or len(slug) > _MAX_SLUG_LEN or not _SLUG_RE.match(slug):
         return None
     root_resolved = OUTPUTS_DIR.resolve()
     candidate = (root_resolved / slug).resolve()
@@ -601,7 +641,7 @@ def _restore_bundle_from_cloud_if_missing(slug: str) -> Path | None:
 
 def _resolve_bundle_dir(slug: str) -> Path:
     """Validate slug and return resolved bundle directory inside OUTPUTS_DIR."""
-    if not slug or not _SLUG_RE.match(slug):
+    if not slug or len(slug) > _MAX_SLUG_LEN or not _SLUG_RE.match(slug):
         raise HTTPException(status_code=404, detail=f"Invalid or unknown topic slug: {slug!r}")
     root_resolved = OUTPUTS_DIR.resolve()
     candidate = (root_resolved / slug).resolve()
@@ -1197,6 +1237,9 @@ def _make_turn(
     citations: list[dict[str, str]] | None = None,
     is_initial_concept: bool = False,
     generated_downloads: list[dict[str, Any]] | None = None,
+    ai_error: str | None = None,
+    ai_error_code: str | None = None,
+    intent: Any = None,
 ) -> dict[str, Any]:
     return {
         "id": uuid.uuid4().hex[:12],
@@ -1209,6 +1252,9 @@ def _make_turn(
         "citations": citations or [],
         "is_initial_concept": is_initial_concept,
         "generated_downloads": generated_downloads or [],
+        "ai_error": ai_error,
+        "ai_error_code": ai_error_code,
+        "intent": intent,
         "timestamp": _utc_now_iso(),
     }
 
@@ -1480,10 +1526,12 @@ async def billing_submit_payment(request: Request) -> dict[str, Any]:
         plan_type = str(payload.get("plan_type") or payload.get("plan") or "standard")
         email_val = str(payload.get("email") or "")
         utr_val = str(payload.get("utr") or "")
-        if payload.get("proof_base64"):
+        if payload.get("proof_base64") is not None and payload.get("proof_base64") != "":
+            if not isinstance(payload.get("proof_base64"), str):
+                raise HTTPException(status_code=400, detail="proof_base64 must be a base64 string.")
             proof_filename = str(payload.get("proof_filename") or "student_proof.png")
             try:
-                proof_bytes = base64.b64decode(str(payload["proof_base64"]))
+                proof_bytes = base64.b64decode(payload["proof_base64"], validate=True)
             except Exception as exc:
                 raise HTTPException(status_code=400, detail=f"Invalid proof_base64 data: {exc}") from exc
     else:
@@ -1584,11 +1632,14 @@ def admin_reject_submission(submission_id: str, req: AdminRejectRequest, request
 @app.post("/api/admin/codes/generate")
 def admin_generate_code(req: AdminGenerateCodeRequest, request: Request) -> dict[str, Any]:
     _require_admin(request)
-    return billing_store.generate_owner_code(
-        note=req.note,
-        email=req.email,
-        plan_type=req.plan_type,
-    )
+    try:
+        return billing_store.generate_owner_code(
+            note=req.note,
+            email=req.email,
+            plan_type=req.plan_type,
+        )
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
 
 
 @app.get("/api/topics")
@@ -1666,9 +1717,11 @@ async def _handle_new_concept(
         except Exception:
             extra_context = ""
 
+    prompt_analysis = _analyze_prompt_intent(message)
     history = _load_chat_history(bundle_dir)
+    ai_res: dict[str, Any] | None = None
 
-    if not cached or not history or requested_exports or mode == "deep_research":
+    if not cached or not history or requested_exports or mode == "deep_research" or bool(byok_keys) or bool(preferred_provider):
         ai_res = await asyncio.to_thread(
             _route_ai_chat,
             message,
@@ -1681,7 +1734,8 @@ async def _handle_new_concept(
             preferred_provider=preferred_provider,
             preferred_model=preferred_model,
         )
-        user_turn = _make_turn("user", message, is_initial_concept=True)
+        intent_val = ai_res.get("intent") or (prompt_analysis.get("intent") if prompt_analysis else None)
+        user_turn = _make_turn("user", message, is_initial_concept=True, intent=intent_val)
         assistant_turn = _make_turn(
             "assistant",
             ai_res.get("answer_markdown", ""),
@@ -1692,6 +1746,9 @@ async def _handle_new_concept(
             citations=ai_res.get("citations", []),
             is_initial_concept=True,
             generated_downloads=generated_downloads,
+            ai_error=ai_res.get("error"),
+            ai_error_code=ai_res.get("error_code"),
+            intent=intent_val,
         )
         if not history:
             history = [user_turn, assistant_turn]
@@ -1719,6 +1776,12 @@ async def _handle_new_concept(
         preferred_provider=preferred_provider,
         preferred_model=preferred_model,
     )
+    ai_error = ai_res.get("error") if ai_res is not None else assistant_turn.get("ai_error")
+    ai_error_code = ai_res.get("error_code") if ai_res is not None else assistant_turn.get("ai_error_code")
+    intent_out = (
+        (ai_res.get("intent") if ai_res is not None else assistant_turn.get("intent"))
+        or (prompt_analysis.get("intent") if prompt_analysis else None)
+    )
     return {
         "slug": slug,
         "cached": cached,
@@ -1731,11 +1794,17 @@ async def _handle_new_concept(
             preferred_model=preferred_model,
         ),
         "active_tier": tier_id,
+        "ai_error": ai_error,
+        "ai_error_code": ai_error_code,
+        "intent": intent_out,
+        "prompt_analysis": prompt_analysis,
     }
 
 
 @app.post("/api/generate")
 async def generate_topic(req: GenerateRequest, request: Request) -> Any:
+    if "\x00" in req.topic:
+        raise HTTPException(status_code=400, detail="Topic query must not contain null bytes.")
     topic_clean = req.topic.strip()
     if len(topic_clean) < 2:
         raise HTTPException(status_code=400, detail="Topic query must be at least 2 characters.")
@@ -1778,6 +1847,8 @@ async def generate_topic(req: GenerateRequest, request: Request) -> Any:
 
 @app.post("/api/chat")
 async def chat_endpoint(req: ChatRequest, request: Request) -> Any:
+    if "\x00" in req.message:
+        raise HTTPException(status_code=400, detail="Message must not contain null bytes.")
     msg = req.message.strip()
     if not msg:
         raise HTTPException(status_code=400, detail="Message cannot be empty.")
@@ -1803,7 +1874,8 @@ async def chat_endpoint(req: ChatRequest, request: Request) -> Any:
             },
         )
 
-    if not req.slug:
+    slug_clean = (req.slug or "").strip()
+    if not slug_clean:
         if len(msg) < 2:
             raise HTTPException(status_code=400, detail="Please enter at least 2 characters.")
         res = await _handle_new_concept(
@@ -1820,17 +1892,18 @@ async def chat_endpoint(req: ChatRequest, request: Request) -> Any:
             res["quota"] = quota
         return res
 
-    slug = req.slug.strip()
+    slug = slug_clean
     bundle_dir = _resolve_bundle_dir(slug)
     concept, _ = _load_concept(bundle_dir)
     history = _load_chat_history(bundle_dir)
 
+    prompt_analysis = _analyze_prompt_intent(msg)
     requested_exports = _detect_exports(msg)
     if requested_exports and not plans.has_feature(tier, "exports"):
         return _upgrade_response(
             tier,
             "exports",
-            "On-demand PDF, DOCX, 60fps Video & Anki exports require Student Plus (₹49 / 3 months) or RF Pro.",
+            "On-demand PDF, DOCX, 60fps Video & Anki CSV exports require the Pro Plan (₹299 / 3 months — or ₹49 / 3 months for Verified Students).",
         )
 
     generated_downloads: list[dict[str, Any]] = []
@@ -1847,9 +1920,11 @@ async def chat_endpoint(req: ChatRequest, request: Request) -> Any:
             extra_context = ""
 
     user_turn = _make_turn("user", msg, is_initial_concept=False)
+    ai_res: dict[str, Any] | None = None
 
     if requested_exports and _is_export_only(msg, requested_exports):
         labels = ", ".join(item["label"] for item in generated_downloads)
+        intent_val = prompt_analysis.get("intent") if prompt_analysis else "artifact_export"
         assistant_turn = _make_turn(
             "assistant",
             f"Your requested export (**{labels}**) for **{concept['topic_title']}** is ready. Click below to download.",
@@ -1862,6 +1937,7 @@ async def chat_endpoint(req: ChatRequest, request: Request) -> Any:
             model="on_demand_exporter",
             is_initial_concept=False,
             generated_downloads=generated_downloads,
+            intent=intent_val,
         )
     else:
         ai_res = await asyncio.to_thread(
@@ -1876,6 +1952,7 @@ async def chat_endpoint(req: ChatRequest, request: Request) -> Any:
             preferred_provider=req.provider,
             preferred_model=req.model,
         )
+        intent_val = ai_res.get("intent") or (prompt_analysis.get("intent") if prompt_analysis else None)
         assistant_turn = _make_turn(
             "assistant",
             ai_res.get("answer_markdown", ""),
@@ -1886,6 +1963,9 @@ async def chat_endpoint(req: ChatRequest, request: Request) -> Any:
             citations=ai_res.get("citations", []),
             is_initial_concept=False,
             generated_downloads=generated_downloads,
+            ai_error=ai_res.get("error"),
+            ai_error_code=ai_res.get("error_code"),
+            intent=intent_val,
         )
 
     history.extend([user_turn, assistant_turn])
@@ -1902,6 +1982,9 @@ async def chat_endpoint(req: ChatRequest, request: Request) -> Any:
         except Exception:
             pass
 
+    ai_error = ai_res.get("error") if ai_res is not None else None
+    ai_error_code = ai_res.get("error_code") if ai_res is not None else None
+    intent_out = assistant_turn.get("intent") or (prompt_analysis.get("intent") if prompt_analysis else None)
     return {
         "slug": slug,
         "user_turn": user_turn,
@@ -1916,6 +1999,10 @@ async def chat_endpoint(req: ChatRequest, request: Request) -> Any:
         ),
         "active_tier": tier,
         "quota": quota,
+        "ai_error": ai_error,
+        "ai_error_code": ai_error_code,
+        "intent": intent_out,
+        "prompt_analysis": prompt_analysis,
     }
 
 
@@ -2086,6 +2173,9 @@ def get_rf_sample(sample_name: str, request: Request) -> Any:
     if not plans.has_feature(tier, "touchstone_analyzer"):
         return _upgrade_response(tier, "touchstone_analyzer")
 
+    if not sample_name or "/" in sample_name or "\\" in sample_name or ".." in sample_name or "\x00" in sample_name:
+        raise HTTPException(status_code=400, detail="Invalid sample name.")
+
     parser_mod = _require_optional("07_rf_analyzer.touchstone_parser", "Touchstone Parser")
     try:
         filename, raw_text = parser_mod.load_sample_touchstone(sample_name)
@@ -2115,6 +2205,8 @@ async def analyze_touchstone_endpoint(request: Request) -> Any:
             status_code=400,
             detail="Empty request body; upload a .s1p/.s2p/.s4p file or JSON {filename, content}.",
         )
+    if len(raw_body) > _MAX_TOUCHSTONE_BYTES:
+        raise HTTPException(status_code=413, detail="Touchstone payload exceeds 10 MB limit.")
 
     filename = request.query_params.get("filename") or "upload.s1p"
     project_id = (request.query_params.get("project_id") or "").strip() or None
@@ -2125,10 +2217,11 @@ async def analyze_touchstone_endpoint(request: Request) -> Any:
             payload = json.loads(raw_body.decode("utf-8"))
         except Exception as exc:
             raise HTTPException(status_code=400, detail=f"Invalid JSON payload: {exc}") from exc
-        if not isinstance(payload, dict) or not payload.get("content"):
-            raise HTTPException(status_code=400, detail="JSON body must include non-empty 'content' field.")
-        filename = Path(str(payload.get("filename") or filename)).name
-        text_content = str(payload["content"])
+        if not isinstance(payload, dict) or not isinstance(payload.get("content"), str) or not payload["content"].strip():
+            raise HTTPException(status_code=400, detail="JSON body must include non-empty string 'content' field.")
+        raw_fn = str(payload.get("filename") or filename).replace("\\", "/").split("/")[-1].strip()
+        filename = raw_fn if raw_fn and raw_fn not in (".", "..") else "upload.s1p"
+        text_content = payload["content"]
         if payload.get("project_id"):
             project_id = str(payload["project_id"]).strip() or project_id
     elif "multipart/form-data" in content_type:
@@ -2136,8 +2229,12 @@ async def analyze_touchstone_endpoint(request: Request) -> Any:
         if parsed is None:
             raise HTTPException(status_code=400, detail="Could not extract Touchstone file from multipart form data.")
         filename, text_content = parsed
+        if not text_content.strip():
+            raise HTTPException(status_code=400, detail="Uploaded Touchstone file is empty.")
     else:
         text_content = raw_body.decode("utf-8", errors="replace")
+        if not text_content.strip():
+            raise HTTPException(status_code=400, detail="Touchstone request body is empty.")
 
     try:
         analysis = await asyncio.to_thread(solver_mod.analyze_touchstone, text_content, filename)
@@ -2216,6 +2313,12 @@ async def download_rf_postprocessing_script(analysis_id: str, request: Request) 
     )
 
 
+def _build_rf_pdf_locked(report_mod: Any, analysis: dict[str, Any], pdf_path: Path) -> None:
+    with _RENDER_LOCK:
+        if not (pdf_path.is_file() and pdf_path.stat().st_size > 0):
+            report_mod.build_touchstone_pdf_report(analysis, pdf_path)
+
+
 @app.post("/api/rf/report/{analysis_id}/pdf")
 async def build_rf_pdf_report(analysis_id: str, request: Request) -> Any:
     tier = _active_tier(request)
@@ -2227,9 +2330,7 @@ async def build_rf_pdf_report(analysis_id: str, request: Request) -> Any:
     pdf_path = RF_ANALYSES_DIR / f"{analysis_id}_report.pdf"
 
     if not (pdf_path.is_file() and pdf_path.stat().st_size > 0):
-        with _RENDER_LOCK:
-            if not (pdf_path.is_file() and pdf_path.stat().st_size > 0):
-                await asyncio.to_thread(report_mod.build_touchstone_pdf_report, analysis, pdf_path)
+        await asyncio.to_thread(_build_rf_pdf_locked, report_mod, analysis, pdf_path)
 
     if not pdf_path.is_file() or pdf_path.stat().st_size == 0:
         raise HTTPException(status_code=500, detail="Failed to build Touchstone PDF report.")
@@ -2372,6 +2473,8 @@ def delete_custom_skill_endpoint(skill_id: str) -> dict[str, Any]:
         workspace_store.delete_custom_skill(skill_id)
     except LookupError as exc:
         raise HTTPException(status_code=404, detail=str(exc)) from exc
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
     return {"deleted": True, "skill_id": skill_id}
 
 
@@ -2393,11 +2496,28 @@ async def run_pro_skill(req: SkillRunRequest, request: Request) -> Any:
             "Ansys HFSS PyAEDT Automation and Deep RF Research skills require the Pro Plan (₹299 / 3 months — or ₹49 / 3 months for Verified Students).",
         )
 
+    if "\x00" in req.query:
+        raise HTTPException(status_code=400, detail="Query must not contain null bytes.")
+    query_clean = req.query.strip()
+    if len(query_clean) < 2:
+        raise HTTPException(status_code=400, detail="Skill query must be at least 2 characters.")
+
     byok = _extract_byok_keys(request)
     pref_provider = _normalize_pref(req.provider)
     pref_model = _normalize_pref(req.model)
     requested_skill_id = (req.skill_id or "").strip()
-    custom_skill = workspace_store.get_custom_skill(requested_skill_id) if requested_skill_id else None
+    if requested_skill_id and (
+        "/" in requested_skill_id
+        or "\\" in requested_skill_id
+        or ".." in requested_skill_id
+        or "\x00" in requested_skill_id
+    ):
+        raise HTTPException(status_code=400, detail=f"Invalid skill_id: {requested_skill_id!r}")
+
+    try:
+        custom_skill = workspace_store.get_custom_skill(requested_skill_id) if requested_skill_id else None
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
 
     if custom_skill is not None:
         skill_id = custom_skill["id"]
@@ -2405,7 +2525,7 @@ async def run_pro_skill(req: SkillRunRequest, request: Request) -> Any:
             result = await asyncio.to_thread(
                 workspace_store.execute_custom_skill,
                 custom_skill,
-                req.query,
+                query_clean,
                 byok_keys=byok or None,
                 preferred_provider=pref_provider,
                 preferred_model=pref_model,
@@ -2416,10 +2536,10 @@ async def run_pro_skill(req: SkillRunRequest, request: Request) -> Any:
             raise HTTPException(status_code=500, detail=f"Custom skill execution failed: {exc}") from exc
     else:
         reg = _require_optional("08_skills.skill_registry", "RF Pro Skill Registry")
-        skill_id = requested_skill_id or reg.match_skill(req.query)
+        skill_id = requested_skill_id or reg.match_skill(query_clean)
 
         try:
-            result = await asyncio.to_thread(reg.run_skill, skill_id, req.query, req.params)
+            result = await asyncio.to_thread(reg.run_skill, skill_id, query_clean, req.params)
         except KeyError as exc:
             raise HTTPException(status_code=404, detail=str(exc)) from exc
         except Exception as exc:
@@ -2492,7 +2612,11 @@ def download_pro_skill_artifact(run_id: str, request: Request) -> Any:
     if rec is None or not rec.get("artifact_path"):
         raise HTTPException(status_code=404, detail=f"No downloadable artifact found for skill run {run_id!r}.")
 
-    fpath = Path(rec["artifact_path"])
+    fpath = Path(rec["artifact_path"]).resolve()
+    try:
+        fpath.relative_to(SKILL_RUNS_DIR.resolve())
+    except ValueError as exc:
+        raise HTTPException(status_code=404, detail=f"Invalid artifact path for skill run {run_id!r}.") from exc
     if not fpath.is_file():
         raise HTTPException(status_code=404, detail=f"Artifact file missing for skill run {run_id!r}.")
 
@@ -2529,7 +2653,10 @@ def create_workspace_project(req: ProjectCreateRequest) -> dict[str, Any]:
 
 @app.get("/api/projects/{project_id}")
 def get_workspace_project(project_id: str) -> dict[str, Any]:
-    project = workspace_store.get_project(project_id)
+    try:
+        project = workspace_store.get_project(project_id)
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
     if project is None:
         raise HTTPException(status_code=404, detail=f"Project {project_id!r} not found.")
     return project
@@ -2553,6 +2680,8 @@ def delete_workspace_project(project_id: str) -> dict[str, Any]:
         workspace_store.delete_project(project_id)
     except LookupError as exc:
         raise HTTPException(status_code=404, detail=str(exc)) from exc
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
     return {"deleted": True, "project_id": project_id}
 
 
@@ -2572,6 +2701,8 @@ def export_workspace_project_zip(project_id: str) -> Response:
         zip_name, zip_bytes = workspace_store.build_project_export_zip(project_id)
     except LookupError as exc:
         raise HTTPException(status_code=404, detail=str(exc)) from exc
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
     safe_zip_name = Path(str(zip_name)).name
     return Response(
         content=zip_bytes,

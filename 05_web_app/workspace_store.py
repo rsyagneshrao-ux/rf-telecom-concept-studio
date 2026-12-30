@@ -193,6 +193,28 @@ def _slugify(text: str, fallback: str = "rf_item") -> str:
     return cleaned[:48] if cleaned else fallback
 
 
+def _validate_workspace_id(raw_id: str | None, label: str = "ID") -> str:
+    cleaned = (raw_id or "").strip()
+    if (
+        not cleaned
+        or "\x00" in cleaned
+        or "/" in cleaned
+        or "\\" in cleaned
+        or ".." in cleaned
+        or not _SAFE_ID_RE.match(cleaned)
+    ):
+        raise ValueError(f"Invalid {label}: {raw_id!r}")
+    return cleaned
+
+
+def _sanitize_zip_entry_name(raw_name: str | None, fallback: str = "artifact") -> str:
+    leaf = (raw_name or "").replace("\\", "/").split("/")[-1].strip()
+    cleaned = re.sub(r"[^A-Za-z0-9._-]+", "_", leaf).lstrip(".")
+    if not cleaned or cleaned in (".", ".."):
+        return fallback
+    return cleaned[:96]
+
+
 def _ensure_project_root_in_path() -> None:
     root_str = str(PROJECT_ROOT)
     if root_str not in sys.path:
@@ -348,9 +370,7 @@ def list_projects() -> dict[str, Any]:
 
 def get_project(project_id: str) -> dict[str, Any] | None:
     """Return a single workspace project by ID, or None if not found."""
-    pid = (project_id or "").strip()
-    if not pid:
-        return None
+    pid = _validate_workspace_id(project_id, "project_id")
 
     cloud = _get_cloud_storage()
     if cloud is not None:
@@ -375,6 +395,8 @@ def create_project(
     instructions: str = "",
 ) -> dict[str, Any]:
     """Create and persist a new RF workspace project."""
+    if any("\x00" in (val or "") for val in (name, description, substrate, target_band, solver, instructions)):
+        raise ValueError("Project fields must not contain null bytes.")
     clean_name = (name or "").strip()
     if not clean_name:
         raise ValueError("Project name cannot be empty.")
@@ -413,9 +435,7 @@ def create_project(
 
 def update_project(project_id: str, updates: dict[str, Any]) -> dict[str, Any]:
     """Update an existing workspace project; raises LookupError if not found."""
-    pid = (project_id or "").strip()
-    if not pid:
-        raise LookupError("Project ID cannot be empty.")
+    pid = _validate_workspace_id(project_id, "project_id")
     if not isinstance(updates, dict):
         raise ValueError("Updates must be a dictionary.")
 
@@ -425,14 +445,20 @@ def update_project(project_id: str, updates: dict[str, Any]) -> dict[str, Any]:
 
     merged = dict(existing)
     if "name" in updates and updates["name"] is not None:
-        new_name = str(updates["name"]).strip()
+        raw_name = str(updates["name"])
+        if "\x00" in raw_name:
+            raise ValueError("Project name must not contain null bytes.")
+        new_name = raw_name.strip()
         if not new_name:
             raise ValueError("Project name cannot be empty.")
         merged["name"] = new_name
 
     for str_field in ("description", "substrate", "target_band", "solver", "instructions"):
         if str_field in updates and updates[str_field] is not None:
-            merged[str_field] = str(updates[str_field]).strip()
+            raw_val = str(updates[str_field])
+            if "\x00" in raw_val:
+                raise ValueError(f"Project {str_field} must not contain null bytes.")
+            merged[str_field] = raw_val.strip()
 
     for list_field in ("threads", "scans", "scripts"):
         if list_field in updates and isinstance(updates[list_field], list):
@@ -464,9 +490,7 @@ def update_project(project_id: str, updates: dict[str, Any]) -> dict[str, Any]:
 
 def delete_project(project_id: str) -> bool:
     """Delete a workspace project by ID; raises LookupError if not found."""
-    pid = (project_id or "").strip()
-    if not pid:
-        raise LookupError("Project ID cannot be empty.")
+    pid = _validate_workspace_id(project_id, "project_id")
 
     found_local = False
     with _LOCK:
@@ -624,7 +648,8 @@ def build_project_export_zip(project_id: str) -> tuple[str, bytes]:
     oss_cfg = (plugins_by_id.get("github_oss_exporter") or {}).get("config") or {}
     default_license = str(oss_cfg.get("default_license") or "MIT")
 
-    zip_filename = f"{_slugify(project['name'], 'rf_project')}_{project['id']}.zip"
+    safe_proj_id = _sanitize_zip_entry_name(project["id"], "project")
+    zip_filename = _sanitize_zip_entry_name(f"{_slugify(project['name'], 'rf_project')}_{safe_proj_id}.zip", "rf_project.zip")
     buf = io.BytesIO()
 
     included_scripts: list[str] = []
@@ -647,7 +672,8 @@ def build_project_export_zip(project_id: str) -> tuple[str, bytes]:
                             meta = json.loads(meta_path.read_text(encoding="utf-8"))
                             art_name = meta.get("artifact_filename")
                             if art_name:
-                                p = _safe_child_path(run_dir, Path(str(art_name)).name)
+                                leaf_art = _sanitize_zip_entry_name(str(art_name), "")
+                                p = _safe_child_path(run_dir, leaf_art) if leaf_art else None
                                 if p is not None and p.is_file():
                                     candidate_files.append(p)
                         except Exception:
@@ -661,13 +687,15 @@ def build_project_export_zip(project_id: str) -> tuple[str, bytes]:
                         ):
                             candidate_files.append(child)
                     for fpath in candidate_files:
-                        arcname = f"scripts/{run_id}_{fpath.name}"
+                        safe_run = _sanitize_zip_entry_name(run_id, "run")
+                        safe_leaf = _sanitize_zip_entry_name(fpath.name, "script.py")
+                        arcname = f"scripts/{safe_run}_{safe_leaf}"
                         zf.writestr(arcname, fpath.read_bytes())
                         included_scripts.append(arcname)
                         added_for_entry = True
 
             if not added_for_entry and script_entry.get("content") and script_entry.get("filename"):
-                safe_fname = Path(str(script_entry["filename"])).name
+                safe_fname = _sanitize_zip_entry_name(str(script_entry["filename"]), "script.py")
                 arcname = f"scripts/{safe_fname}"
                 zf.writestr(arcname, str(script_entry["content"]).encode("utf-8"))
                 included_scripts.append(arcname)
@@ -684,8 +712,9 @@ def build_project_export_zip(project_id: str) -> tuple[str, bytes]:
                 try:
                     raw_text = scan_json_path.read_text(encoding="utf-8")
                     scan_data = json.loads(raw_text)
-                    arc_json = f"scans/{analysis_id}_summary.json"
-                    arc_md = f"scans/{analysis_id}_summary.md"
+                    safe_aid = _sanitize_zip_entry_name(analysis_id, "scan")
+                    arc_json = f"scans/{safe_aid}_summary.json"
+                    arc_md = f"scans/{safe_aid}_summary.md"
                     zf.writestr(arc_json, raw_text.encode("utf-8"))
                     zf.writestr(
                         arc_md,
@@ -825,9 +854,7 @@ def list_custom_skills() -> list[dict[str, Any]]:
 
 def get_custom_skill(skill_id: str) -> dict[str, Any] | None:
     """Fetch a single custom RF skill by ID, or return None if not found."""
-    sid = (skill_id or "").strip()
-    if not sid:
-        return None
+    sid = _validate_workspace_id(skill_id, "skill_id")
 
     skill: dict[str, Any] | None = None
     cloud = _get_cloud_storage()
@@ -859,6 +886,8 @@ def create_custom_skill(
     category: str = "custom",
 ) -> dict[str, Any]:
     """Create and persist a custom RF skill."""
+    if any("\x00" in (val or "") for val in (name, description, system_instructions, category)):
+        raise ValueError("Custom skill fields must not contain null bytes.")
     clean_name = (name or "").strip()
     if not clean_name:
         raise ValueError("Custom skill name cannot be empty.")
@@ -900,9 +929,7 @@ def create_custom_skill(
 
 def update_custom_skill(skill_id: str, updates: dict[str, Any]) -> dict[str, Any]:
     """Update an existing custom RF skill; raises LookupError if missing."""
-    sid = (skill_id or "").strip()
-    if not sid:
-        raise LookupError("Skill ID cannot be empty.")
+    sid = _validate_workspace_id(skill_id, "skill_id")
     if not isinstance(updates, dict):
         raise ValueError("Updates must be a dictionary.")
 
@@ -912,13 +939,19 @@ def update_custom_skill(skill_id: str, updates: dict[str, Any]) -> dict[str, Any
 
     merged = dict(existing)
     if "name" in updates and updates["name"] is not None:
-        new_name = str(updates["name"]).strip()
+        raw_name = str(updates["name"])
+        if "\x00" in raw_name:
+            raise ValueError("Custom skill name must not contain null bytes.")
+        new_name = raw_name.strip()
         if not new_name:
             raise ValueError("Custom skill name cannot be empty.")
         merged["name"] = new_name
 
     if "system_instructions" in updates and updates["system_instructions"] is not None:
-        new_inst = str(updates["system_instructions"]).strip()
+        raw_inst = str(updates["system_instructions"])
+        if "\x00" in raw_inst:
+            raise ValueError("Custom skill system_instructions must not contain null bytes.")
+        new_inst = raw_inst.strip()
         if not new_inst:
             raise ValueError("Custom skill system_instructions cannot be empty.")
         merged["system_instructions"] = new_inst
@@ -964,9 +997,7 @@ def update_custom_skill(skill_id: str, updates: dict[str, Any]) -> dict[str, Any
 
 def delete_custom_skill(skill_id: str) -> bool:
     """Delete a custom RF skill; raises LookupError if missing."""
-    sid = (skill_id or "").strip()
-    if not sid:
-        raise LookupError("Skill ID cannot be empty.")
+    sid = _validate_workspace_id(skill_id, "skill_id")
 
     found_local = False
     with _LOCK:
@@ -995,9 +1026,7 @@ def delete_custom_skill(skill_id: str) -> bool:
 
 def set_skill_enabled(skill_id: str, enabled: bool) -> dict[str, Any]:
     """Enable or disable any built-in or custom skill by ID."""
-    sid = (skill_id or "").strip()
-    if not sid:
-        raise ValueError("skill_id cannot be empty.")
+    sid = _validate_workspace_id(skill_id, "skill_id")
 
     flag = bool(enabled)
     updated_custom: dict[str, Any] | None = None
@@ -1281,7 +1310,10 @@ def update_plugin(
                     merged_cfg["include_readme"] = bool(config["include_readme"])
             elif pid == "custom_webhook_mcp":
                 if "endpoint_url" in config and config["endpoint_url"] is not None:
-                    merged_cfg["endpoint_url"] = str(config["endpoint_url"]).strip()
+                    raw_ep = str(config["endpoint_url"])
+                    if "\x00" in raw_ep or len(raw_ep.strip()) > 2048:
+                        raise ValueError("endpoint_url is invalid or exceeds 2048 characters.")
+                    merged_cfg["endpoint_url"] = raw_ep.strip()
                 if "protocol" in config and config["protocol"] is not None:
                     proto = str(config["protocol"]).strip().lower()
                     if proto not in ("rest", "mcp"):
@@ -1453,8 +1485,11 @@ def _is_valid_http_url(raw_url: str) -> bool:
     cleaned = (raw_url or "").strip()
     if not cleaned or any(ch.isspace() for ch in cleaned):
         return False
-    parsed = urllib.parse.urlparse(cleaned)
-    return parsed.scheme in ("http", "https") and bool(parsed.netloc) and bool(parsed.hostname)
+    try:
+        parsed = urllib.parse.urlparse(cleaned)
+        return parsed.scheme in ("http", "https") and bool(parsed.netloc) and bool(parsed.hostname)
+    except ValueError:
+        return False
 
 
 def validate_webhook_connector() -> dict[str, Any]:
@@ -1474,16 +1509,24 @@ def validate_webhook_connector() -> dict[str, Any]:
     protocol = str(cfg.get("protocol") or "rest").strip().lower()
 
     issues: list[str] = []
-    parsed = urllib.parse.urlparse(endpoint_url) if endpoint_url else None
+    parsed: urllib.parse.ParseResult | None = None
+    parsed_host = ""
+    parsed_scheme = ""
 
     if not endpoint_url:
         issues.append("Endpoint URL is empty. Enter an http:// or https:// endpoint.")
     else:
         if any(ch.isspace() for ch in endpoint_url):
             issues.append("Endpoint URL must not contain whitespace.")
-        if parsed is None or parsed.scheme not in ("http", "https"):
+        try:
+            parsed = urllib.parse.urlparse(endpoint_url)
+            parsed_scheme = parsed.scheme
+            parsed_host = parsed.hostname or ""
+        except ValueError:
+            issues.append("Endpoint URL is malformed.")
+        if parsed is None or parsed_scheme not in ("http", "https"):
             issues.append("Endpoint URL must begin with http:// or https://.")
-        if parsed is None or not parsed.hostname:
+        if not parsed_host:
             issues.append("Endpoint URL is missing a valid hostname.")
 
     if protocol not in ("rest", "mcp"):
@@ -1492,7 +1535,7 @@ def validate_webhook_connector() -> dict[str, Any]:
     valid = len(issues) == 0
     ready = bool(enabled and valid)
     if ready:
-        message = f"Custom {protocol.upper()} connector targeting {parsed.hostname if parsed else ''} is valid and ready."
+        message = f"Custom {protocol.upper()} connector targeting {parsed_host} is valid and ready."
     elif valid and not enabled:
         message = "Endpoint URL syntax is valid; enable the connector to activate dispatch."
     else:
@@ -1500,14 +1543,15 @@ def validate_webhook_connector() -> dict[str, Any]:
 
     return {
         "plugin_id": "custom_webhook_mcp",
+        "ok": ready,
         "enabled": enabled,
         "valid": valid,
         "ready": ready,
         "protocol": protocol if protocol in ("rest", "mcp") else "rest",
         "endpoint_url": endpoint_url,
         "has_auth_token": bool(raw_token),
-        "scheme": parsed.scheme if (parsed and endpoint_url) else "",
-        "host": (parsed.hostname or "") if (parsed and endpoint_url) else "",
+        "scheme": parsed_scheme if endpoint_url else "",
+        "host": parsed_host if endpoint_url else "",
         "issues": issues,
         "message": message,
     }

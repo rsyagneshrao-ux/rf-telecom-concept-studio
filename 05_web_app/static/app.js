@@ -185,6 +185,9 @@
     rfHoverIdx: -1,
     lmatchAnimPhase: 0,
     lmatchAnimRaf: null,
+    designSystemRaf: null,
+    rfHoverRaf: null,
+    motionPausedByShell: false,
     skillRun: null,
   };
 
@@ -270,6 +273,9 @@
     promptDock: document.getElementById("promptDock"),
     progressTray: document.getElementById("progressTray"),
     errorBanner: document.getElementById("errorBanner"),
+    errorBannerText: document.getElementById("errorBannerText"),
+    errorBannerByokBtn: document.getElementById("errorBannerByokBtn"),
+    dismissErrorBannerBtn: document.getElementById("dismissErrorBannerBtn"),
     modelSelectDropdown: document.getElementById("modelSelectDropdown"),
     activeProjectChip: document.getElementById("activeProjectChip"),
     promptForm: document.getElementById("promptForm"),
@@ -565,14 +571,127 @@
     }, 4200);
   }
 
-  function showError(msg) {
+  function showError(msg, opts) {
     if (!msg) {
       el.errorBanner.classList.add("hidden");
-      el.errorBanner.textContent = "";
+      if (el.errorBannerText) el.errorBannerText.textContent = "";
+      else el.errorBanner.textContent = "";
+      if (el.errorBannerByokBtn) el.errorBannerByokBtn.classList.add("hidden");
       return;
     }
-    el.errorBanner.textContent = msg;
+    if (el.errorBannerText) {
+      el.errorBannerText.textContent = msg;
+    } else {
+      el.errorBanner.textContent = msg;
+    }
+    if (el.errorBannerByokBtn) {
+      el.errorBannerByokBtn.classList.toggle("hidden", !(opts && opts.showByok));
+    }
     el.errorBanner.classList.remove("hidden");
+  }
+
+  function surfaceAiErrorIfAny(payload) {
+    if (!payload || typeof payload !== "object") return;
+    const turn = payload.assistant_turn || {};
+    const aiErr = String(payload.ai_error || turn.ai_error || "").trim();
+    if (!aiErr) return;
+    const code = String(payload.ai_error_code || turn.ai_error_code || "").trim().toLowerCase();
+    const needsKeyAction =
+      code === "invalid_key" ||
+      code === "rate_limited" ||
+      code === "missing_key" ||
+      hasAnyByok();
+    showError(aiErr, { showByok: needsKeyAction });
+    showToast(aiErr, "error");
+  }
+
+  function autoResizePromptInput() {
+    if (!el.promptInput) return;
+    el.promptInput.style.height = "auto";
+    const nextH = Math.min(160, Math.max(36, el.promptInput.scrollHeight));
+    el.promptInput.style.height = `${nextH}px`;
+    el.promptInput.style.overflowY = el.promptInput.scrollHeight > 160 ? "auto" : "hidden";
+  }
+
+  function cancelAllAnimationLoops() {
+    if (state.lmatchAnimRaf) {
+      window.cancelAnimationFrame(state.lmatchAnimRaf);
+      state.lmatchAnimRaf = null;
+    }
+    if (state.designSystemRaf) {
+      window.cancelAnimationFrame(state.designSystemRaf);
+      state.designSystemRaf = null;
+    }
+    if (state.rfHoverRaf) {
+      window.cancelAnimationFrame(state.rfHoverRaf);
+      state.rfHoverRaf = null;
+    }
+  }
+
+  function scheduleDesignSystemRender() {
+    if (state.designSystemRaf) {
+      window.cancelAnimationFrame(state.designSystemRaf);
+      state.designSystemRaf = null;
+    }
+    state.designSystemRaf = window.requestAnimationFrame(() => {
+      state.designSystemRaf = null;
+      if (state.activeWorkspace === "design") {
+        renderDesignSystem();
+      }
+    });
+  }
+
+  function pauseMotionFrame() {
+    try {
+      const doc = el.motionFrame && el.motionFrame.contentDocument;
+      if (!doc) return;
+      const btn = doc.getElementById("playPauseBtn");
+      if (btn && btn.textContent.trim() === "Pause") {
+        btn.click();
+        state.motionPausedByShell = true;
+      }
+    } catch (_err) {
+      // Ignore cross-origin or unloaded frame
+    }
+  }
+
+  function resumeMotionFrame() {
+    if (!state.motionPausedByShell) return;
+    try {
+      const doc = el.motionFrame && el.motionFrame.contentDocument;
+      if (!doc) return;
+      const btn = doc.getElementById("playPauseBtn");
+      if (btn && btn.textContent.trim() === "Play") {
+        btn.click();
+      }
+    } catch (_err) {
+      // Ignore
+    } finally {
+      state.motionPausedByShell = false;
+    }
+  }
+
+  function clearMotionFrame() {
+    state.motionPausedByShell = false;
+    if (el.canvasPopoutLink) {
+      el.canvasPopoutLink.href = "#";
+      el.canvasPopoutLink.classList.add("disabled");
+      el.canvasPopoutLink.setAttribute("aria-disabled", "true");
+    }
+    if (el.motionFrame) {
+      el.motionFrame.classList.remove("frame-loading");
+      el.motionFrame.classList.add("hidden");
+      try {
+        if (el.motionFrame.getAttribute("src") && el.motionFrame.getAttribute("src") !== "about:blank") {
+          el.motionFrame.src = "about:blank";
+        }
+      } catch (_err) {
+        // Ignore
+      }
+    }
+    if (el.motionEmptyState) {
+      el.motionEmptyState.classList.remove("hidden");
+    }
   }
 
   // ---------------------------------------------------------------------------
@@ -1059,7 +1178,8 @@
       state.upiConfigured = Boolean(info.upi_configured);
       el.upiIdCode.textContent = info.owner_upi_id;
       el.upiDeepLinkBtn.href = info.upi_uri;
-      el.upiQrImage.src = `${info.qr_url}&t=${Date.now()}`;
+      const qrSep = String(info.qr_url || "").includes("?") ? "&" : "?";
+      el.upiQrImage.src = `${info.qr_url}${qrSep}t=${Date.now()}`;
     } catch (err) {
       showToast(err.message || "Could not load UPI QR code.", "error");
     }
@@ -1233,6 +1353,8 @@
   // ---------------------------------------------------------------------------
   function syncIframeTheme() {
     try {
+      const srcAttr = el.motionFrame && el.motionFrame.getAttribute("src");
+      if (!srcAttr || srcAttr === "about:blank") return;
       const doc = el.motionFrame.contentDocument;
       if (!doc || !doc.documentElement) return;
       doc.documentElement.setAttribute("data-theme", state.theme);
@@ -1242,6 +1364,8 @@
       }
     } catch (_err) {
       // Frame not yet loaded
+    } finally {
+      if (el.motionFrame) el.motionFrame.classList.remove("frame-loading");
     }
   }
 
@@ -1275,7 +1399,7 @@
       drawSmithAndSweep();
     }
     if (state.activeWorkspace === "design") {
-      window.requestAnimationFrame(renderDesignSystem);
+      scheduleDesignSystemRender();
     }
   }
 
@@ -1310,6 +1434,11 @@
     if (el.chatPane) el.chatPane.classList.toggle("workspace-mode", !isChat);
     if (el.promptDock) el.promptDock.classList.toggle("hidden", !isChat);
 
+    if (target !== "design" && state.designSystemRaf) {
+      window.cancelAnimationFrame(state.designSystemRaf);
+      state.designSystemRaf = null;
+    }
+
     el.wsProjects.classList.toggle("hidden", target !== "projects");
     el.wsSkills.classList.toggle("hidden", target !== "skills");
     el.wsPlugins.classList.toggle("hidden", target !== "plugins");
@@ -1319,11 +1448,18 @@
       const hasThread = Boolean(state.activeDetail || !el.assistantTurn.classList.contains("hidden"));
       el.welcomeScreen.classList.toggle("hidden", hasThread);
       el.chatThread.classList.toggle("hidden", !hasThread);
+      if (el.chatScroll) {
+        el.chatScroll.style.paddingBottom = el.promptDock ? `${el.promptDock.offsetHeight + 24}px` : "";
+      }
     } else {
       el.welcomeScreen.classList.add("hidden");
       el.chatThread.classList.add("hidden");
+      if (el.chatScroll) el.chatScroll.style.paddingBottom = "";
       if (state.canvasOpen) {
         setCanvasOpen(false);
+      } else {
+        cancelAllAnimationLoops();
+        pauseMotionFrame();
       }
     }
 
@@ -1338,7 +1474,7 @@
       fetchPlugins();
       if (state.projects.length === 0) fetchProjects();
     } else if (target === "design") {
-      window.requestAnimationFrame(renderDesignSystem);
+      scheduleDesignSystemRender();
     }
   }
 
@@ -1407,21 +1543,42 @@
     el.canvasViewSkill.classList.toggle("hidden", tabName !== "skill");
     el.canvasExportRow.classList.toggle("hidden", tabName !== "motion" || !state.activeDetail);
 
+    if (tabName !== "smith") {
+      if (state.lmatchAnimRaf) {
+        window.cancelAnimationFrame(state.lmatchAnimRaf);
+        state.lmatchAnimRaf = null;
+      }
+      if (state.rfHoverRaf) {
+        window.cancelAnimationFrame(state.rfHoverRaf);
+        state.rfHoverRaf = null;
+      }
+    }
+
     if (tabName === "motion") {
       const sb = state.activeDetail && state.activeDetail.concept && state.activeDetail.concept.motion_storyboard;
       el.canvasTitle.textContent = (sb && sb.title) || (state.activeDetail && state.activeDetail.concept.topic_title) || "Motion Lab";
       el.canvasSubtitle.textContent = (sb && sb.subtitle) || "Interactive 60 fps HTML5 Canvas RF physics lab";
       el.motionEmptyState.classList.toggle("hidden", Boolean(state.activeDetail));
       el.motionFrame.classList.toggle("hidden", !state.activeDetail);
+      if (state.canvasOpen && state.activeDetail) {
+        resumeMotionFrame();
+      }
     } else if (tabName === "smith") {
+      pauseMotionFrame();
       el.canvasTitle.textContent = "Smith Chart & S-Parameter Analyzer";
       el.canvasSubtitle.textContent = state.rfAnalysis
         ? `${state.rfAnalysis.filename} · ${state.rfAnalysis.n_ports}-Port · Z0 = ${state.rfAnalysis.z0_ohm} Ω`
         : "Touchstone .s1p / .s2p / .s4p L-Match & MIMO ECC/DG";
       window.setTimeout(() => {
-        if (state.rfAnalysis) drawSmithAndSweep();
+        if (state.rfAnalysis && state.canvasTab === "smith" && state.canvasOpen) {
+          drawSmithAndSweep();
+          if (el.showLMatchToggle.checked && !state.lmatchAnimRaf) {
+            startLMatchAnimation();
+          }
+        }
       }, 20);
     } else if (tabName === "skill") {
+      pauseMotionFrame();
       el.canvasTitle.textContent = "Pro Skill / PyAEDT Automation";
       el.canvasSubtitle.textContent = state.skillRun
         ? state.skillRun.title || "Generated HFSS / RF Skill Artifact"
@@ -1435,14 +1592,34 @@
     el.canvasPanel.classList.toggle("open", state.canvasOpen);
     el.canvasResizer.classList.toggle("hidden", !state.canvasOpen || window.innerWidth < 1024);
     el.canvasPanel.setAttribute("aria-hidden", state.canvasOpen ? "false" : "true");
-    if (!state.canvasOpen && state.canvasFullscreen) {
-      setCanvasFullscreen(false);
+    if (!state.canvasOpen) {
+      if (state.canvasFullscreen) {
+        setCanvasFullscreen(false);
+      }
+      if (state.lmatchAnimRaf) {
+        window.cancelAnimationFrame(state.lmatchAnimRaf);
+        state.lmatchAnimRaf = null;
+      }
+      if (state.rfHoverRaf) {
+        window.cancelAnimationFrame(state.rfHoverRaf);
+        state.rfHoverRaf = null;
+      }
+      pauseMotionFrame();
     }
     if (targetTab) {
       switchCanvasTab(targetTab);
+    } else if (state.canvasOpen && state.canvasTab === "motion" && state.activeDetail) {
+      resumeMotionFrame();
     }
     if (state.canvasOpen && state.canvasTab === "smith" && state.rfAnalysis) {
-      window.setTimeout(drawSmithAndSweep, 240);
+      window.setTimeout(() => {
+        if (state.canvasOpen && state.canvasTab === "smith" && state.rfAnalysis) {
+          drawSmithAndSweep();
+          if (el.showLMatchToggle.checked && !state.lmatchAnimRaf) {
+            startLMatchAnimation();
+          }
+        }
+      }, 240);
     }
     updateCanvasChipLabels();
   }
@@ -1531,14 +1708,18 @@
   }
 
   async function handleExportAction(fmtKey) {
-    const slug = state.activeSlug;
-    if (!slug) return;
+    const targetSlug = state.activeSlug;
+    if (!targetSlug) return;
+
+    if (state.buildingFormats.has(fmtKey)) return;
+    state.buildingFormats.add(fmtKey);
+    syncAllExportToolbars();
 
     if (fmtKey === "copy_md") {
       try {
         let mdText = state.activeDetail && state.activeDetail.markdown_text;
         if (!mdText) {
-          const resp = await apiFetch(`/api/export/${encodeURIComponent(slug)}/md`, { method: "POST" });
+          const resp = await apiFetch(`/api/export/${encodeURIComponent(targetSlug)}/md`, { method: "POST" });
           const data = await resp.json().catch(() => ({}));
           if (resp.status === 402 && data.upgrade_required) {
             openPlansModal(data.detail);
@@ -1546,25 +1727,26 @@
           }
           if (!resp.ok) throw new Error(data.detail || "Failed to generate Markdown");
           mdText = data.markdown_text || "";
-          if (state.activeDetail) state.activeDetail.markdown_text = mdText;
+          if (state.activeSlug === targetSlug && state.activeDetail) {
+            state.activeDetail.markdown_text = mdText;
+          }
         }
         await copyTextToClipboard(mdText);
         showToast("Copied Markdown study guide to clipboard.", "success");
       } catch (err) {
         showToast(err.message || "Could not copy Markdown.", "error");
+      } finally {
+        state.buildingFormats.delete(fmtKey);
+        syncAllExportToolbars();
       }
       return;
     }
-
-    if (state.buildingFormats.has(fmtKey)) return;
-    state.buildingFormats.add(fmtKey);
-    syncAllExportToolbars();
 
     const spec = EXPORT_BUTTONS.find((b) => b.key === fmtKey);
     showToast(spec ? spec.building : `Building ${fmtKey.toUpperCase()}...`, "info");
 
     try {
-      const resp = await apiFetch(`/api/export/${encodeURIComponent(slug)}/${encodeURIComponent(fmtKey)}`, {
+      const resp = await apiFetch(`/api/export/${encodeURIComponent(targetSlug)}/${encodeURIComponent(fmtKey)}`, {
         method: "POST",
       });
       const payload = await resp.json().catch(() => ({}));
@@ -1576,7 +1758,7 @@
         throw new Error(payload.detail || `Failed to build ${fmtKey.toUpperCase()} (${resp.status})`);
       }
 
-      if (state.activeDetail) {
+      if (state.activeSlug === targetSlug && state.activeDetail) {
         if (!state.activeDetail.downloads) state.activeDetail.downloads = {};
         state.activeDetail.downloads[fmtKey] = {
           format: fmtKey,
@@ -1589,7 +1771,7 @@
         };
       }
 
-      triggerBrowserDownload(payload.download_url, `${slug}_${payload.filename}`);
+      triggerBrowserDownload(payload.download_url, `${targetSlug}_${payload.filename}`);
       showToast(
         `${payload.label} ready (${formatSize(payload.size_bytes)}) — download started.`,
         "success"
@@ -2216,20 +2398,19 @@
     if (state.activeWorkspace !== "chat") {
       switchWorkspace("chat");
     }
-    startProgressIndicator(query, Boolean(state.activeSlug));
-    el.promptInput.value = "";
-    updateSendButtonState();
-
     const isFollowup = Boolean(state.activeSlug);
     if (isFollowup) {
       const pendingBubble = document.createElement("div");
       pendingBubble.className = "user-turn pending-user-turn";
       pendingBubble.innerHTML = `<div class="user-bubble">${escapeHtml(query)}</div>`;
       el.followupTurns.appendChild(pendingBubble);
-      el.chatScroll.scrollTop = el.chatScroll.scrollHeight;
     } else {
       el.userPromptBubble.textContent = query;
     }
+    startProgressIndicator(query, isFollowup);
+    el.promptInput.value = "";
+    autoResizePromptInput();
+    updateSendButtonState();
 
     try {
       const resp = await apiFetch("/api/skills/run", {
@@ -2254,6 +2435,7 @@
 
       stopProgressIndicator();
       el.followupTurns.querySelectorAll(".pending-user-turn").forEach((n) => n.remove());
+      surfaceAiErrorIfAny(payload);
 
       const turn = {
         role: "assistant",
@@ -2650,7 +2832,9 @@
       if (resp.ok) {
         const fresh = await resp.json();
         renderProjectDetailDrawer(fresh);
-        el.projectDetailDrawer.scrollIntoView({ behavior: "smooth", block: "nearest" });
+        if (el.projectDetailDrawer) {
+          el.projectDetailDrawer.scrollIntoView({ behavior: "smooth", block: "nearest" });
+        }
         return;
       }
     } catch (_err) {
@@ -2931,7 +3115,16 @@
       if (!resp.ok) throw new Error(data.detail || "Validation failed");
       state.webhookValidation = data;
       renderPluginsWorkspace();
-      showToast(data.message || (data.valid ? "Webhook valid." : "Webhook invalid."), data.valid ? "success" : "error");
+      const isOk = Boolean(
+        data.ok !== undefined
+          ? data.ok
+          : data.ready !== undefined
+          ? data.ready
+          : data.valid
+      );
+      const isSyntaxValid = Boolean(data.valid !== undefined ? data.valid : isOk);
+      const msg = data.message || (isOk ? "Webhook connected and ready." : isSyntaxValid ? "Webhook URL syntax valid (enable plugin to activate)." : "Webhook configuration invalid.");
+      showToast(msg, isOk ? "success" : isSyntaxValid ? "info" : "error");
     } catch (err) {
       showToast(err.message || "Could not validate webhook.", "error");
     }
@@ -3057,15 +3250,27 @@
     if (plugin.id === "custom_webhook_mcp") {
       const proto = cfg.protocol === "mcp" ? "mcp" : "rest";
       const valRes = state.webhookValidation;
-      const valHtml = valRes
-        ? `<div class="checkout-status" style="margin:0;padding:8px 11px;font-size:0.78rem;">${escapeHtml(valRes.message || "")}</div>`
-        : "";
+      let valHtml = "";
+      if (valRes) {
+        const valOk = Boolean(
+          valRes.ok !== undefined
+            ? valRes.ok
+            : valRes.ready !== undefined
+            ? valRes.ready
+            : valRes.valid
+        );
+        const valSyntax = Boolean(valRes.valid !== undefined ? valRes.valid : valOk);
+        const valBorder = valOk ? "var(--emerald)" : valSyntax ? "var(--accent-border)" : "var(--danger)";
+        const valBg = valOk ? "var(--emerald-soft)" : valSyntax ? "var(--amber-soft)" : "var(--danger-soft)";
+        const valColor = valOk ? "var(--emerald)" : valSyntax ? "var(--text)" : "var(--danger)";
+        valHtml = `<div class="checkout-status" style="margin:0;padding:8px 11px;font-size:0.78rem;border-color:${valBorder};background:${valBg};color:${valColor};">${escapeHtml(valRes.message || "")}</div>`;
+      }
       return `
         <div class="plugin-drawer">
           <div class="plugin-drawer-grid">
             <label class="field-label">
               <span>Endpoint URL (full scheme + host)</span>
-              <input type="text" class="field-input" id="plugHookUrl" value="${escapeHtml(cfg.endpoint_url || "")}" placeholder="api.example.com/mcp">
+              <input type="text" class="field-input" id="plugHookUrl" data-webhook-url="true" value="${escapeHtml(cfg.endpoint_url || "")}" placeholder="api.example.com/mcp">
             </label>
             <label class="field-label">
               <span>Protocol</span>
@@ -3083,6 +3288,7 @@
           <div class="plugin-drawer-actions">
             <button type="button" class="canvas-chip primary-chip" id="plugHookSaveBtn">Save</button>
             <button type="button" class="mini-btn" id="plugHookValidateBtn">Validate Connection</button>
+            ${cfg.has_auth_token ? '<button type="button" class="mini-btn" id="plugHookClearTokenBtn" style="color:var(--danger);">Clear Token</button>' : ""}
           </div>
         </div>
       `;
@@ -3163,6 +3369,7 @@
     } else if (plugin.id === "custom_webhook_mcp") {
       const saveBtn = card.querySelector("#plugHookSaveBtn");
       const valBtn = card.querySelector("#plugHookValidateBtn");
+      const clearTokBtn = card.querySelector("#plugHookClearTokenBtn");
       const collectConfig = () => {
         const endpoint_url = card.querySelector("#plugHookUrl").value.trim();
         const protocol = card.querySelector("#plugHookProto").value || "rest";
@@ -3173,14 +3380,37 @@
       };
       if (saveBtn) {
         saveBtn.addEventListener("click", async () => {
-          state.webhookValidation = null;
-          await updatePluginState(plugin.id, { config: collectConfig() }, "Saved Custom Webhook / MCP settings.");
+          saveBtn.disabled = true;
+          try {
+            state.webhookValidation = null;
+            await updatePluginState(plugin.id, { config: collectConfig() }, "Saved Custom Webhook / MCP settings.");
+          } finally {
+            saveBtn.disabled = false;
+          }
         });
       }
       if (valBtn) {
         valBtn.addEventListener("click", async () => {
-          const saved = await updatePluginState(plugin.id, { config: collectConfig() }, "");
-          if (saved) await validateWebhookConnector();
+          valBtn.disabled = true;
+          try {
+            const saved = await updatePluginState(plugin.id, { config: collectConfig() }, "");
+            if (saved) await validateWebhookConnector();
+          } finally {
+            valBtn.disabled = false;
+          }
+        });
+      }
+      if (clearTokBtn) {
+        clearTokBtn.addEventListener("click", async () => {
+          clearTokBtn.disabled = true;
+          try {
+            const cfg = collectConfig();
+            cfg.clear_auth_token = true;
+            cfg.auth_token = "";
+            await updatePluginState(plugin.id, { config: cfg }, "Cleared saved webhook bearer token.");
+          } finally {
+            clearTokBtn.disabled = false;
+          }
         });
       }
     }
@@ -3488,10 +3718,23 @@
     renderSuggestionCards();
   }
 
+  const SEND_ARROW_SVG =
+    '<svg viewBox="0 0 24 24" width="18" height="18" fill="none" stroke="currentColor" stroke-width="2.3" stroke-linecap="round" stroke-linejoin="round">' +
+    '<line x1="12" y1="19" x2="12" y2="5" />' +
+    '<polyline points="5 12 12 5 19 12" />' +
+    "</svg>";
+
   function updateSendButtonState() {
     const hasText = el.promptInput.value.trim().length >= 1;
     el.sendBtn.disabled = state.generating || !hasText;
     el.sendBtn.classList.toggle("ready", !state.generating && hasText);
+    if (state.generating) {
+      el.sendBtn.innerHTML = '<span class="btn-spinner" aria-hidden="true"></span>';
+      el.sendBtn.title = "Generating response...";
+    } else {
+      el.sendBtn.innerHTML = SEND_ARROW_SVG;
+      el.sendBtn.title = "Send (Enter)";
+    }
   }
 
   // ---------------------------------------------------------------------------
@@ -3967,6 +4210,8 @@
     state.cueFilter = "all";
     showError("");
 
+    cancelAllAnimationLoops();
+    clearMotionFrame();
     switchWorkspace("chat");
     setCanvasOpen(false);
     el.chatThread.classList.add("hidden");
@@ -3975,6 +4220,7 @@
     el.followupTurns.innerHTML = "";
     el.welcomeScreen.classList.remove("hidden");
     el.promptInput.value = "";
+    autoResizePromptInput();
     updateSendButtonState();
     renderRecentList();
     el.chatScroll.scrollTop = 0;
@@ -3982,6 +4228,7 @@
   }
 
   function renderActiveConcept(detail, promptDisplayText) {
+    cancelAllAnimationLoops();
     state.activeDetail = detail;
     state.activeSlug = detail.slug;
     state.chatHistory = Array.isArray(detail.chat_history) ? detail.chat_history : [];
@@ -4053,10 +4300,19 @@
     renderCueCardsSection(detail);
     renderFollowupTurns(state.chatHistory);
 
-    el.canvasPopoutLink.href = detail.motion_url;
-    el.motionFrame.src = detail.motion_url;
-    el.motionEmptyState.classList.add("hidden");
-    el.motionFrame.classList.remove("hidden");
+    if (detail.motion_url) {
+      state.motionPausedByShell = false;
+      el.canvasPopoutLink.href = detail.motion_url;
+      el.canvasPopoutLink.classList.remove("disabled");
+      el.canvasPopoutLink.removeAttribute("aria-disabled");
+      el.motionFrame.classList.add("frame-loading");
+      el.motionFrame.src = "about:blank";
+      el.motionFrame.src = detail.motion_url;
+      el.motionEmptyState.classList.add("hidden");
+      el.motionFrame.classList.remove("hidden");
+    } else {
+      clearMotionFrame();
+    }
 
     syncAllExportToolbars();
     setCanvasOpen(window.innerWidth >= 1024, "motion");
@@ -4127,23 +4383,23 @@
       );
       if (existing) {
         el.promptInput.value = "";
+        autoResizePromptInput();
         updateSendButtonState();
         await loadSavedTopic(existing.slug);
         return;
       }
     }
 
-    startProgressIndicator(displayLabel || msg, isFollowup);
-    el.promptInput.value = "";
-    updateSendButtonState();
-
     if (isFollowup) {
       const pendingBubble = document.createElement("div");
       pendingBubble.className = "user-turn pending-user-turn";
       pendingBubble.innerHTML = `<div class="user-bubble">${escapeHtml(msg)}</div>`;
       el.followupTurns.appendChild(pendingBubble);
-      el.chatScroll.scrollTop = el.chatScroll.scrollHeight;
     }
+    startProgressIndicator(displayLabel || msg, isFollowup);
+    el.promptInput.value = "";
+    autoResizePromptInput();
+    updateSendButtonState();
 
     try {
       const resp = await apiFetch("/api/chat", {
@@ -4181,6 +4437,7 @@
         } else if (payload.slug) {
           await loadSavedTopic(payload.slug);
         }
+        surfaceAiErrorIfAny(payload);
       } else {
         stopProgressIndicator();
         state.chatHistory = Array.isArray(payload.chat_history) ? payload.chat_history : state.chatHistory;
@@ -4190,6 +4447,7 @@
         renderFollowupTurns(state.chatHistory);
         syncAllExportToolbars();
         el.chatScroll.scrollTop = el.chatScroll.scrollHeight;
+        surfaceAiErrorIfAny(payload);
       }
 
       if (state.activeProjectId) {
@@ -4263,6 +4521,16 @@
       state.noticeDismissed = true;
       el.apiFallbackBanner.classList.add("hidden");
     });
+
+    if (el.dismissErrorBannerBtn) {
+      el.dismissErrorBannerBtn.addEventListener("click", () => showError(""));
+    }
+    if (el.errorBannerByokBtn) {
+      el.errorBannerByokBtn.addEventListener("click", () => {
+        syncByokUi();
+        el.byokModal.classList.remove("hidden");
+      });
+    }
 
     el.dismissMobileBannerBtn.addEventListener("click", () => {
       state.mobileBannerDismissed = true;
@@ -4533,11 +4801,13 @@
         openrouter: el.byokOpenRouterInput.value,
       });
       el.byokModal.classList.add("hidden");
+      showError("");
       await fetchStatus();
       showToast("API keys saved in browser localStorage.", "success");
     });
     el.clearByokBtn.addEventListener("click", async () => {
       saveByokKeys({ gemini: "", openai: "", groq: "", openrouter: "" });
+      showError("");
       await fetchStatus();
       showToast("Cleared browser BYOK API keys.", "info");
     });
@@ -4570,8 +4840,12 @@
 
     if (el.exportTouchstonePyBtn) {
       el.exportTouchstonePyBtn.addEventListener("click", async () => {
-        if (!state.rfAnalysis) return;
+        if (!state.rfAnalysis || el.exportTouchstonePyBtn.disabled) return;
         const aid = state.rfAnalysis.analysis_id;
+        const origHtml = el.exportTouchstonePyBtn.innerHTML;
+        el.exportTouchstonePyBtn.disabled = true;
+        el.exportTouchstonePyBtn.classList.add("building");
+        el.exportTouchstonePyBtn.innerHTML = '<span class="btn-spinner" aria-hidden="true"></span><span>Building .py...</span>';
         showToast("Generating Python post-processing script...", "info");
         try {
           const resp = await apiFetch(`/api/rf/script/${encodeURIComponent(aid)}`, { method: "POST" });
@@ -4588,13 +4862,21 @@
           showToast(`Python script ${data.filename || ""} download started.`, "success");
         } catch (err) {
           showToast(err.message || "Python script export failed.", "error");
+        } finally {
+          el.exportTouchstonePyBtn.disabled = false;
+          el.exportTouchstonePyBtn.classList.remove("building");
+          el.exportTouchstonePyBtn.innerHTML = origHtml;
         }
       });
     }
 
     el.exportTouchstonePdfBtn.addEventListener("click", async () => {
-      if (!state.rfAnalysis) return;
+      if (!state.rfAnalysis || el.exportTouchstonePdfBtn.disabled) return;
       const aid = state.rfAnalysis.analysis_id;
+      const origHtml = el.exportTouchstonePdfBtn.innerHTML;
+      el.exportTouchstonePdfBtn.disabled = true;
+      el.exportTouchstonePdfBtn.classList.add("building");
+      el.exportTouchstonePdfBtn.innerHTML = '<span class="btn-spinner" aria-hidden="true"></span><span>Building PDF...</span>';
       showToast("Building Touchstone PDF Report...", "info");
       try {
         const resp = await apiFetch(`/api/rf/report/${encodeURIComponent(aid)}/pdf`, { method: "POST" });
@@ -4608,6 +4890,10 @@
         showToast("Touchstone PDF report download started.", "success");
       } catch (err) {
         showToast(err.message || "Report build failed.", "error");
+      } finally {
+        el.exportTouchstonePdfBtn.disabled = false;
+        el.exportTouchstonePdfBtn.classList.remove("building");
+        el.exportTouchstonePdfBtn.innerHTML = origHtml;
       }
     });
 
@@ -4619,29 +4905,36 @@
       const x = evt.clientX - rect.left;
       const y = evt.clientY - rect.top;
 
+      let nextIdx = 0;
       if (canvasEl === el.smithCanvas) {
         const cx = rect.width * 0.5;
         const cy = rect.height * 0.5;
         const rad = Math.min(rect.width, rect.height) * 0.41;
         const re = (x - cx) / rad;
         const im = -(y - cy) / rad;
-        let bestIdx = 0;
         let bestDist = Infinity;
         pts.forEach((p, idx) => {
           const d = (p.re - re) * (p.re - re) + (p.im - im) * (p.im - im);
           if (d < bestDist) {
             bestDist = d;
-            bestIdx = idx;
+            nextIdx = idx;
           }
         });
-        updateTouchstoneHover(bestIdx);
       } else {
         const padL = 46;
         const pw = Math.max(80, rect.width - padL - 16);
         const norm = Math.max(0, Math.min(1, (x - padL) / pw));
-        const idx = Math.min(pts.length - 1, Math.round(norm * (pts.length - 1)));
-        updateTouchstoneHover(idx);
+        nextIdx = Math.min(pts.length - 1, Math.round(norm * (pts.length - 1)));
       }
+      if (state.rfHoverRaf) {
+        window.cancelAnimationFrame(state.rfHoverRaf);
+      }
+      state.rfHoverRaf = window.requestAnimationFrame(() => {
+        state.rfHoverRaf = null;
+        if (state.rfAnalysis && state.canvasOpen && state.canvasTab === "smith") {
+          updateTouchstoneHover(nextIdx);
+        }
+      });
     };
 
     el.smithCanvas.addEventListener("mousemove", (evt) => handleCanvasHover(el.smithCanvas, evt));
@@ -4664,7 +4957,24 @@
       });
     });
 
-    el.promptInput.addEventListener("input", updateSendButtonState);
+    el.promptInput.addEventListener("input", () => {
+      autoResizePromptInput();
+      updateSendButtonState();
+    });
+
+    el.promptInput.addEventListener("keydown", (evt) => {
+      if (evt.key === "Enter" && !evt.shiftKey && !evt.isComposing && evt.keyCode !== 229) {
+        evt.preventDefault();
+        const q = el.promptInput.value.trim();
+        if (q && !state.generating) {
+          if (typeof el.promptForm.requestSubmit === "function") {
+            el.promptForm.requestSubmit();
+          } else {
+            submitMessage(q, q, false);
+          }
+        }
+      }
+    });
 
     el.promptForm.addEventListener("submit", (evt) => {
       evt.preventDefault();
@@ -4676,12 +4986,23 @@
     el.headerCanvasBtn.addEventListener("click", () => setCanvasOpen(!state.canvasOpen));
     el.canvasCloseBtn.addEventListener("click", () => setCanvasOpen(false));
 
+    if (el.canvasPopoutLink) {
+      el.canvasPopoutLink.addEventListener("click", (evt) => {
+        if (!state.activeDetail || !state.activeDetail.motion_url) {
+          evt.preventDefault();
+        }
+      });
+    }
+
     el.canvasRefreshBtn.addEventListener("click", () => {
       if (state.canvasTab === "motion" && state.activeDetail && state.activeDetail.motion_url) {
+        el.motionFrame.classList.add("frame-loading");
         el.motionFrame.src = `${state.activeDetail.motion_url}?r=${Date.now()}`;
       } else if (state.canvasTab === "smith" && state.rfAnalysis) {
         drawSmithAndSweep();
         startLMatchAnimation();
+      } else if (state.canvasTab === "skill" && state.skillRun) {
+        renderSkillResult(state.skillRun);
       }
     });
 
@@ -4690,6 +5011,24 @@
     });
 
     el.motionFrame.addEventListener("load", syncIframeTheme);
+
+    if (typeof window.ResizeObserver === "function" && el.promptDock && el.chatScroll) {
+      const dockObserver = new window.ResizeObserver(() => {
+        if (state.activeWorkspace === "chat") {
+          el.chatScroll.style.paddingBottom = `${el.promptDock.offsetHeight + 24}px`;
+        }
+      });
+      dockObserver.observe(el.promptDock);
+    }
+
+    window.addEventListener("beforeunload", () => {
+      cancelAllAnimationLoops();
+      pauseMotionFrame();
+    });
+    window.addEventListener("pagehide", () => {
+      cancelAllAnimationLoops();
+      pauseMotionFrame();
+    });
 
     el.sectionNav.querySelectorAll(".sec-pill").forEach((pill) => {
       pill.addEventListener("click", () => {
@@ -4702,12 +5041,13 @@
 
     window.addEventListener("resize", () => {
       updateMobileDesktopBanner();
+      autoResizePromptInput();
       el.canvasResizer.classList.toggle("hidden", !state.canvasOpen || window.innerWidth < 1024);
       if (state.canvasOpen && state.canvasTab === "smith" && state.rfAnalysis) {
         drawSmithAndSweep();
       }
       if (state.activeWorkspace === "design") {
-        drawDesignSystemChartPreview();
+        scheduleDesignSystemRender();
       }
     });
 
@@ -4740,7 +5080,9 @@
 
     updateMobileDesktopBanner();
     initCanvasResizer();
+    clearMotionFrame();
     renderSuggestionCards();
+    autoResizePromptInput();
     updateSendButtonState();
     bindEvents();
 

@@ -49,33 +49,8 @@ Teaching philosophy & technical rigor:
 5. Formatting: Write clean, well-structured Markdown with scannable headings, concise bullet points, and comparison tables where helpful. Stay accurate, insightful, and practical.
 """
 
-# Export intent regexes — tuned to trigger only on explicit artifact/file requests
-_EXPORT_PATTERNS: tuple[tuple[str, re.Pattern[str]], ...] = (
-    (
-        "pdf",
-        re.compile(r"\b(?:pdf|study\s+guide\s+pdf)\b", re.IGNORECASE),
-    ),
-    (
-        "docx",
-        re.compile(
-            r"\b(?:docx|word\s+doc(?:ument)?|word\s+file|microsoft\s+word)\b"
-            r"|\b(?:export|save|build|make|create|generate|convert)\s+"
-            r"(?:a\s+|an\s+|this\s+|it\s+|the\s+)?(?:to\s+|as\s+)?word\b",
-            re.IGNORECASE,
-        ),
-    ),
-    (
-        "gif",
-        re.compile(r"\b(?:gif|animated\s+gif)\b", re.IGNORECASE),
-    ),
-    (
-        "csv",
-        re.compile(
-            r"\b(?:anki(?:\s+(?:cards?|deck|csv))?|flashcards?\s+csv|cue\s+cards?\s+csv|csv)\b",
-            re.IGNORECASE,
-        ),
-    ),
-)
+# Export intent regexes — synchronized with model_router (no false positives on "Gaussian PDF")
+_EXPORT_PATTERNS: tuple[tuple[str, re.Pattern[str]], ...] = _model_router._EXPORT_PATTERNS
 
 _EXPORT_STOPWORDS = frozenset(
     {
@@ -223,6 +198,8 @@ def route_chat(
     is_followup: bool = False,
     byok_keys: dict[str, Any] | None = None,
     extra_context: str = "",
+    preferred_provider: str | None = None,
+    preferred_model: str | None = None,
 ) -> dict[str, Any]:
     """Forward multi-provider chat routing to model_router."""
     return _model_router.route_chat(
@@ -233,7 +210,14 @@ def route_chat(
         is_followup=is_followup,
         byok_keys=byok_keys,
         extra_context=extra_context,
+        preferred_provider=preferred_provider,
+        preferred_model=preferred_model,
     )
+
+
+def analyze_prompt_intent(message: str) -> dict[str, Any]:
+    """Forward prompt intent analysis to model_router."""
+    return _model_router.analyze_prompt_intent(message)
 
 
 def detect_requested_exports(message: str) -> list[str]:

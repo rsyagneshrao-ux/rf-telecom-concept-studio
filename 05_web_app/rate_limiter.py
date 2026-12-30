@@ -9,6 +9,9 @@ from typing import Any
 from .plans import get_free_daily_limit
 
 
+MAX_CLIENT_ENTRIES = 10000
+
+
 class DailyRateLimiter:
     """In-memory, thread-safe per-client daily quota tracker."""
 
@@ -20,10 +23,21 @@ class DailyRateLimiter:
     def _today_utc() -> str:
         return datetime.now(timezone.utc).strftime("%Y-%m-%d")
 
+    @staticmethod
+    def _normalize_client_key(client_key: str | None) -> str:
+        cleaned = (client_key or "anonymous").strip()
+        if not cleaned:
+            return "anonymous"
+        return cleaned[:128]
+
     def _prune_stale_locked(self, today: str) -> None:
         stale = [k for k in self._counts if k[1] != today]
         for k in stale:
             del self._counts[k]
+        if len(self._counts) > MAX_CLIENT_ENTRIES:
+            overflow = len(self._counts) - MAX_CLIENT_ENTRIES
+            for k in list(self._counts.keys())[:overflow]:
+                del self._counts[k]
 
     def peek_usage(self, client_key: str, tier_id: str, has_byok: bool = False) -> dict[str, Any]:
         """Inspect current quota status without consuming a unit."""
@@ -48,7 +62,7 @@ class DailyRateLimiter:
 
         limit = get_free_daily_limit()
         today = self._today_utc()
-        key = (client_key or "anonymous", today)
+        key = (self._normalize_client_key(client_key), today)
         with self._lock:
             self._prune_stale_locked(today)
             used = self._counts.get(key, 0)
@@ -85,7 +99,7 @@ class DailyRateLimiter:
 
         limit = get_free_daily_limit()
         today = self._today_utc()
-        key = (client_key or "anonymous", today)
+        key = (self._normalize_client_key(client_key), today)
         with self._lock:
             self._prune_stale_locked(today)
             used = self._counts.get(key, 0)
@@ -111,8 +125,9 @@ class DailyRateLimiter:
 
     def reset_for_client(self, client_key: str) -> None:
         today = self._today_utc()
+        norm_key = self._normalize_client_key(client_key)
         with self._lock:
-            self._counts.pop((client_key or "anonymous", today), None)
+            self._counts.pop((norm_key, today), None)
 
 
 rate_limiter = DailyRateLimiter()

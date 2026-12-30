@@ -181,6 +181,36 @@ def _extract_missing_column(resp_text: str) -> str | None:
     return match.group(1) or match.group(2)
 
 
+def _classify_rest_error(status_code: int, resp_text: str) -> str:
+    """Format clear diagnostics for PostgREST/Postgres RLS, missing-table, and conflict codes."""
+    code = ""
+    msg = ""
+    try:
+        parsed = json.loads(resp_text) if resp_text else {}
+        if isinstance(parsed, dict):
+            code = str(parsed.get("code") or "").strip()
+            msg = str(parsed.get("message") or parsed.get("error") or "").strip()
+    except Exception:
+        msg = (resp_text or "").strip()
+
+    if code == "42501" or status_code in (401, 403):
+        hint = "RLS/permission denied"
+    elif code == "PGRST205" or status_code == 404:
+        hint = "Table or resource not found"
+    elif code == "23505" or status_code == 409:
+        hint = "Conflict / duplicate key"
+    elif code == "PGRST116":
+        hint = "Row not found or multiple rows returned"
+    elif code == "PGRST204":
+        hint = "Unknown column in schema cache"
+    else:
+        hint = "PostgREST error"
+
+    code_tag = f" [{code}]" if code else ""
+    snippet = (msg or resp_text or "")[:240]
+    return f"HTTP {status_code}{code_tag} ({hint}): {snippet}"
+
+
 def _coerce_value_for_prop(val: Any, prop: dict[str, Any] | None) -> tuple[bool, Any]:
     """Coerce ``val`` to match a PostgREST OpenAPI property schema when known."""
     if val is None:
@@ -639,6 +669,7 @@ class StudioStorage:
                 return cached[1].get(table)
 
         tables_map: dict[str, dict[str, dict[str, Any]]] = {}
+        ttl = 15.0
         try:
             import httpx
 
@@ -656,11 +687,17 @@ class StudioStorage:
                                     props = tbl_def.get("properties")
                                     if isinstance(props, dict):
                                         tables_map[str(tbl_name)] = props
+                        ttl = _SCHEMA_TTL_SEC
+                else:
+                    logger.debug(
+                        "PostgREST OpenAPI introspection returned %s",
+                        _classify_rest_error(resp.status_code, resp.text),
+                    )
         except Exception as exc:
             logger.debug("PostgREST OpenAPI introspection skipped: %s", exc)
 
         with _CACHE_LOCK:
-            _SCHEMA_CACHE[self.supabase_url] = (now + _SCHEMA_TTL_SEC, tables_map)
+            _SCHEMA_CACHE[self.supabase_url] = (now + ttl, tables_map)
         return tables_map.get(table)
 
     def _get_missing_cols(self, table: str) -> set[str]:
@@ -742,9 +779,11 @@ class StudioStorage:
             with httpx.Client(timeout=20.0) as client:
                 resp = client.get(url, headers=headers, params=params or {})
                 if 200 <= resp.status_code < 300:
+                    if not resp.content or not resp.content.strip():
+                        return []
                     data = resp.json()
                     return data if isinstance(data, list) else []
-                self.last_rest_error = f"HTTP {resp.status_code}: {resp.text[:300]}"
+                self.last_rest_error = _classify_rest_error(resp.status_code, resp.text)
                 logger.warning("PostgREST SELECT %s failed: %s", table, self.last_rest_error)
         except Exception as exc:
             self.last_rest_error = str(exc)
@@ -777,6 +816,8 @@ class StudioStorage:
                         return None
                     resp = client.post(url, headers=headers, json=payload)
                     if 200 <= resp.status_code < 300:
+                        if resp.status_code == 204 or not resp.content or not resp.content.strip():
+                            return payload
                         data = resp.json()
                         if isinstance(data, list) and data:
                             return data[0]
@@ -784,10 +825,10 @@ class StudioStorage:
                             return data
                         return payload
                     missing_col = _extract_missing_column(resp.text)
-                    if resp.status_code == 400 and missing_col:
+                    if resp.status_code in (400, 404) and missing_col:
                         self._record_missing_col(table, missing_col)
                         continue
-                    self.last_rest_error = f"HTTP {resp.status_code}: {resp.text[:300]}"
+                    self.last_rest_error = _classify_rest_error(resp.status_code, resp.text)
                     logger.warning("PostgREST INSERT %s failed: %s", table, self.last_rest_error)
                     return None
         except Exception as exc:
@@ -822,6 +863,8 @@ class StudioStorage:
                         return []
                     resp = client.patch(url, headers=headers, params=match_params, json=payload)
                     if 200 <= resp.status_code < 300:
+                        if resp.status_code == 204 or not resp.content or not resp.content.strip():
+                            return [payload]
                         data = resp.json()
                         if isinstance(data, list):
                             return data
@@ -829,10 +872,10 @@ class StudioStorage:
                             return [data]
                         return [payload]
                     missing_col = _extract_missing_column(resp.text)
-                    if resp.status_code == 400 and missing_col:
+                    if resp.status_code in (400, 404) and missing_col:
                         self._record_missing_col(table, missing_col)
                         continue
-                    self.last_rest_error = f"HTTP {resp.status_code}: {resp.text[:300]}"
+                    self.last_rest_error = _classify_rest_error(resp.status_code, resp.text)
                     logger.warning("PostgREST UPDATE %s failed: %s", table, self.last_rest_error)
                     return None
         except Exception as exc:
@@ -860,7 +903,7 @@ class StudioStorage:
                 resp = client.delete(url, headers=headers, params=match_params)
                 if 200 <= resp.status_code < 300:
                     return True
-                self.last_rest_error = f"HTTP {resp.status_code}: {resp.text[:300]}"
+                self.last_rest_error = _classify_rest_error(resp.status_code, resp.text)
                 logger.warning("PostgREST DELETE %s failed: %s", table, self.last_rest_error)
         except Exception as exc:
             self.last_rest_error = str(exc)
@@ -1061,6 +1104,29 @@ class StudioStorage:
                     return self._normalize_payment_row(rows[0]), rows[0]
 
         return None
+
+    def find_payment_request_by_utr(self, utr: str) -> dict[str, Any] | None:
+        """Look up an existing payment submission in ``payment_requests`` by 12-digit UTR."""
+        if not self.configured or not utr:
+            return None
+        cleaned = utr.strip()
+        cols = self._introspect_table_columns("payment_requests")
+        utr_col = self._resolve_column_name(
+            "payment_requests",
+            ("utr", "utr_number", "utr_id", "transaction_id", "upi_ref"),
+            cols=cols,
+        )
+        if not utr_col:
+            return None
+        rows = self._rest_select("payment_requests", params={utr_col: f"eq.{cleaned}", "limit": "5"})
+        if not rows:
+            return None
+        normalized = [self._normalize_payment_row(r) for r in rows]
+        active_dup = next(
+            (r for r in normalized if r.get("status") in ("pending", "approved")),
+            None,
+        )
+        return active_dup or normalized[0]
 
     def update_payment_request(
         self,

@@ -503,7 +503,18 @@
               </div>
             </div>
 
-            <div id="errorBanner" class="error-banner hidden" role="alert"></div>
+            <div id="errorBanner" class="error-banner hidden" role="alert">
+              <div class="error-banner-body">
+                <span id="errorBannerText" class="error-banner-text"></span>
+                <button id="errorBannerByokBtn" type="button" class="mini-btn error-banner-action hidden">API Keys (BYOK)</button>
+              </div>
+              <button id="dismissErrorBannerBtn" class="icon-btn sm" type="button" aria-label="Dismiss error message" title="Dismiss">
+                <svg viewBox="0 0 24 24" width="14" height="14" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round">
+                  <line x1="18" y1="6" x2="6" y2="18" />
+                  <line x1="6" y1="6" x2="18" y2="18" />
+                </svg>
+              </button>
+            </div>
 
             <!-- Mode Switcher, Dual AI Brain Selector & Touchstone Quick Actions -->
             <div class="prompt-controls-row">
@@ -543,12 +554,12 @@
                 </svg>
               </button>
 
-              <input
+              <textarea
                 id="promptInput"
-                type="text"
+                rows="1"
                 placeholder="Ask any RF concept, attach .s1p/.s2p/.s4p, or switch to Pro Skills..."
                 aria-label="Ask any RF, antenna, or telecom concept"
-              >
+              ></textarea>
               <button id="sendBtn" class="send-btn" type="submit" aria-label="Send message" title="Send (Enter)">
                 <svg viewBox="0 0 24 24" width="18" height="18" fill="none" stroke="currentColor" stroke-width="2.3" stroke-linecap="round" stroke-linejoin="round">
                   <line x1="12" y1="19" x2="12" y2="5" />

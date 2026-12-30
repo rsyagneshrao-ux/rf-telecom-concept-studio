@@ -93,7 +93,7 @@ def _detect_geometry(query: str, params: Optional[Dict[str, Any]] = None) -> str
     q = query.lower()
     if any(k in q for k in ("waveguide", "wr-90", "wr90", "wr-75", "wr-62", "wr-42", "wr-28", "wr-112", "te10", "te_10")):
         return "waveguide"
-    if any(k in q for k in ("mimo", "dgs", "defected ground", "dumbbell", "2-element", "2x1", "dual-port", "isolation", "decoupl", "n78")):
+    if any(k in q for k in ("mimo", "dgs", "defected ground", "dumbbell", "2-element", "2x1", "dual-port", "isolation", "decoupl", "n78", "array")):
         return "mimo"
     return "patch"
 
@@ -118,12 +118,16 @@ def _detect_frequency_ghz(query: str, geometry: str, params: Optional[Dict[str, 
     # Explicit GHz mention
     m_ghz = re.search(r"(\d+(?:\.\d+)?)\s*ghz\b", query, flags=re.IGNORECASE)
     if m_ghz:
-        return float(m_ghz.group(1))
+        val = float(m_ghz.group(1))
+        if val > 0.0:
+            return val
 
     # Explicit MHz mention
     m_mhz = re.search(r"(\d+(?:\.\d+)?)\s*mhz\b", query, flags=re.IGNORECASE)
     if m_mhz:
-        return round(float(m_mhz.group(1)) / 1000.0, 4)
+        val = float(m_mhz.group(1))
+        if val > 0.0:
+            return round(val / 1000.0, 4)
 
     q = query.lower()
     wr = _detect_standard_wr(query)
@@ -202,6 +206,8 @@ def _detect_substrate(query: str, freq_ghz: float, params: Optional[Dict[str, An
                 h_mm = float(params[hkey])
                 break
 
+    er = max(1.05, er)
+    h_mm = max(0.05, h_mm)
     resolved = SubstrateSpec(
         name=spec.name,
         aedt_material=spec.aedt_material,
@@ -263,15 +269,18 @@ def _synthesize_patch_dimensions(freq_ghz: float, er: float, h_mm: float, z0: fl
     inset_y_mm = max(0.12 * l_mm, min(0.42 * l_mm, inset_y_mm))
 
     feed_w_mm = _synthesize_microstrip_50ohm_width_mm(er, h_mm, z0=z0)
-    inset_gap_mm = max(0.4, round(0.45 * feed_w_mm, 3))
-    feed_l_mm = max(6.0, round(0.22 * (lambda0_mm / math.sqrt(eps_eff)), 3))
+    inset_gap_mm = max(0.25, round(0.45 * feed_w_mm, 3))
+    feed_l_mm = max(2.0, round(0.22 * (lambda0_mm / math.sqrt(eps_eff)), 3))
 
     # Ground plane / substrate size (at least 6h margin around patch)
     sub_w_mm = max(w_mm + 12.0 * h_mm, 1.65 * w_mm)
     sub_l_mm = max(l_mm + feed_l_mm + 8.0 * h_mm, 1.75 * l_mm)
 
-    # Airbox padding >= lambda0 / 4 (add 10% safety margin for lower sweep edge)
-    air_pad_mm = max(10.0, (lambda0_mm / 4.0) * 1.1)
+    # Airbox padding >= lambda_max / 4 at the lowest sweep frequency (0.8 * f0)
+    sweep_start_ghz = round(max(0.1, freq_ghz * 0.8), 3)
+    sweep_stop_ghz = round(freq_ghz * 1.2, 3)
+    lambda_max_mm = (C0_M_S / (sweep_start_ghz * 1e9)) * 1000.0
+    air_pad_mm = max(10.0, (lambda_max_mm / 4.0) * 1.05)
 
     return {
         "f0_ghz": round(freq_ghz, 4),
@@ -289,8 +298,8 @@ def _synthesize_patch_dimensions(freq_ghz: float, er: float, h_mm: float, z0: fl
         "sub_l_mm": round(sub_l_mm, 3),
         "sub_h_mm": round(h_mm, 4),
         "air_pad_mm": round(air_pad_mm, 3),
-        "sweep_start_ghz": round(max(0.1, freq_ghz * 0.8), 3),
-        "sweep_stop_ghz": round(freq_ghz * 1.2, 3),
+        "sweep_start_ghz": sweep_start_ghz,
+        "sweep_stop_ghz": sweep_stop_ghz,
     }
 
 
@@ -301,14 +310,14 @@ def _synthesize_mimo_dimensions(freq_ghz: float, er: float, h_mm: float, z0: flo
     lambda_g_mm = lambda0_mm / math.sqrt(base["eps_eff"])
 
     # Element center-to-center spacing ~ 0.5 * lambda0 (ensure clear edge-to-edge gap for DGS)
-    min_spacing = base["patch_w_mm"] + max(8.0, 0.18 * lambda0_mm)
+    min_spacing = base["patch_w_mm"] + max(0.8, 0.18 * lambda0_mm)
     elem_spacing_mm = max(0.5 * lambda0_mm, min_spacing)
     edge_gap_mm = elem_spacing_mm - base["patch_w_mm"]
 
     # Defected Ground Structure (DGS) dumbbell slot centered between elements
-    dgs_head_mm = max(2.5, min(edge_gap_mm * 0.55, 0.14 * lambda_g_mm))
-    dgs_neck_w_mm = max(0.5, round(0.18 * dgs_head_mm, 3))
-    dgs_neck_l_mm = max(4.0, min(base["patch_l_mm"] * 0.65, 0.35 * lambda_g_mm))
+    dgs_head_mm = max(0.6, min(edge_gap_mm * 0.55, 0.14 * lambda_g_mm))
+    dgs_neck_w_mm = max(0.2, round(0.18 * dgs_head_mm, 3))
+    dgs_neck_l_mm = max(0.8, min(base["patch_l_mm"] * 0.65, 0.35 * lambda_g_mm))
 
     sub_w_mm = elem_spacing_mm + base["patch_w_mm"] + 12.0 * h_mm
     sub_l_mm = base["sub_l_mm"]
@@ -392,7 +401,10 @@ import math
 import random
 from typing import Dict, List, Tuple
 
-from ansys.aedt.core import Hfss
+try:
+    from ansys.aedt.core import Hfss
+except ImportError:  # Fallback for legacy PyAEDT (<0.10) installations
+    from pyaedt import Hfss  # type: ignore[no-redef]
 
 
 def build_patch_hfss(
@@ -624,8 +636,13 @@ def run_pso_optimization(
 
 
 if __name__ == "__main__":
-    app = build_patch_hfss(non_graphical=False)
-    print("HFSS patch project created. Run `app.analyze_setup('Setup_DrivenModal')` or `run_pso_optimization(app)`.")
+    app = None
+    try:
+        app = build_patch_hfss(non_graphical=False)
+        print("HFSS patch project created. Run `app.analyze_setup('Setup_DrivenModal')` or `run_pso_optimization(app)`.")
+    finally:
+        if app is not None:
+            app.release_desktop(close_projects=True, close_desktop=True)
 '''
 
 
@@ -645,7 +662,10 @@ import math
 import random
 from typing import Dict, List, Tuple
 
-from ansys.aedt.core import Hfss
+try:
+    from ansys.aedt.core import Hfss
+except ImportError:  # Fallback for legacy PyAEDT (<0.10) installations
+    from pyaedt import Hfss  # type: ignore[no-redef]
 
 
 def build_mimo_dgs_hfss(
@@ -914,8 +934,13 @@ def run_pso_optimization(
 
 
 if __name__ == "__main__":
-    app = build_mimo_dgs_hfss(non_graphical=False)
-    print("HFSS 2-element MIMO + DGS project created. Ready for solve or PSO optimization.")
+    app = None
+    try:
+        app = build_mimo_dgs_hfss(non_graphical=False)
+        print("HFSS 2-element MIMO + DGS project created. Ready for solve or PSO optimization.")
+    finally:
+        if app is not None:
+            app.release_desktop(close_projects=True, close_desktop=True)
 '''
 
 
@@ -935,7 +960,10 @@ import math
 import random
 from typing import Dict, List, Tuple
 
-from ansys.aedt.core import Hfss
+try:
+    from ansys.aedt.core import Hfss
+except ImportError:  # Fallback for legacy PyAEDT (<0.10) installations
+    from pyaedt import Hfss  # type: ignore[no-redef]
 
 
 def build_waveguide_hfss(
@@ -1119,8 +1147,13 @@ def run_pso_optimization(
 
 
 if __name__ == "__main__":
-    app = build_waveguide_hfss(non_graphical=False)
-    print("HFSS rectangular waveguide project created. Ready for TE10 analysis.")
+    app = None
+    try:
+        app = build_waveguide_hfss(non_graphical=False)
+        print("HFSS rectangular waveguide project created. Ready for TE10 analysis.")
+    finally:
+        if app is not None:
+            app.release_desktop(close_projects=True, close_desktop=True)
 '''
 
 
@@ -1158,6 +1191,8 @@ class HFSSPyAEDTSkill(BaseRFSkill):
         ("wr90", 2.5),
         ("waveguide", 2.0),
         ("inset feed", 2.0),
+        ("mmwave", 2.5),
+        ("array", 2.0),
         ("3d em", 2.0),
         ("python", 1.5),
         ("simulate", 1.5),
@@ -1180,7 +1215,7 @@ class HFSSPyAEDTSkill(BaseRFSkill):
         geometry = _detect_geometry(query, params=params)
         freq_ghz = _detect_frequency_ghz(query, geometry, params=params)
         sub, h_mm = _detect_substrate(query, freq_ghz, params=params)
-        z0 = float((params or {}).get("z0_ohm", 50.0))
+        z0 = max(1.0, float((params or {}).get("z0_ohm", 50.0)))
 
         freq_tag = f"{freq_ghz:.2f}".rstrip("0").rstrip(".").replace(".", "p")
 
@@ -1215,11 +1250,11 @@ class HFSSPyAEDTSkill(BaseRFSkill):
             )
             parameters: Dict[str, Any] = {"geometry": geometry, **dims}
             checklist = [
-                f"Verify operating frequency ({dims['f0_ghz']} GHz) lies strictly between fc10 ({dims['fc10_ghz']} GHz) and fc20 ({dims['fc20_ghz']} GHz).",
-                "Inspect WavePort1 and WavePort2 2D port field displays to confirm clean TE10 E-field polarization along +Z.",
-                "Confirm adaptive mesh convergence reaches MaxDeltaS <= 0.01 with at least 2 consecutive converged passes.",
-                "Verify de-embedding distance (5 mm) removes port discontinuity phase offset when comparing against analytic beta*L.",
-                "Run `run_pso_optimization(app)` only after verifying the baseline single-pass solve finishes cleanly.",
+                f"Step 1 — AEDT License & Version Check: Confirm `ansys-aedt-core` (or `pyaedt` fallback) connects cleanly to AEDT (`ANSYSLMD_LICENSE_FILE`) and that `{dims['f0_ghz']} GHz` sits strictly inside the unimodal TE10 window (`fc10={dims['fc10_ghz']} GHz < f0 < fc20={dims['fc20_ghz']} GHz`).",
+                "Step 2 — Wave Port & De-Embedding: Inspect `WavePort1` and `WavePort2` 2D port field displays to confirm +Z TE10 polarization and verify `deembed_dist` removes phase offset.",
+                "Step 3 — Adaptive Mesh Delta-S Convergence: Run `Setup_DrivenModal` and verify `MaxDeltaS <= 0.01` across at least 2 consecutive converged passes before trusting `TE10_BandSweep`.",
+                "Step 4 — Passivity & Causality Audit: Confirm `|S11| <= 0 dB` and `|S11|^2 + |S21|^2 <= 1.0` across the entire interpolating sweep.",
+                "Step 5 — Error Recovery (if `|S11| > 0 dB` or non-convergence): Tighten `MaxDeltaS` to `0.005`, increase `MaximumPasses` to `20`, switch sweep to Discrete around sharp resonances, and ensure `release_desktop()` runs in `finally`.",
             ]
         elif geometry == "mimo":
             dims = _synthesize_mimo_dimensions(freq_ghz, sub.er, h_mm, z0=z0)
@@ -1253,11 +1288,11 @@ class HFSSPyAEDTSkill(BaseRFSkill):
             )
             parameters = {"geometry": geometry, "substrate": sub.name, "er": sub.er, "tan_d": sub.tan_d, **dims}
             checklist = [
-                "Verify DGS dumbbell slot boolean subtraction cleanly cuts through GroundPlane without overlapping either feedline.",
-                f"Confirm radiation airbox padding ({dims['air_pad_mm']} mm) stays >= lambda/4 at the lowest sweep frequency ({dims['sweep_start_ghz']} GHz).",
-                "Check DrivenModal convergence (MaxDeltaS <= 0.01) on both S11 and S21 before trusting isolation nulls.",
-                "Evaluate Envelope Correlation Coefficient (ECC) from 3D far-field patterns (target ECC < 0.05) alongside |S21| < -20 dB.",
-                "Use `run_pso_optimization(app)` to co-tune `patch_l`, `dgs_head`, and `dgs_neck_l` for simultaneous match and decoupling.",
+                "Step 1 — AEDT License & Substrate Check: Verify `ansys-aedt-core` license connectivity and confirm `RFStudio_MIMO_Substrate` (`er`, `tan_d`) and DGS boolean ground cut execute without coplanar overlap.",
+                "Step 2 — Lumped Port & De-Embedding: Confirm `Port1` and `Port2` sheets bridge `GroundPlane` (`z=0`) to each 50-ohm feedline (`z=sub_h`) with +Z integration lines and `deembed=True`.",
+                f"Step 3 — Open-Region Radiation Airbox: Verify `air_pad = {dims['air_pad_mm']} mm` maintains >= lambda_max/4 clearance at `{dims['sweep_start_ghz']} GHz` on all 6 faces.",
+                "Step 4 — Adaptive Mesh & Passivity/Causality Check: Verify DrivenModal reaches `MaxDeltaS <= 0.01` with >= 2 consecutive converged passes and check `|S11|^2 + |S21|^2 <= 1.0` + far-field `ECC < 0.05`.",
+                "Step 5 — Error Recovery (if `|S11| > 0 dB` or non-convergence): Inspect port sheets for air gaps or trace overlap, tighten `MaxDeltaS` to `0.005`, refine mesh on the DGS dumbbell neck, and ensure `release_desktop()` executes cleanly in `finally`.",
             ]
         else:
             dims = _synthesize_patch_dimensions(freq_ghz, sub.er, h_mm, z0=z0)
@@ -1291,11 +1326,11 @@ class HFSSPyAEDTSkill(BaseRFSkill):
             )
             parameters = {"geometry": geometry, "substrate": sub.name, "er": sub.er, "tan_d": sub.tan_d, **dims}
             checklist = [
-                f"Verify initial resonance near {dims['f0_ghz']} GHz; fine-tune `patch_l` (+/- 3%) to absorb inset-notch fringing capacitance.",
-                "Confirm Lumped Port `Port1` spans cleanly from GroundPlane (z=0) to FeedLine50Ohm (z=sub_h) with +Z integration line.",
-                f"Ensure radiation airbox padding ({dims['air_pad_mm']} mm) exceeds lambda/4 at {dims['sweep_start_ghz']} GHz.",
-                "Check adaptive mesh convergence reaches MaxDeltaS <= 0.01 across at least 2 consecutive passes.",
-                "Use `run_pso_optimization(app)` to automatically drive `patch_l` and `inset_y` to |S11| < -20 dB.",
+                f"Step 1 — AEDT License & Material Check: Confirm `ansys-aedt-core` license checkout and verify `RFStudio_Substrate` (`er={sub.er}`, `tan_d={sub.tan_d}`, `h={dims['sub_h_mm']} mm`) is assigned to `Substrate`.",
+                "Step 2 — Lumped Port & De-Embedding: Confirm `Port1_Sheet` strictly bridges `GroundPlane` (`z=0`) to `FeedLine50Ohm` (`z=sub_h`) with +Z integration line, 50-ohm renormalization, and `deembed=True`.",
+                f"Step 3 — Radiation Airbox Margin: Verify `air_pad = {dims['air_pad_mm']} mm` is >= lambda_max/4 at `{dims['sweep_start_ghz']} GHz` on all 6 faces.",
+                f"Step 4 — Adaptive Mesh & Passivity/Causality Check: Confirm DrivenModal `MaxDeltaS <= 0.01` (>= 2 converged passes), `|S11| <= 0 dB` across `BroadbandSweep`, and resonance near `{dims['f0_ghz']} GHz`.",
+                "Step 5 — Error Recovery (if `|S11| > 0 dB` or non-convergence): Check `Port1_Sheet` for coplanar shorting or missing ground contact, lower `MaxDeltaS` to `0.005`, run `run_pso_optimization(app)` to tune `patch_l`/`inset_y`, and release desktop in `finally`.",
             ]
 
         # Mandatory AST validation before returning generated script

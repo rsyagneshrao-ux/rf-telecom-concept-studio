@@ -18,6 +18,8 @@ Supports Bring-Your-Own-Key (BYOK) overrides and `.env` loading via ``python-dot
 
 from __future__ import annotations
 
+import importlib
+import math
 import os
 import re
 from pathlib import Path
@@ -26,6 +28,16 @@ from typing import Any
 PROJECT_ROOT = Path(__file__).resolve().parent.parent
 ENV_PATH = PROJECT_ROOT / ".env"
 ENV_EXAMPLE_PATH = PROJECT_ROOT / ".env.example"
+
+try:
+    _concept_bank = importlib.import_module("01_explainer.concept_bank")
+except Exception:
+    import concept_bank as _concept_bank  # type: ignore[no-redef]
+
+try:
+    _schema_utils = importlib.import_module("00_spec.schema_utils")
+except Exception:
+    _schema_utils = None  # type: ignore[assignment]
 
 DEFAULT_GEMINI_MODEL = "gemini-2.5-pro"
 FALLBACK_GEMINI_MODEL = "gemini-2.5-flash"
@@ -71,33 +83,43 @@ Teaching philosophy & technical rigor:
 """
 
 # Export intent regexes — tuned to trigger only on explicit artifact/file requests
+# (avoids false positives on technical RF terms like "Gaussian PDF" or "pulse video bandwidth")
 _EXPORT_PATTERNS: tuple[tuple[str, re.Pattern[str]], ...] = (
     (
         "pdf",
-        re.compile(r"\b(?:pdf|study\s+guide\s+pdf)\b", re.IGNORECASE),
+        re.compile(
+            r"\b(?:export|save|build|make|create|generate|download|render|convert|produce|prepare|output|give(?:\s+me)?|send(?:\s+me)?)\s+"
+            r"(?:a\s+|an\s+|the\s+|this\s+|it\s+|my\s+)?(?:[\w-]+\s+){0,3}?(?:to\s+|as\s+|into\s+)?pdf\b"
+            r"|\b(?:study\s+guide\s+pdf|pdf\s+(?:study\s+guide|guide|report|export|file|document|summary|notes?|bundle|download))\b"
+            r"|\b(?:in|as|to|into)\s+(?:a\s+)?pdf(?:\s+format|\s+file)?\b"
+            r"|\.pdf\b"
+            r"|^\s*(?:please\s+)?pdf(?:\s+please)?\s*[.!?]?\s*$",
+            re.IGNORECASE,
+        ),
     ),
     (
         "docx",
         re.compile(
             r"\b(?:docx|word\s+doc(?:ument)?|word\s+file|microsoft\s+word)\b"
-            r"|\b(?:export|save|build|make|create|generate|convert)\s+"
-            r"(?:a\s+|an\s+|this\s+|it\s+|the\s+)?(?:to\s+|as\s+)?word\b",
+            r"|\b(?:export|save|build|make|create|generate|convert|download)\s+"
+            r"(?:a\s+|an\s+|this\s+|it\s+|the\s+)?(?:to\s+|as\s+)?word\b"
+            r"|\.docx\b",
             re.IGNORECASE,
         ),
     ),
     (
         "video",
         re.compile(
-            r"\b(?:mp4|webm|60\s*fps\s*(?:video|clip|animation))\b"
+            r"\b(?:mp4|webm|60\s*fps\s*(?:video|clip|animation|mp4))\b"
             r"|\b(?:export|save|build|make|create|generate|render|download)\s+"
-            r"(?:a\s+|an\s+|this\s+|it\s+|the\s+|60\s*fps\s+)?(?:to\s+|as\s+)?video\b"
+            r"(?:(?:a|an|this|it|the)\s+)?(?:60\s*fps\s+)?(?:to\s+|as\s+)?video\b"
             r"|\bvideo\s+(?:export|file|clip|download)\b",
             re.IGNORECASE,
         ),
     ),
     (
         "gif",
-        re.compile(r"\b(?:gif|animated\s+gif)\b", re.IGNORECASE),
+        re.compile(r"\b(?:gif|animated\s+gif)\b|\.gif\b", re.IGNORECASE),
     ),
     (
         "csv",
@@ -106,6 +128,26 @@ _EXPORT_PATTERNS: tuple[tuple[str, re.Pattern[str]], ...] = (
             re.IGNORECASE,
         ),
     ),
+)
+
+_TOUCHSTONE_INTENT_RE = re.compile(
+    r"\.(?:s1p|s2p|s3p|s4p|snp)\b"
+    r"|\btouchstone\b"
+    r"|\bs-?parameter\s+file\b"
+    r"|\b(?:parse|analyze|inspect|load|import)\s+(?:the\s+|my\s+|a\s+)?(?:s1p|s2p|s3p|s4p|snp)\b",
+    re.IGNORECASE,
+)
+
+_PYAEDT_HFSS_INTENT_RE = re.compile(
+    r"\b(?:pyaedt|hfss|aedt|ansys|optimetrics|max\s*delta\s*s|lumped\s*port|wave\s*port"
+    r"|radiation\s*(?:box|boundary)|air\s*box|floquet|eigenmode|de-?embed(?:ding)?)\b",
+    re.IGNORECASE,
+)
+
+_DEEP_RESEARCH_CUE_RE = re.compile(
+    r"\b(?:design|derive|derivation|calculate|compute|link\s+budget|odd/even|odd-even|odd\s+and\s+even"
+    r"|analysis|compare|trade-?off|suppress|metamaterial|ebg|why|how\s+do)\b",
+    re.IGNORECASE,
 )
 
 _EXPORT_STOPWORDS = frozenset(
@@ -372,6 +414,59 @@ def is_export_only_request(message: str, formats: list[str]) -> bool:
     return len(remaining) <= 2
 
 
+def analyze_prompt_intent(message: str) -> dict[str, Any]:
+    """Classify user prompt intent, explicit exports, mode, and extracted RF parameters.
+
+    Distinguishes:
+    - ``"artifact_export"``: explicit artifact requests (with ``export_only`` flag for pure vs mixed asks)
+    - ``"touchstone_analysis"``: ``.s1p`` / ``.s2p`` / ``.s4p`` Touchstone analysis requests
+    - ``"pyaedt_hfss"``: PyAEDT / Ansys HFSS automation and port/mesh debugging requests
+    - ``"concept_teaching"``: RF/telecom concept teaching (chat + 60 fps canvas, no auto-PDF)
+    """
+    text = (message or "").strip()
+    requested_exports = detect_requested_exports(text)
+    export_only = is_export_only_request(text, requested_exports)
+    parsed = _concept_bank.extract_rf_query_params(text)
+
+    is_touchstone = bool(_TOUCHSTONE_INTENT_RE.search(text))
+    is_hfss = bool(_PYAEDT_HFSS_INTENT_RE.search(text))
+    is_deep_cue = bool(_DEEP_RESEARCH_CUE_RE.search(text))
+
+    if requested_exports:
+        intent = "artifact_export"
+        if export_only:
+            suggested_mode = "fast"
+            confidence = 0.96
+        elif is_hfss or is_touchstone:
+            suggested_mode = "pro_skills"
+            confidence = 0.90
+        else:
+            suggested_mode = "deep_research" if is_deep_cue else "fast"
+            confidence = 0.90
+    elif is_touchstone:
+        intent = "touchstone_analysis"
+        suggested_mode = "pro_skills"
+        confidence = 0.93
+    elif is_hfss:
+        intent = "pyaedt_hfss"
+        suggested_mode = "pro_skills"
+        confidence = 0.92
+    else:
+        intent = "concept_teaching"
+        suggested_mode = "deep_research" if is_deep_cue else "fast"
+        confidence = 0.88 if text else 0.50
+
+    return {
+        "intent": intent,
+        "requested_exports": requested_exports,
+        "export_only": export_only,
+        "suggested_mode": suggested_mode,
+        "detected_frequency_ghz": parsed.get("frequency_ghz"),
+        "detected_substrate": parsed.get("substrate_name"),
+        "confidence": confidence,
+    }
+
+
 def _build_concept_context_brief(concept: dict[str, Any] | None) -> str:
     """Create a compact grounded summary of the active RF concept for prompts."""
     if not concept:
@@ -487,7 +582,10 @@ def _extract_thoughts_and_answer(response: Any) -> tuple[str, str]:
                 answer_chunks.append(text)
 
     if not answer_chunks:
-        fallback_text = getattr(response, "text", None) or ""
+        try:
+            fallback_text = getattr(response, "text", None) or ""
+        except Exception:
+            fallback_text = ""
         if fallback_text:
             answer_chunks.append(fallback_text)
 
@@ -523,6 +621,132 @@ def _extract_grounding_citations(response: Any) -> list[dict[str, str]]:
     return citations
 
 
+_PROVIDER_LABELS: dict[str, str] = {
+    "gemini": "Gemini",
+    "openai": "OpenAI",
+    "groq": "Groq",
+    "openrouter": "OpenRouter",
+}
+
+
+class _ProviderCallError(RuntimeError):
+    """Structured provider failure carrying canonical error_code and user-facing message."""
+
+    def __init__(self, error_code: str, user_message: str) -> None:
+        super().__init__(user_message)
+        self.error_code = error_code
+        self.user_message = user_message
+
+
+def _extract_http_error_detail(resp: Any) -> str:
+    try:
+        payload = resp.json()
+        if isinstance(payload, dict):
+            err_obj = payload.get("error")
+            if isinstance(err_obj, dict) and err_obj.get("message"):
+                return str(err_obj["message"]).strip()
+            if payload.get("message"):
+                return str(payload["message"]).strip()
+    except Exception:
+        pass
+    try:
+        return (resp.text or "").strip()[:200]
+    except Exception:
+        return ""
+
+
+def _classify_provider_error(provider: str, exc: Exception) -> tuple[str, str]:
+    """Map SDK/HTTP exceptions into clean, actionable error codes and messages."""
+    if isinstance(exc, _ProviderCallError):
+        return exc.error_code, exc.user_message
+
+    label = _PROVIDER_LABELS.get(provider, provider.title())
+    status_code = getattr(exc, "status_code", None) or getattr(exc, "code", None)
+    resp_obj = getattr(exc, "response", None)
+    if resp_obj is not None and getattr(resp_obj, "status_code", None) is not None:
+        status_code = resp_obj.status_code
+
+    detail = _extract_http_error_detail(resp_obj) if resp_obj is not None else ""
+    raw_msg = f"{exc} {detail}".strip()
+    lower = raw_msg.lower()
+
+    if (
+        status_code in (401, 403)
+        or any(
+            tok in lower
+            for tok in (
+                "api_key_invalid",
+                "api key not valid",
+                "invalid_api_key",
+                "incorrect api key",
+                "invalid api key",
+                "unauthorized",
+                "unauthenticated",
+                "permission_denied",
+                "authentication",
+            )
+        )
+    ):
+        return (
+            "invalid_key",
+            f"Invalid API key for {label}. Check your key in .env or open API Keys (BYOK) to update it.",
+        )
+
+    if (
+        status_code == 429
+        or any(
+            tok in lower
+            for tok in (
+                "resource_exhausted",
+                "rate_limit",
+                "rate limit",
+                "too many requests",
+                "quota",
+                "insufficient_quota",
+            )
+        )
+    ):
+        return (
+            "rate_limited",
+            f"Rate limit or quota reached for {label}. Wait briefly, switch model/provider, or enter another key in API Keys (BYOK).",
+        )
+
+    is_net_exc = isinstance(exc, (TimeoutError, ConnectionError))
+    try:
+        import httpx
+
+        if isinstance(exc, (httpx.TimeoutException, httpx.RequestError)):
+            is_net_exc = True
+    except Exception:
+        pass
+
+    if is_net_exc or any(
+        tok in lower
+        for tok in (
+            "timeout",
+            "timed out",
+            "connection",
+            "unreachable",
+            "name or service not known",
+            "getaddrinfo",
+            "dns",
+            "nodename",
+        )
+    ):
+        return (
+            "network_error",
+            f"Network or timeout error while contacting {label}. Check connectivity and try again.",
+        )
+
+    concise = detail or str(exc).strip() or "Unexpected provider response."
+    if len(concise) > 220:
+        concise = concise[:217] + "..."
+    return (
+        "provider_error",
+        f"Provider error from {label}: {concise}",
+    )
+
+
 def _call_gemini(
     api_key: str,
     *,
@@ -547,7 +771,7 @@ def _call_gemini(
     contents: list[Any] = []
     for turn in list(history or [])[-12:]:
         role = "user" if turn.get("role") == "user" else "model"
-        txt = (turn.get("text") or "").strip()
+        txt = (turn.get("text") or turn.get("content") or "").strip()
         if txt:
             contents.append(types.Content(role=role, parts=[types.Part.from_text(text=txt)]))
     contents.append(types.Content(role="user", parts=[types.Part.from_text(text=prompt)]))
@@ -578,6 +802,7 @@ def _call_gemini(
             )
         )
 
+        abort_provider = False
         for grounded_attempt, config in attempt_configs:
             try:
                 response = client.models.generate_content(
@@ -586,6 +811,11 @@ def _call_gemini(
                     config=config,
                 )
                 thinking_summary, answer_markdown = _extract_thoughts_and_answer(response)
+                if not answer_markdown.strip():
+                    raise _ProviderCallError(
+                        "provider_error",
+                        f"Provider error from Gemini: `{model_name}` returned an empty response.",
+                    )
                 citations = _extract_grounding_citations(response) if grounded_attempt else []
                 if not thinking_summary:
                     search_note = " with Google Search Grounding" if grounded_attempt else ""
@@ -600,12 +830,22 @@ def _call_gemini(
                     "answer_markdown": answer_markdown,
                     "citations": citations,
                     "error": None,
+                    "error_code": None,
                 }
             except Exception as exc:  # noqa: BLE001
                 last_exc = exc
+                err_code, _ = _classify_provider_error("gemini", exc)
+                if err_code == "invalid_key":
+                    abort_provider = True
+                    break
                 continue
+        if abort_provider:
+            break
 
-    raise RuntimeError(f"Gemini request failed: {last_exc}")
+    if last_exc is not None:
+        err_code, err_msg = _classify_provider_error("gemini", last_exc)
+        raise _ProviderCallError(err_code, err_msg) from last_exc
+    raise _ProviderCallError("provider_error", "Provider error from Gemini: request failed.")
 
 
 def _call_openai(
@@ -620,7 +860,7 @@ def _call_openai(
     import httpx
 
     resolved_model = (model or "").strip() or _resolve_model_for_provider("openai")
-    is_reasoning = resolved_model.lower().startswith(("o1", "o3"))
+    is_reasoning = resolved_model.lower().startswith(("o1", "o3", "o4"))
     system_role = "developer" if is_reasoning else "system"
 
     messages: list[dict[str, str]] = [
@@ -628,7 +868,7 @@ def _call_openai(
     ]
     for turn in list(history or [])[-12:]:
         role = "user" if turn.get("role") == "user" else "assistant"
-        txt = (turn.get("text") or "").strip()
+        txt = (turn.get("text") or turn.get("content") or "").strip()
         if txt:
             messages.append({"role": role, "content": txt})
     messages.append({"role": "user", "content": prompt})
@@ -652,14 +892,18 @@ def _call_openai(
             "max_tokens": 4096,
         }
 
-    with httpx.Client(timeout=60.0) as client:
-        resp = client.post(OPENAI_API_URL, headers=headers, json=payload)
-        resp.raise_for_status()
-        data = resp.json()
+    try:
+        with httpx.Client(timeout=60.0) as client:
+            resp = client.post(OPENAI_API_URL, headers=headers, json=payload)
+            resp.raise_for_status()
+            data = resp.json()
+    except Exception as exc:
+        err_code, err_msg = _classify_provider_error("openai", exc)
+        raise _ProviderCallError(err_code, err_msg) from exc
 
     choices = data.get("choices") or []
     if not choices:
-        raise RuntimeError("openai returned no choices.")
+        raise _ProviderCallError("provider_error", "Provider error from OpenAI: returned no choices.")
     msg_obj = choices[0].get("message") or {}
     raw_content = msg_obj.get("content")
     if isinstance(raw_content, list):
@@ -671,6 +915,12 @@ def _call_openai(
         content = "\n".join(text_parts).strip()
     else:
         content = str(raw_content or "").strip()
+
+    if not content:
+        raise _ProviderCallError(
+            "provider_error",
+            f"Provider error from OpenAI: `{resolved_model}` returned an empty response.",
+        )
 
     reasoning = str(
         msg_obj.get("reasoning")
@@ -697,6 +947,7 @@ def _call_openai(
         "answer_markdown": content,
         "citations": [],
         "error": None,
+        "error_code": None,
     }
 
 
@@ -719,7 +970,7 @@ def _call_openai_compatible(
     ]
     for turn in list(history or [])[-12:]:
         role = "user" if turn.get("role") == "user" else "assistant"
-        txt = (turn.get("text") or "").strip()
+        txt = (turn.get("text") or turn.get("content") or "").strip()
         if txt:
             messages.append({"role": role, "content": txt})
     messages.append({"role": "user", "content": prompt})
@@ -737,16 +988,25 @@ def _call_openai_compatible(
         "temperature": 0.35,
     }
 
-    with httpx.Client(timeout=45.0) as client:
-        resp = client.post(endpoint, headers=headers, json=payload)
-        resp.raise_for_status()
-        data = resp.json()
+    try:
+        with httpx.Client(timeout=45.0) as client:
+            resp = client.post(endpoint, headers=headers, json=payload)
+            resp.raise_for_status()
+            data = resp.json()
+    except Exception as exc:
+        err_code, err_msg = _classify_provider_error(provider, exc)
+        raise _ProviderCallError(err_code, err_msg) from exc
 
     choices = data.get("choices") or []
     if not choices:
-        raise RuntimeError(f"{provider} returned no choices.")
+        raise _ProviderCallError("provider_error", f"Provider error from {provider}: returned no choices.")
     msg_obj = choices[0].get("message") or {}
     content = (msg_obj.get("content") or "").strip()
+    if not content:
+        raise _ProviderCallError(
+            "provider_error",
+            f"Provider error from {provider}: `{model}` returned an empty response.",
+        )
     reasoning = (
         msg_obj.get("reasoning")
         or msg_obj.get("reasoning_content")
@@ -766,7 +1026,58 @@ def _call_openai_compatible(
         "answer_markdown": content,
         "citations": [],
         "error": None,
+        "error_code": None,
     }
+
+
+def _slugify_local(text: str) -> str:
+    if _schema_utils is not None and hasattr(_schema_utils, "slugify_topic"):
+        return str(_schema_utils.slugify_topic(text))
+    cleaned = re.sub(r"[^a-z0-9]+", "_", text.strip().lower()).strip("_")
+    return cleaned[:72] or "rf_concept"
+
+
+def _build_dynamic_query_addendum(query: str) -> str:
+    """Compute query-specific RF numbers when a follow-up introduces new parameters."""
+    parsed = _concept_bank.extract_rf_query_params(query)
+    subtopic = parsed.get("subtopic")
+    freq = parsed.get("frequency_ghz")
+    sub_name = parsed.get("substrate_name")
+    eps_r = parsed.get("eps_r")
+    dist_km = parsed.get("distance_km")
+    z0 = parsed.get("z0_ohm", 50.0)
+    lines: list[str] = []
+
+    if subtopic in ("inset_patch", "patch_general") and (freq or eps_r or sub_name):
+        f_val = freq or 2.45
+        e_val = eps_r or 3.48
+        h_val = parsed.get("substrate_h_mm") or (0.762 if e_val < 4.0 else 1.6)
+        p = _concept_bank.compute_patch_design(f_val, e_val, h_val, z0)
+        lines.append(
+            f"- **Computed Patch Geometry ({f_val:.2f} GHz, {sub_name or 'Dielectric'} ε_r = {e_val:.2f}, h = {h_val:.2f} mm):** "
+            f"$W = {p['w_mm']:.2f}\\,\\mathrm{{mm}}$, $\\varepsilon_{{\\mathrm{{eff}}}} = {p['eps_eff']:.3f}$, "
+            f"$L = {p['l_mm']:.2f}\\,\\mathrm{{mm}}$, edge $R_{{\\mathrm{{in}}}}(0) \\approx {p['r_in_edge_ohm']:.1f}\\,\\Omega$, "
+            f"inset depth $y_0 = {p['y0_mm']:.2f}\\,\\mathrm{{mm}}$, $50\\,\\Omega$ feed width $W_{{50}} = {p['w50_mm']:.2f}\\,\\mathrm{{mm}}$."
+        )
+    elif subtopic == "link_budget" or (freq and dist_km):
+        f_val = freq or 28.0
+        d_val = dist_km or 1.2
+        fspl = 20.0 * math.log10(max(1e-4, d_val)) + 20.0 * math.log10(max(0.01, f_val)) + 92.45
+        lam_mm = (2.99792458e8 / (f_val * 1e9)) * 1e3
+        lines.append(
+            f"- **Computed Friis FSPL ({f_val:.2f} GHz over {d_val:.2f} km):** "
+            f"$\\lambda_0 = {lam_mm:.2f}\\,\\mathrm{{mm}}$, $\\mathrm{{FSPL}} = {fspl:.2f}\\,\\mathrm{{dB}}$."
+        )
+    elif freq or eps_r:
+        f_val = freq or 2.4
+        e_val = eps_r or 2.2
+        lam_mm = (2.99792458e8 / (f_val * 1e9 * math.sqrt(e_val))) * 1e3
+        lines.append(
+            f"- **Computed Guided Wave Parameters ({f_val:.2f} GHz, {sub_name or 'Dielectric'} ε_r = {e_val:.2f}):** "
+            f"$\\lambda_g = {lam_mm:.2f}\\,\\mathrm{{mm}}$, $\\lambda_g/4 = {lam_mm/4.0:.2f}\\,\\mathrm{{mm}}$, "
+            f"$\\eta = {376.73 / math.sqrt(e_val):.1f}\\,\\Omega$."
+        )
+    return "\n".join(lines)
 
 
 def _offline_initial_response(
@@ -776,64 +1087,60 @@ def _offline_initial_response(
     concept: dict[str, Any] | None,
     extra_context: str,
 ) -> tuple[str, str]:
-    """Build a structured offline thinking trace and teacher-style answer without API keys."""
-    if not concept:
-        thinking = (
-            f"1. Parsed RF query in `{mode}` mode: {query!r}.\n"
-            "2. No live LLM provider key configured (`GEMINI_API_KEY`, `OPENAI_API_KEY`, `GROQ_API_KEY`, or `OPENROUTER_API_KEY`); "
-            "running in offline analytical synthesis mode.\n"
-            + (
-                "3. Incorporated supplied engineering context for targeted guidance."
-                if extra_context.strip()
-                else "3. Ready to load an offline RF preset or accept BYOK credentials."
-            )
-        )
-        extra_block = (
-            f"\n\n### Provided Engineering Context\n\n{extra_context.strip()}"
-            if extra_context.strip()
-            else ""
-        )
-        answer = (
-            f"### Offline RF Mentor (`{mode}`)\n\n"
-            f"You asked about **{query}**. Think of every RF structure as guiding coupled electric ($\\mathbf{{E}}$) "
-            "and magnetic ($\\mathbf{{H}}$) fields along a boundary whose impedance and wavelength set how much energy "
-            "radiates, propagates, or reflects.\n\n"
-            "- **Check the basics first**: relate physical dimensions $L$ to operating wavelength "
-            "$\\lambda = c / (f \\sqrt{{\\varepsilon_r}})$ in `GHz`/`MHz` and impedance $Z_0 = 50\\,\\Omega$.\n"
-            "- **Simulation & Lab check**: verify port de-embedding and radiation boundary spacing ($\\ge \\lambda/4$) "
-            "in Ansys HFSS, and perform full 2-port SOLT calibration on the VNA before interpreting $|S_{{11}}|$ in `dB`."
-            f"{extra_block}\n\n"
-            "---\n*Offline analytical reply. Add `GEMINI_API_KEY`, `OPENAI_API_KEY`, `GROQ_API_KEY`, or `OPENROUTER_API_KEY` in `.env` "
-            "or Settings (BYOK) for live AI deep reasoning.*"
-        )
-        return thinking, answer
+    """Build a structured offline thinking trace and input-specific analytical answer."""
+    synthesized = concept
+    if not synthesized:
+        synthesized = _concept_bank.build_concept_for_topic(query, _slugify_local(query))
 
-    sb = concept.get("motion_storyboard", {})
+    sb = synthesized.get("motion_storyboard", {})
     sliders = [
         f"{p['label']} ({p['symbol']})"
-        for p in concept.get("physical_parameters", [])
+        for p in synthesized.get("physical_parameters", [])
         if p.get("interactive_slider")
     ]
-    title = concept.get("topic_title", query)
+    title = synthesized.get("topic_title", query)
+    parsed = _concept_bank.extract_rf_query_params(query)
+    parsed_bits: list[str] = []
+    if parsed.get("frequency_ghz"):
+        parsed_bits.append(f"f={parsed['frequency_ghz']} GHz")
+    if parsed.get("substrate_name"):
+        parsed_bits.append(f"substrate={parsed['substrate_name']}")
+    if parsed.get("distance_km"):
+        parsed_bits.append(f"d={parsed['distance_km']} km")
+    parsed_note = f" ({', '.join(parsed_bits)})" if parsed_bits else ""
+
     thinking = (
-        f"1. Classified topic '{title}' (`{concept.get('domain_category', 'rf_systems_general')}`) "
-        f"under `{mode}` mode using physics engine `{sb.get('engine_type', 'generic_rf_wave')}`.\n"
-        f"2. Grounded explanation in {len(concept.get('equations', []))} canonical RF equations with strict "
-        f"SI/RF units (`GHz`, `MHz`, `dB`, `dBi`, `Ω`, `λ`).\n"
+        f"1. Classified topic '{title}' (`{synthesized.get('domain_category', 'rf_systems_general')}` / "
+        f"subtopic `{parsed.get('subtopic', 'general_rf')}`{parsed_note}) under `{mode}` mode.\n"
+        f"2. Grounded explanation in {len(synthesized.get('equations', []))} quantitative RF equations with strict "
+        f"SI/RF units (`GHz`, `MHz`, `dB`, `dBi`, `Ω`, `λ`) using physics engine `{sb.get('engine_type', 'generic_rf_wave')}`.\n"
         f"3. Connected live Motion Canvas sliders ({', '.join(sliders) or 'interactive parameters'}) "
         "without building heavy export files unless requested.\n"
-        "4. Running in offline fallback mode (add a Gemini, OpenAI, Groq, or OpenRouter key in `.env` or BYOK for live AI)."
+        "4. Running in offline analytical synthesis mode (add Gemini, OpenAI, Groq, or OpenRouter key in `.env` or BYOK for live AI)."
     )
 
-    intuition = concept.get("intuition", {})
-    equations = concept.get("equations", [])
-    lab = concept.get("hfss_lab_insights", {})
-    cues = concept.get("cue_cards", [])
+    intuition = synthesized.get("intuition", {})
+    equations = synthesized.get("equations", [])
+    lab = synthesized.get("hfss_lab_insights", {})
+    cues = synthesized.get("cue_cards", [])
+    summary_tbl = synthesized.get("summary_table", {})
 
     eq_lines = "\n\n".join(
-        f"**Step {eq['step_number']}: {eq['title']}**\n$$\n{eq['latex']}\n$$\n{eq['derivation_notes']}"
-        for eq in equations[:3]
+        f"**Step {eq['step_number']}: {eq['title']}**\n$$\n{eq['latex']}\n$$\n{eq['derivation_notes']}\n\n"
+        f"*Worked calculation:* {eq['typical_value_example']}"
+        for eq in equations[:4]
     )
+
+    table_block = ""
+    headers = summary_tbl.get("headers") or []
+    rows = summary_tbl.get("rows") or []
+    if headers and rows:
+        hdr_row = "| " + " | ".join(str(h) for h in headers) + " |"
+        sep_row = "| " + " | ".join(":---" for _ in headers) + " |"
+        body_rows = "\n".join("| " + " | ".join(str(c) for c in r) + " |" for r in rows[:5])
+        caption = summary_tbl.get("caption") or "Computed Engineering Summary"
+        table_block = f"### 3. {caption}\n\n{hdr_row}\n{sep_row}\n{body_rows}"
+
     hfss_tips = "\n".join(f"- {tip}" for tip in lab.get("ansys_hfss_setup", [])[:3])
     vna_tips = "\n".join(f"- {tip}" for tip in lab.get("hardware_vna_tips", [])[:2])
     cue_lines = "\n\n".join(
@@ -843,14 +1150,15 @@ def _offline_initial_response(
 
     answer_parts = [
         f"### 1. Physical Intuition — {title}\n\n{intuition.get('summary_30s', '')}",
-        f"### 2. Core RF Equations\n\n{eq_lines}" if eq_lines else "",
+        f"### 2. Core RF Equations & Quantitative Design\n\n{eq_lines}" if eq_lines else "",
+        table_block,
         (
-            f"### 3. Ansys HFSS & VNA Lab Insights\n\n"
+            f"### 4. Ansys HFSS & VNA Lab Insights\n\n"
             f"**HFSS Setup**\n{hfss_tips}\n\n**VNA / Hardware Tips**\n{vna_tips}"
             if (hfss_tips or vna_tips)
             else ""
         ),
-        f"### 4. Active-Recall Cue Check\n\n{cue_lines}" if cue_lines else "",
+        f"### 5. Active-Recall Cue Check\n\n{cue_lines}" if cue_lines else "",
     ]
     if extra_context.strip():
         answer_parts.append(f"### Additional Context\n\n{extra_context.strip()}")
@@ -867,7 +1175,16 @@ def _offline_followup_response(
     extra_context: str,
 ) -> tuple[str, str]:
     """Generate a helpful offline context-grounded RF follow-up reply from concept.json."""
+    dynamic_addendum = _build_dynamic_query_addendum(message)
     if not concept:
+        parsed = _concept_bank.extract_rf_query_params(message)
+        if parsed.get("frequency_ghz") or parsed.get("substrate_name") or parsed.get("subtopic") != "general_rf":
+            return _offline_initial_response(
+                message,
+                mode=mode,
+                concept=None,
+                extra_context=extra_context,
+            )
         thinking = (
             f"1. Received follow-up question in offline mode (`{mode}`; no API key configured).\n"
             "2. No active concept payload loaded; prompting user to select or generate an RF topic."
@@ -878,7 +1195,7 @@ def _offline_followup_response(
             else ""
         )
         answer = (
-            "I am currently running in **offline synthesis mode** because no Gemini, Groq, or OpenRouter "
+            "I am currently running in **offline synthesis mode** because no Gemini, OpenAI, Groq, or OpenRouter "
             "API key is configured.\n\n"
             "Select a concept from **Recent** or enter a new RF topic to explore its derivations and interactive motion Canvas, "
             "or add your API key in `.env` / **Settings (BYOK)** for free-form AI Q&A."
@@ -898,6 +1215,10 @@ def _offline_followup_response(
     steps: list[str] = [
         f"1. Grounded `{mode}` follow-up in active concept '{title}' (offline analytical synthesis).",
     ]
+
+    if dynamic_addendum:
+        steps.append("2a. Extracted quantitative RF parameters from follow-up prompt and computed updated metrics.")
+        matched_sections.append(f"### Quantitative RF Calculation from Your Query\n\n{dynamic_addendum}")
 
     if any(k in q_lower for k in ("hfss", "vna", "sim", "mesh", "port", "de-embed", "deembed", "lab", "hardware", "debug", "ibwave", "measure", "calibrat", "pyaedt")):
         steps.append("2. Detected simulation/hardware/lab intent — surfacing Ansys HFSS setup, VNA bench tips, and debugging checklist.")
@@ -996,6 +1317,7 @@ def route_chat(
 ) -> dict[str, Any]:
     """Route an RF chat request across Gemini, OpenAI ChatGPT, Groq, OpenRouter, or offline fallback."""
     normalized_mode = mode if mode in VALID_MODES else "fast"
+    intent_info = analyze_prompt_intent(message)
     keys = _resolve_provider_keys(byok_keys)
     status = get_provider_status(
         byok_keys=byok_keys,
@@ -1013,7 +1335,7 @@ def route_chat(
         extra_context=extra_context,
     )
 
-    failures: list[str] = []
+    failure_records: list[tuple[str, str]] = []
     for provider in provider_order:
         if not ready_providers.get(provider):
             continue
@@ -1058,14 +1380,19 @@ def route_chat(
                         "X-Title": "RF & Telecom Concept Studio",
                     },
                 )
-            if failures:
+            res["error"] = None
+            res["error_code"] = None
+            res["intent"] = intent_info
+            if failure_records:
+                notes = "; ".join(msg for _, msg in failure_records)
                 res["thinking_summary"] = (
-                    f"[Provider fallback: {'; '.join(failures)}]\n\n"
+                    f"[Provider fallback: {notes}]\n\n"
                     f"{res.get('thinking_summary', '')}"
                 ).strip()
             return res
         except Exception as exc:  # noqa: BLE001
-            failures.append(f"{provider} failed ({exc})")
+            err_code, err_msg = _classify_provider_error(provider, exc)
+            failure_records.append((err_code, err_msg))
             continue
 
     if is_followup:
@@ -1083,10 +1410,28 @@ def route_chat(
             extra_context=extra_context,
         )
 
-    err_msg: str | None = None
-    if failures:
-        err_msg = f"Configured AI provider(s) failed ({'; '.join(failures)}); fell back to offline RF synthesis."
+    if failure_records:
+        error_code, primary_err = failure_records[0]
+        if len(failure_records) > 1:
+            extra_notes = "; ".join(msg for _, msg in failure_records[1:])
+            err_msg = f"{primary_err} (Also: {extra_notes}) Falling back to offline RF synthesis."
+        else:
+            err_msg = f"{primary_err} Falling back to offline RF synthesis."
         thinking = f"[Fallback Notice: {err_msg}]\n\n{thinking}"
+    else:
+        error_code = "missing_key"
+        norm_pref = _normalize_provider_name(preferred_provider)
+        if norm_pref:
+            pref_label = _PROVIDER_LABELS.get(norm_pref, norm_pref.title())
+            err_msg = (
+                f"No API key configured for {pref_label}. Add your key in .env or open API Keys (BYOK); "
+                "using offline RF synthesis."
+            )
+        else:
+            err_msg = (
+                "No live AI API key configured. Add GEMINI_API_KEY or OPENAI_API_KEY in .env or open "
+                "API Keys (BYOK); using offline RF synthesis."
+            )
 
     return {
         "mode": "offline_fallback",
@@ -1096,6 +1441,8 @@ def route_chat(
         "answer_markdown": answer,
         "citations": [],
         "error": err_msg,
+        "error_code": error_code,
+        "intent": intent_info,
     }
 
 
@@ -1109,6 +1456,7 @@ __all__ = [
     "RF_MENTOR_SYSTEM_INSTRUCTION",
     "SUPPORTED_GEMINI_MODELS",
     "SUPPORTED_OPENAI_MODELS",
+    "analyze_prompt_intent",
     "detect_requested_exports",
     "get_provider_status",
     "is_export_only_request",

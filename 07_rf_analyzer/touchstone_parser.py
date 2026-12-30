@@ -76,16 +76,27 @@ _SAMPLE_ALIASES: dict[str, str] = {
 
 
 def _pair_to_complex(v1: float, v2: float, fmt: str) -> complex:
+    if not (math.isfinite(v1) and math.isfinite(v2)):
+        raise ValueError(f"Non-finite S-parameter values ({v1}, {v2}).")
     if fmt == "RI":
-        return complex(v1, v2)
-    if fmt == "MA":
+        res = complex(v1, v2)
+    elif fmt == "MA":
         rad = math.radians(v2)
-        return complex(v1 * math.cos(rad), v1 * math.sin(rad))
-    if fmt == "DB":
-        mag = 10.0 ** (v1 / 20.0)
+        res = complex(v1 * math.cos(rad), v1 * math.sin(rad))
+    elif fmt == "DB":
+        try:
+            mag = 10.0 ** (v1 / 20.0)
+        except OverflowError as exc:
+            raise ValueError(f"dB value {v1} overflows floating-point range.") from exc
+        if not math.isfinite(mag):
+            raise ValueError(f"dB value {v1} produces non-finite magnitude.")
         rad = math.radians(v2)
-        return complex(mag * math.cos(rad), mag * math.sin(rad))
-    raise ValueError(f"Unsupported Touchstone data format: {fmt}")
+        res = complex(mag * math.cos(rad), mag * math.sin(rad))
+    else:
+        raise ValueError(f"Unsupported Touchstone data format: {fmt}")
+    if not (math.isfinite(res.real) and math.isfinite(res.imag)):
+        raise ValueError(f"S-parameter conversion produced non-finite complex value: {res}")
+    return res
 
 
 def _parse_option_line(line: str) -> tuple[str, float, str, float]:
@@ -103,7 +114,9 @@ def _parse_option_line(line: str) -> tuple[str, float, str, float]:
             freq_unit, freq_scale = _FREQ_SCALE_TO_GHZ[tok_up]
         elif tok_up in _VALID_FORMATS:
             fmt = tok_up
-        elif tok_up == "R" and i + 1 < len(tokens):
+        elif tok_up == "R":
+            if i + 1 >= len(tokens):
+                raise ValueError("Missing reference impedance value after 'R' in Touchstone option line.")
             try:
                 z0_ohm = float(tokens[i + 1])
             except ValueError as exc:
@@ -114,8 +127,8 @@ def _parse_option_line(line: str) -> tuple[str, float, str, float]:
                 raise ValueError(f"Only S-parameter Touchstone files are supported (got '{tok_up}').")
         i += 1
 
-    if z0_ohm <= 0.0:
-        raise ValueError(f"Reference impedance Z0 must be positive (got {z0_ohm}).")
+    if not math.isfinite(z0_ohm) or z0_ohm <= 0.0:
+        raise ValueError(f"Reference impedance Z0 must be finite and positive (got {z0_ohm}).")
     return freq_unit, freq_scale, fmt, z0_ohm
 
 
@@ -201,9 +214,12 @@ def parse_touchstone(text: str, filename: str = "upload.s1p") -> dict[str, Any]:
         row_vals: list[float] = []
         for tok in clean.split():
             try:
-                row_vals.append(float(tok))
+                val = float(tok)
             except ValueError as exc:
                 raise ValueError(f"Non-numeric token '{tok}' in Touchstone data.") from exc
+            if not math.isfinite(val):
+                raise ValueError(f"Non-finite numeric token '{tok}' in Touchstone data.")
+            row_vals.append(val)
         if row_vals:
             data_lines.append(row_vals)
 
@@ -232,6 +248,10 @@ def parse_touchstone(text: str, filename: str = "upload.s1p") -> dict[str, Any]:
     for idx in range(0, len(flat_tokens), tokens_per_record):
         chunk = flat_tokens[idx : idx + tokens_per_record]
         f_ghz = chunk[0] * freq_scale
+        if not math.isfinite(f_ghz) or f_ghz <= 0.0:
+            raise ValueError(
+                f"Touchstone frequency must be finite and strictly positive (> 0), got {chunk[0]} {freq_unit}."
+            )
         if n_ports == 1:
             s11_val = _pair_to_complex(chunk[1], chunk[2], fmt)
             mat = [[s11_val]]
@@ -261,7 +281,7 @@ def parse_touchstone(text: str, filename: str = "upload.s1p") -> dict[str, Any]:
     # Ensure strictly ascending frequency order
     records.sort(key=lambda item: item[0])
 
-    freqs_ghz = [round(r[0], 9) for r in records]
+    freqs_ghz = [round(r[0], 12) if r[0] >= 1e-9 else float(r[0]) for r in records]
     s_matrix: list[list[list[complex]]] = [r[1] for r in records]
     s11 = [m[0][0] for m in s_matrix]
 

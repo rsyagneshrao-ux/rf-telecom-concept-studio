@@ -2317,62 +2317,1426 @@ def _build_gpr_monocycle_pulse(topic_title: str, topic_slug: str) -> dict[str, A
     }
 
 
-def _build_generic_rf_wave(topic_title: str, topic_slug: str) -> dict[str, Any]:
-    """Smart domain-aware synthesizer for ANY arbitrary RF, antenna, microwave, or telecom concept."""
-    t = topic_title.lower()
+# Canonical RF/microwave laminate catalog for dynamic query extraction & synthesis
+SUBSTRATE_CATALOG: tuple[dict[str, Any], ...] = (
+    {
+        "name": "Rogers RO4350B",
+        "aliases": ("ro4350b", "rogers 4350b", "ro4350", "4350b"),
+        "eps_r": 3.48,
+        "tan_d": 0.0037,
+        "h_mm": 0.762,
+    },
+    {
+        "name": "Rogers RO4003C",
+        "aliases": ("ro4003c", "rogers 4003c", "ro4003", "4003c"),
+        "eps_r": 3.55,
+        "tan_d": 0.0027,
+        "h_mm": 0.813,
+    },
+    {
+        "name": "Rogers RT/duroid 5880",
+        "aliases": ("rt/duroid 5880", "rt5880", "duroid 5880", "rogers 5880", "5880"),
+        "eps_r": 2.20,
+        "tan_d": 0.0009,
+        "h_mm": 0.787,
+    },
+    {
+        "name": "Rogers RT/duroid 6010",
+        "aliases": ("rt/duroid 6010", "rt6010", "duroid 6010", "6010lm", "ro6010"),
+        "eps_r": 10.20,
+        "tan_d": 0.0023,
+        "h_mm": 0.635,
+    },
+    {
+        "name": "Rogers RO3003",
+        "aliases": ("ro3003", "rogers 3003", "3003"),
+        "eps_r": 3.00,
+        "tan_d": 0.0010,
+        "h_mm": 0.750,
+    },
+    {
+        "name": "FR-4",
+        "aliases": ("fr-4", "fr4"),
+        "eps_r": 4.40,
+        "tan_d": 0.0200,
+        "h_mm": 1.600,
+    },
+    {
+        "name": "Alumina (Al2O3)",
+        "aliases": ("alumina", "al2o3"),
+        "eps_r": 9.80,
+        "tan_d": 0.0002,
+        "h_mm": 0.635,
+    },
+    {
+        "name": "Taconic TLY-5",
+        "aliases": ("tly-5", "tly5", "taconic"),
+        "eps_r": 2.20,
+        "tan_d": 0.0009,
+        "h_mm": 0.787,
+    },
+)
 
-    # Detect specialized sub-flavor so arbitrary topics read like bespoke graduate notes
-    is_patch_or_antenna = any(
-        k in t
+_FREQ_RE = re.compile(r"(?<![a-zA-Z0-9_.-])(\d+(?:\.\d+)?)\s*(ghz|mhz|khz|hz)\b", re.IGNORECASE)
+_EPS_RE = re.compile(r"(?:\b(?:eps_r|er|dk)|ε_?r)\s*[=:]\s*(\d+(?:\.\d+)?)", re.IGNORECASE)
+_HEIGHT_MM_RE = re.compile(r"\b(?:h|height|thickness)\s*[=:]\s*(\d+(?:\.\d+)?)\s*(mm|mil)\b", re.IGNORECASE)
+_DIST_RE = re.compile(r"(?<![a-zA-Z0-9_.-])(\d+(?:\.\d+)?)\s*(km|meters?|m)\b", re.IGNORECASE)
+_Z0_RE = re.compile(r"(?<![a-zA-Z0-9_.-])(\d+(?:\.\d+)?)\s*(?:Ω|ohms?)\b", re.IGNORECASE)
+
+
+def _freq_bounds(center_ghz: float, *, floor_min: float = 0.1) -> tuple[float, float, float]:
+    """Compute schema-valid slider (min, max, step) bracketing any carrier frequency in GHz."""
+    f = max(floor_min, float(center_ghz))
+    f_min = round(max(floor_min, f * 0.4), 3)
+    f_max = round(max(f_min + 1.0, f * 1.6), 3)
+    step = round(max(0.01, (f_max - f_min) / 60.0), 3)
+    return f_min, f_max, step
+
+
+def _microstrip_50ohm_width_mm(eps_r: float, h_mm: float, z0: float = 50.0) -> float:
+    """Hammerstad-Jensen closed-form microstrip trace width for target Z_0 in mm."""
+    a_val = (z0 / 60.0) * math.sqrt((eps_r + 1.0) / 2.0) + ((eps_r - 1.0) / (eps_r + 1.0)) * (
+        0.23 + 0.11 / eps_r
+    )
+    b_val = (377.0 * math.pi) / (2.0 * z0 * math.sqrt(eps_r))
+    if a_val > 1.52:
+        w_over_h = (8.0 * math.exp(a_val)) / (math.exp(2.0 * a_val) - 2.0)
+    else:
+        w_over_h = (2.0 / math.pi) * (
+            b_val - 1.0 - math.log(max(1.01, 2.0 * b_val - 1.0))
+            + ((eps_r - 1.0) / (2.0 * eps_r)) * (math.log(max(1.01, b_val - 1.0)) + 0.39 - 0.61 / eps_r)
+        )
+    return max(0.05, w_over_h * h_mm)
+
+
+def extract_rf_query_params(text: str) -> dict[str, Any]:
+    """Extract RF frequency, substrate, distance, Z_0, and domain subtopic from any prompt."""
+    raw = (text or "").strip()
+    lower = raw.lower()
+
+    freq_ghz: float | None = None
+    f_match = _FREQ_RE.search(raw)
+    if f_match:
+        val = float(f_match.group(1))
+        unit = f_match.group(2).lower()
+        if unit == "ghz":
+            freq_ghz = val
+        elif unit == "mhz":
+            freq_ghz = round(val / 1000.0, 6)
+        elif unit == "khz":
+            freq_ghz = round(val / 1_000_000.0, 9)
+        else:
+            freq_ghz = round(val / 1_000_000_000.0, 12)
+
+    substrate_name: str | None = None
+    eps_r: float | None = None
+    tan_d: float | None = None
+    h_mm: float | None = None
+    for entry in SUBSTRATE_CATALOG:
+        if any(alias in lower for alias in entry["aliases"]):
+            substrate_name = entry["name"]
+            eps_r = float(entry["eps_r"])
+            tan_d = float(entry["tan_d"])
+            h_mm = float(entry["h_mm"])
+            break
+
+    eps_match = _EPS_RE.search(raw)
+    if eps_match:
+        eps_r = max(1.0, min(30.0, float(eps_match.group(1))))
+
+    h_match = _HEIGHT_MM_RE.search(raw)
+    if h_match:
+        h_val = float(h_match.group(1))
+        h_mm = h_val * 0.0254 if h_match.group(2).lower() == "mil" else h_val
+
+    distance_km: float | None = None
+    d_match = _DIST_RE.search(raw)
+    if d_match and not re.search(r"\d+(?:\.\d+)?\s*mm\b", lower):
+        d_val = float(d_match.group(1))
+        d_unit = d_match.group(2).lower()
+        distance_km = d_val if d_unit == "km" else round(d_val / 1000.0, 6)
+    elif d_match:
+        # Prefer explicit km match over substrate mm matches
+        for m in _DIST_RE.finditer(raw):
+            if m.group(2).lower() == "km":
+                distance_km = float(m.group(1))
+                break
+
+    z0_ohm = 50.0
+    z_match = _Z0_RE.search(raw)
+    if z_match:
+        z_cand = float(z_match.group(1))
+        if 10.0 <= z_cand <= 300.0:
+            z0_ohm = z_cand
+
+    has_ebg = any(
+        k in lower
+        for k in (
+            "ebg",
+            "metamaterial",
+            "high-impedance surface",
+            "high impedance surface",
+            "mushroom cell",
+            "bandgap",
+            "band gap",
+            "surface wave",
+            "surface waves",
+        )
+    )
+    has_hfss_port = (
+        any(k in lower for k in ("hfss", "pyaedt", "aedt", "lumped port", "wave port"))
+        and any(k in lower for k in ("port", "s11", "s21", "negative", "positive", "passivity", "de-embed", "mesh", "renormal"))
+    ) or ("negative s11" in lower or "positive s11" in lower)
+    has_wilkinson = any(k in lower for k in ("wilkinson", "power divider", "odd/even", "odd-even", "even-odd", "odd and even"))
+    has_link_budget = any(k in lower for k in ("link budget", "fspl", "friis", "backhaul", "path loss", "eirp", "fade margin"))
+    has_patch = any(
+        k in lower
         for k in (
             "patch",
-            "microstrip",
-            "antenna",
+            "inset",
+            "microstrip antenna",
             "dipole",
             "horn",
+            "antenna",
             "bandwidth",
             "radiation",
-            "gain",
-            "polariz",
             "monopole",
             "yagi",
             "slot",
         )
     )
-    is_filter_or_passive = any(
-        k in t
-        for k in (
-            "filter",
-            "coupler",
-            "wilkinson",
-            "divider",
-            "balun",
-            "resonator",
-            "cavity",
-            "hybrid",
-            "circulator",
-        )
+
+    if has_ebg:
+        subtopic = "ebg_metamaterial"
+    elif has_hfss_port:
+        subtopic = "hfss_port_s11"
+    elif has_wilkinson:
+        subtopic = "wilkinson_divider"
+    elif has_link_budget:
+        subtopic = "link_budget"
+    elif has_patch:
+        subtopic = "inset_patch" if any(k in lower for k in ("inset", "design", "patch")) else "patch_general"
+    else:
+        subtopic = "general_rf"
+
+    return {
+        "frequency_ghz": freq_ghz,
+        "substrate_name": substrate_name,
+        "eps_r": eps_r,
+        "tan_d": tan_d,
+        "substrate_h_mm": h_mm,
+        "distance_km": distance_km,
+        "z0_ohm": z0_ohm,
+        "subtopic": subtopic,
+    }
+
+
+def compute_patch_design(freq_ghz: float, eps_r: float, h_mm: float, z0_ohm: float = 50.0) -> dict[str, float]:
+    """Compute rectangular inset-fed microstrip patch dimensions and input resistance."""
+    c0 = 2.99792458e8
+    f_hz = max(0.05, freq_ghz) * 1e9
+    lam0_mm = (c0 / f_hz) * 1e3
+    w_mm = (c0 / (2.0 * f_hz)) * math.sqrt(2.0 / (eps_r + 1.0)) * 1e3
+    eps_eff = (eps_r + 1.0) / 2.0 + ((eps_r - 1.0) / 2.0) / math.sqrt(1.0 + 12.0 * (h_mm / w_mm))
+    delta_l_mm = (
+        0.412
+        * h_mm
+        * ((eps_eff + 0.3) * ((w_mm / h_mm) + 0.264))
+        / ((eps_eff - 0.258) * ((w_mm / h_mm) + 0.8))
+    )
+    l_eff_mm = (c0 / (2.0 * f_hz * math.sqrt(eps_eff))) * 1e3
+    l_mm = max(0.5, l_eff_mm - 2.0 * delta_l_mm)
+    k0_h = (2.0 * math.pi / lam0_mm) * h_mm
+    g1 = (w_mm / (120.0 * lam0_mm)) * max(0.1, 1.0 - (k0_h**2) / 24.0)
+    r_in_edge = 1.0 / (2.0 * g1)
+    ratio = min(0.99, max(0.02, z0_ohm / max(z0_ohm + 1.0, r_in_edge)))
+    y0_mm = (l_mm / math.pi) * math.acos(math.sqrt(ratio))
+    w50_mm = _microstrip_50ohm_width_mm(eps_r, h_mm, z0_ohm)
+    h_over_lam0 = h_mm / lam0_mm
+    fbw_pct = 3.77 * ((eps_r - 1.0) / (eps_r**2)) * (w_mm / max(0.1, l_eff_mm)) * h_over_lam0 * 100.0
+    q_total = 1.0 / (math.sqrt(2.0) * max(1e-4, fbw_pct / 100.0))
+    bw_mhz = freq_ghz * 1000.0 * (fbw_pct / 100.0)
+    return {
+        "lam0_mm": lam0_mm,
+        "w_mm": w_mm,
+        "eps_eff": eps_eff,
+        "delta_l_mm": delta_l_mm,
+        "l_eff_mm": l_eff_mm,
+        "l_mm": l_mm,
+        "r_in_edge_ohm": r_in_edge,
+        "y0_mm": y0_mm,
+        "w50_mm": w50_mm,
+        "h_over_lam0": h_over_lam0,
+        "fbw_pct": fbw_pct,
+        "q_total": q_total,
+        "bw_mhz": bw_mhz,
+    }
+
+
+def _assemble_generic_concept(
+    *,
+    topic_title: str,
+    topic_slug: str,
+    domain_category: str,
+    keywords: list[str],
+    intuition: dict[str, Any],
+    equations: list[dict[str, Any]],
+    physical_parameters: list[dict[str, Any]],
+    summary_table: dict[str, Any],
+    hfss_lab_insights: dict[str, Any],
+    storyboard_title: str,
+    storyboard_subtitle: str,
+    visual_elements: list[dict[str, str]],
+    readout_metrics: list[dict[str, str]],
+    keyframes: dict[str, dict[str, Any]],
+    beats: list[dict[str, Any]],
+    cue_cards: list[dict[str, Any]],
+    units_glossary: list[dict[str, str]],
+) -> dict[str, Any]:
+    """Assemble a schema-compliant generic_rf_wave concept bundle without duplicating boilerplate."""
+    return {
+        "schema_version": "1.0.0",
+        "topic_title": topic_title,
+        "topic_slug": topic_slug,
+        "domain_category": domain_category,
+        "difficulty_level": "graduate",
+        "keywords": keywords,
+        "intuition": intuition,
+        "equations": equations,
+        "physical_parameters": physical_parameters,
+        "summary_table": summary_table,
+        "hfss_lab_insights": hfss_lab_insights,
+        "motion_storyboard": {
+            "engine_type": "generic_rf_wave",
+            "render_mode": "canvas_2d",
+            "title": storyboard_title,
+            "subtitle": storyboard_subtitle,
+            "duration_sec": 2.0,
+            "fps": 50,
+            "total_frames": 100,
+            "visual_elements": visual_elements,
+            "readout_metrics": readout_metrics,
+            "keyframe_timestamps": keyframes,
+            "beats": beats,
+        },
+        "cue_cards": cue_cards,
+        "units_glossary": units_glossary,
+    }
+
+
+def _build_wilkinson_concept(topic_title: str, topic_slug: str, parsed: dict[str, Any]) -> dict[str, Any]:
+    """Dynamic builder for Wilkinson Power Divider & Odd/Even Mode Analysis."""
+    f_ghz = parsed["frequency_ghz"] or 2.4
+    sub_name = parsed["substrate_name"] or "Rogers RO4350B"
+    eps_r = parsed["eps_r"] or 3.48
+    h_mm = parsed["substrate_h_mm"] or 0.762
+    z0 = parsed["z0_ohm"]
+    z_arm = z0 * math.sqrt(2.0)
+    r_iso = 2.0 * z0
+    eps_eff = (eps_r + 1.0) / 2.0 + ((eps_r - 1.0) / 2.0) / math.sqrt(1.0 + 12.0 * (h_mm / 1.5))
+    c0 = 2.99792458e8
+    lam_g_mm = (c0 / (f_ghz * 1e9 * math.sqrt(eps_eff))) * 1e3
+    qw_mm = lam_g_mm / 4.0
+    f_min, f_max, f_step = _freq_bounds(f_ghz)
+
+    return _assemble_generic_concept(
+        topic_title=topic_title,
+        topic_slug=topic_slug,
+        domain_category="impedance_matching",
+        keywords=[
+            "Wilkinson power divider",
+            "odd-even mode analysis",
+            "quarter-wave transformer",
+            "port isolation",
+            "S-parameters",
+            sub_name,
+        ],
+        intuition={
+            "summary_30s": (
+                f"{topic_title} splits an input signal into two equal, in-phase outputs (S21 = S31 = -3.01 dB) "
+                f"while maintaining high output-to-output isolation (S23 -> 0) and matched {z0:.0f} Ω ports. "
+                "Because a lossless 3-port reciprocal network cannot be matched at all ports simultaneously, "
+                f"the Wilkinson divider adds a {r_iso:.1f} Ω isolation resistor across its λ_g/4 branches "
+                f"({z_arm:.2f} Ω each). By odd/even mode superposition, even-mode waves leave the resistor open "
+                "(zero loss!), while odd-mode reflections are completely absorbed by the resistor."
+            ),
+            "physical_analogy": (
+                "Think of a symmetric Y-fork in a water channel bridged by a sponge damper between the two exit "
+                "branches: when an equal flow enters from the stem (even mode), water pressure is identical on "
+                "both sides of the sponge so zero water crosses or wastes energy in it; when a back-splash pushes "
+                "into only one exit (odd mode), pressure differs across the bridge and the sponge absorbs the echo."
+            ),
+            "key_takeaways": [
+                f"Each quarter-wave branch has characteristic impedance Z_arm = sqrt(2) Z_0 = {z_arm:.2f} Ω and length λ_g/4 = {qw_mm:.2f} mm at {f_ghz:.2f} GHz on {sub_name}.",
+                f"The bridging isolation resistor R_iso = 2 Z_0 = {r_iso:.1f} Ω dissipates zero power during ideal equal in-phase power division.",
+                "Even-mode excitation turns the symmetry plane into a Magnetic Wall (open circuit), splitting R_iso -> open and transforming 2 Z_0 -> Z_arm^2 / (2 Z_0) = Z_0.",
+                "Odd-mode excitation turns the symmetry plane into an Electric Wall (virtual ground), placing R_iso / 2 = Z_0 directly across each output port for S22 = S33 = 0 and S23 = 0.",
+                "Usable 20 dB isolation bandwidth of a single-section Wilkinson is roughly 20–30% around f_0; multi-section topologies widen it to multi-octave coverage.",
+            ],
+            "common_misconceptions": [
+                {
+                    "misconception": "Half the input power is burned inside the 100 Ω isolation resistor during normal power splitting.",
+                    "correction": (
+                        "In normal Port 1 excitation (pure even mode), voltages at Port 2 and Port 3 are equal in "
+                        "amplitude and phase, so zero current flows through R_iso and insertion loss is ideally 3.01 dB."
+                    ),
+                },
+                {
+                    "misconception": "Any resistive 3-port tee gives the same isolation and 3 dB split as a Wilkinson divider.",
+                    "correction": (
+                        "A resistive 3-port tee wastes 50% of input power in resistors (6 dB insertion loss per port) "
+                        "and has only 6 dB isolation, whereas a Wilkinson achieves 3.01 dB split and > 20 dB isolation."
+                    ),
+                },
+            ],
+        },
+        equations=[
+            {
+                "id": "eq1",
+                "step_number": 1,
+                "title": "Wilkinson Branch Impedance & Isolation Resistor",
+                "latex": r"Z_{\mathrm{arm}} = \sqrt{2}\, Z_0, \quad R_{\mathrm{iso}} = 2 Z_0, \quad l = \frac{\lambda_g}{4} = \frac{c}{4 f_0 \sqrt{\varepsilon_{\mathrm{eff}}}}",
+                "derivation_notes": (
+                    "Quarter-wave impedance inversion maps each 2 Z_0 even-mode termination back to Z_0 in parallel "
+                    "at the input junction, while odd-mode virtual ground places R_iso / 2 = Z_0 at each output."
+                ),
+                "variables": [
+                    {"symbol": "Z_arm", "meaning": "Quarter-wave branch impedance", "unit": "Ω"},
+                    {"symbol": "R_iso", "meaning": "Isolation resistor across output ports", "unit": "Ω"},
+                    {"symbol": "Z_0", "meaning": "System port impedance", "unit": "Ω"},
+                    {"symbol": "λ_g", "meaning": "Guided microstrip wavelength", "unit": "m"},
+                ],
+                "typical_value_example": (
+                    f"For Z_0 = {z0:.0f} Ω at {f_ghz:.2f} GHz on {sub_name} (ε_r = {eps_r:.2f}): "
+                    f"Z_arm = {z_arm:.2f} Ω, R_iso = {r_iso:.1f} Ω, and quarter-wave arm length = {qw_mm:.2f} mm."
+                ),
+            },
+            {
+                "id": "eq2",
+                "step_number": 2,
+                "title": "Even-Mode Input Match Condition (Symmetry Plane Open)",
+                "latex": r"Z_{\mathrm{in,even}} = \frac{Z_{\mathrm{arm}}^2}{Z_{\mathrm{term,even}}} = \frac{2 Z_0^2}{Z_0} = 2 Z_0 \Rightarrow Z_{\mathrm{in,1}} = \frac{2 Z_0}{2} = Z_0",
+                "derivation_notes": (
+                    "Bisecting the symmetric circuit with equal in-phase sources at Ports 2 and 3 places an open "
+                    "circuit on the centerline: Port 1 splits into 2 Z_0 per half-circuit and R_iso carries zero current."
+                ),
+                "variables": [
+                    {"symbol": "Z_in,even", "meaning": "Input impedance of one even-mode half-circuit", "unit": "Ω"},
+                    {"symbol": "Z_in,1", "meaning": "Parallel combination at Port 1", "unit": "Ω"},
+                ],
+                "typical_value_example": (
+                    f"Each {z_arm:.2f} Ω quarter-wave line transforms {z0:.0f} Ω to {2*z0:.0f} Ω; "
+                    f"in parallel at Port 1, ({2*z0:.0f} || {2*z0:.0f}) = {z0:.0f} Ω (S11 = 0)."
+                ),
+            },
+            {
+                "id": "eq3",
+                "step_number": 3,
+                "title": "Odd-Mode Output Match & Port Isolation (Virtual Ground)",
+                "latex": r"Z_{\mathrm{in,odd}} = \left(\frac{R_{\mathrm{iso}}}{2}\right) \parallel \left(j Z_{\mathrm{arm}} \tan\frac{\pi}{2}\right) = \frac{R_{\mathrm{iso}}}{2} = Z_0",
+                "derivation_notes": (
+                    "Applying antisymmetric +1 V / -1 V excitations at Ports 2 and 3 creates a virtual short at "
+                    "Port 1 and the center of R_iso. A shorted λ_g/4 stub acts as an open circuit, leaving R_iso/2."
+                ),
+                "variables": [
+                    {"symbol": "Z_in,odd", "meaning": "Odd-mode input impedance looking into Port 2 or 3", "unit": "Ω"},
+                    {"symbol": "R_iso/2", "meaning": "Half-resistor to virtual ground", "unit": "Ω"},
+                ],
+                "typical_value_example": (
+                    f"With R_iso = {r_iso:.1f} Ω, each port sees {r_iso/2:.1f} Ω in parallel with an open-circuited "
+                    f"shorted λ_g/4 stub at {f_ghz:.2f} GHz, yielding Γ_odd = 0."
+                ),
+            },
+            {
+                "id": "eq4",
+                "step_number": 4,
+                "title": "Ideal 3-Port Scattering Matrix at Design Frequency",
+                "latex": r"S_{11} = S_{22} = S_{33} = S_{23} = 0, \quad S_{21} = S_{31} = \frac{-j}{\sqrt{2}}, \quad |S_{21}|_{\mathrm{dB}} = -3.01\,\mathrm{dB}",
+                "derivation_notes": (
+                    "Combining Γ_even = 0 and Γ_odd = 0 yields matched ports (S11 = S22 = S33 = 0), ideal isolation "
+                    "S23 = (Γ_even - Γ_odd)/2 = 0, and -90° quarter-wave transmission phase to Ports 2 and 3."
+                ),
+                "variables": [
+                    {"symbol": "S_21", "meaning": "Forward transmission to Port 2", "unit": "dimensionless"},
+                    {"symbol": "S_23", "meaning": "Isolation between output Ports 2 and 3", "unit": "dimensionless"},
+                ],
+                "typical_value_example": (
+                    "At center frequency f_0, |S21| = |S31| = -3.01 dB (-3.2 dB including microstrip copper/dielectric loss) and |S23| < -25 dB."
+                ),
+            },
+        ],
+        physical_parameters=[
+            {
+                "name": "frequency_ghz",
+                "label": "Center Frequency",
+                "symbol": "f_0",
+                "unit": "GHz",
+                "min": f_min,
+                "max": f_max,
+                "default": f_ghz,
+                "step": f_step,
+                "description": "Quarter-wave resonance frequency setting arm length λ_g/4 and isolation peak.",
+                "interactive_slider": True,
+            },
+            {
+                "name": "eps_r",
+                "label": "Substrate Permittivity",
+                "symbol": "ε_r",
+                "unit": "dimensionless",
+                "min": 1.2,
+                "max": 10.5,
+                "default": eps_r,
+                "step": 0.1,
+                "description": f"Dielectric permittivity ({sub_name} default ε_r = {eps_r:.2f}) scaling guided wavelength.",
+                "interactive_slider": True,
+            },
+            {
+                "name": "attenuation_db_m",
+                "label": "Branch Loss Rate",
+                "symbol": "α_dB",
+                "unit": "dB/m",
+                "min": 0.0,
+                "max": 10.0,
+                "default": 1.5,
+                "step": 0.2,
+                "description": "Microstrip trace attenuation along the quarter-wave branches.",
+                "interactive_slider": True,
+            },
+            {
+                "name": "z0_ohm",
+                "label": "System Impedance",
+                "symbol": "Z_0",
+                "unit": "Ω",
+                "min": 25.0,
+                "max": 100.0,
+                "default": z0,
+                "step": 1.0,
+                "description": f"Nominal port impedance ({z0:.0f} Ω -> Z_arm = {z_arm:.2f} Ω, R_iso = {r_iso:.0f} Ω).",
+                "interactive_slider": False,
+            },
+        ],
+        summary_table={
+            "caption": f"Wilkinson Divider Design Parameters at {f_ghz:.2f} GHz on {sub_name} (Z_0 = {z0:.0f} Ω)",
+            "headers": ["Parameter", "Formula", "Computed Value", "Mode / Role"],
+            "rows": [
+                ["Branch Impedance Z_arm", "sqrt(2) * Z_0", f"{z_arm:.2f} Ω", "Even-mode λ_g/4 match"],
+                ["Isolation Resistor R_iso", "2 * Z_0", f"{r_iso:.1f} Ω", "Odd-mode termination"],
+                ["Arm Electrical Length", "λ_g / 4", f"{qw_mm:.2f} mm", "90° phase shift at f_0"],
+                ["Ideal Split Loss |S21|", "-10 log10(2)", "-3.01 dB", "Equal in-phase division"],
+            ],
+        },
+        hfss_lab_insights={
+            "ansys_hfss_setup": [
+                "Model the 100 Ω isolation resistor as a small Lumped RLC boundary sheet (e.g., 0402 pad gap) bridging the two 70.71 Ω output tips rather than an ideal zero-length point, so parasitic gap reactance is captured.",
+                "Keep the gap between the two curved/mitered 70.71 Ω arms small enough to fit a 0402/0603 chip resistor without adding inductive lead stubs at GHz frequencies.",
+                "Plot odd- and even-mode S-parameters (or driven Ports 1, 2, 3) and verify |S23| < -20 dB and |S11| < -20 dB align at the exact same center frequency f_0.",
+            ],
+            "hardware_vna_tips": [
+                "On a 2-port VNA, always terminate the unused third port in a precision 50 Ω calibration load when measuring S21, S31, or S23 isolation!",
+                "Use an RF-rated thin-film 100 Ω 0402 resistor (low parasitic inductance/capacitance) rather than a thick-film wirewound or oversized 1206 part above 2 GHz.",
+                "Check phase balance |∠S21 - ∠S31| (should be < 2°) alongside amplitude balance |S21 - S31| (< 0.2 dB) across the band.",
+            ],
+            "debugging_checklist": [
+                {
+                    "symptom": "Port 2-to-3 isolation S23 peaks at a higher or lower frequency than input return loss S11",
+                    "likely_cause": "Parasitic series inductance of the 100 Ω resistor footprint or junction T-discontinuity shifts odd-mode resonance relative to even-mode length.",
+                    "fix": "Add symmetric chamfering at the Port 1 Y-junction and tune branch length/resistor pad spacing in HFSS Optimetrics.",
+                },
+                {
+                    "symptom": "Insertion loss S21 is -4.5 dB instead of -3.2 dB with poor S23 isolation (-10 dB)",
+                    "likely_cause": "Wrong resistor value soldered (e.g., 50 Ω instead of 100 Ω) or cold solder joint leaving R_iso open.",
+                    "fix": "Verify R_iso = 100 Ω DC resistance across pads (accounting for DC isolation if DC-blocked) and reflow solder joint.",
+                },
+                {
+                    "symptom": "Asymmetric split between Port 2 and Port 3 (> 0.5 dB imbalance)",
+                    "likely_cause": "Asymmetric PCB trace routing or unequal SMA launch soldering.",
+                    "fix": "Enforce strict mirror symmetry in layout and check connector launches with VNA TDR.",
+                },
+            ],
+        },
+        storyboard_title=f"{topic_title} — Even/Odd Wave & Quarter-Wave Splitting",
+        storyboard_subtitle=f"70.71 Ω quarter-wave arms at {f_ghz:.2f} GHz on {sub_name} with 100 Ω odd-mode isolation",
+        visual_elements=[
+            {"id": "e_wave", "label": "Even-Mode Wave", "color_hex": "#2563EB", "description": "In-phase signal splitting equally into both 70.71 Ω branches."},
+            {"id": "h_wave", "label": "Odd-Mode Wave", "color_hex": "#DC2626", "description": "Antisymmetric reflection absorbed cleanly by R_iso = 100 Ω."},
+            {"id": "atten_env", "label": "Branch Envelope", "color_hex": "#059669", "description": "Quarter-wave standing/traveling profile along the arms."},
+        ],
+        readout_metrics=[
+            {"key": "frequency_ghz", "label": "Center Freq f_0", "unit": "GHz", "formula_note": "Design frequency"},
+            {"key": "lambda_g_mm", "label": "Guided λ_g", "unit": "mm", "formula_note": "c / (f_0 sqrt(ε_eff))"},
+            {"key": "vp_over_c", "label": "Speed v_p / c", "unit": "dimensionless", "formula_note": "1 / sqrt(ε_r)"},
+            {"key": "eta_ohm", "label": "Impedance η", "unit": "Ω", "formula_note": "376.73 / sqrt(ε_r)"},
+        ],
+        keyframes={
+            "frame_start": {"filename": "frame_start.png", "t_norm": 0.0, "caption": f"Cycle start at {f_ghz:.2f} GHz: input wave enters Port 1 matched to {z0:.0f} Ω.", "annotation": "ωt = 0° | Input Match (Even Mode)"},
+            "frame_mid": {"filename": "frame_mid.png", "t_norm": 0.25, "caption": f"Quarter-wave delay along {qw_mm:.2f} mm ({z_arm:.2f} Ω) arms produces 90° phase shift.", "annotation": "ωt = 90° | λ_g/4 Transformation"},
+            "frame_peak": {"filename": "frame_peak.png", "t_norm": 0.5, "caption": f"Balanced -3.01 dB outputs at Ports 2 & 3 with {r_iso:.0f} Ω odd-mode isolation.", "annotation": "ωt = 180° | Isolated Output Split"},
+        },
+        beats=[
+            {"t_start": 0.0, "t_end": 0.34, "narration": f"Even-mode signals enter Port 1 and split equally down twin {z_arm:.2f} Ω quarter-wave arms.", "highlight": "Even-mode 3.01 dB power division"},
+            {"t_start": 0.34, "t_end": 0.67, "narration": "Zero voltage difference across R_iso during balanced operation keeps insertion loss minimal.", "highlight": "Virtual open across 100 Ω resistor"},
+            {"t_start": 0.67, "t_end": 1.0, "narration": f"Odd-mode reflections see a virtual ground and dissipate cleanly in R_iso/2 = {z0:.0f} Ω.", "highlight": "Odd-mode port isolation"},
+        ],
+        cue_cards=[
+            {"id": "Q1", "question": f"For a {z0:.0f} Ω Wilkinson divider, what are the required branch impedance Z_arm and isolation resistor R_iso?", "answer": f"Z_arm = sqrt(2) * {z0:.0f} = {z_arm:.2f} Ω and R_iso = 2 * {z0:.0f} = {r_iso:.1f} Ω.", "tags": ["wilkinson", "impedance"], "difficulty": "core"},
+            {"id": "Q2", "question": "Why does an ideal Wilkinson divider not lose half its power in the 100 Ω resistor when fed at Port 1?", "answer": "Port 1 excites pure even mode: Ports 2 and 3 have equal voltage and phase, so zero voltage drops across R_iso and zero power is dissipated.", "tags": ["even_mode", "wilkinson"], "difficulty": "core"},
+            {"id": "Q3", "question": "In odd-mode analysis (+1 V at Port 2, -1 V at Port 3), what boundary condition appears along the center symmetry plane?", "answer": "An electric wall (virtual ground, V = 0) appears at Port 1 and at the midpoint of R_iso, terminating each half-circuit in R_iso/2 = 50 Ω.", "tags": ["odd_mode", "isolation"], "difficulty": "core"},
+            {"id": "Q4", "question": "What happens to the shorted quarter-wave transmission line stub seen at Port 2 during odd-mode excitation at f_0?", "answer": "A λ_g/4 line terminated in a virtual short at Port 1 transforms to an infinite open-circuit impedance at Port 2, leaving only R_iso/2 = 50 Ω.", "tags": ["quarter_wave", "odd_mode"], "difficulty": "applied"},
+            {"id": "Q5", "question": "On a 2-port VNA, what is the critical setup rule when measuring S21 or S23 of a 3-port Wilkinson divider?", "answer": "Terminate the unused third port with a precision 50 Ω load; leaving it open reflects energy back and corrupts both S21 and S23.", "tags": ["vna", "lab_debug"], "difficulty": "lab_debug"},
+        ],
+        units_glossary=[
+            {"symbol": "Ω", "name": "Ohm", "convention": f"System ({z0:.0f} Ω), branch ({z_arm:.2f} Ω), and isolation ({r_iso:.0f} Ω) impedance."},
+            {"symbol": "dB", "name": "Decibel", "convention": "Logarithmic S-parameter scale (-3.01 dB split, > 20 dB isolation)."},
+            {"symbol": "GHz", "name": "Gigahertz", "convention": "Center operating frequency unit."},
+            {"symbol": "λ", "name": "Guided Wavelength", "convention": "Microstrip wavelength setting quarter-wave arm length λ_g/4."},
+        ],
     )
 
-    if is_patch_or_antenna:
+
+def _build_hfss_port_s11_concept(topic_title: str, topic_slug: str, parsed: dict[str, Any]) -> dict[str, Any]:
+    """Dynamic builder for HFSS Lumped Port / Negative S11 & Passivity Diagnostics."""
+    f_ghz = parsed["frequency_ghz"] or 2.4
+    eps_r = parsed["eps_r"] or 3.48
+    z0 = parsed["z0_ohm"]
+    f_min, f_max, f_step = _freq_bounds(f_ghz)
+
+    return _assemble_generic_concept(
+        topic_title=topic_title,
+        topic_slug=topic_slug,
+        domain_category="transmission_lines",
+        keywords=[
+            "HFSS lumped port",
+            "negative S11",
+            "passivity",
+            "integration line",
+            "return loss",
+            "port renormalization",
+        ],
+        intuition={
+            "summary_30s": (
+                f"When diagnosing '{topic_title}', first separate log-magnitude dB from linear/real S11! "
+                "In decibels, S11 (dB) = 20 log10(|Γ|) MUST be negative (e.g., -10 dB to -30 dB) for any passive "
+                "antenna or circuit because |Γ| <= 1; positive S11 (dB) > 0 dB is non-physical and signals a mesh "
+                "or port-boundary error. Conversely, if linear complex S11 has a negative real part (Re(Γ) < 0), "
+                "the port sees Z_in < Z_0, a capacitive reactance, or a reversed/oversized lumped-port integration line."
+            ),
+            "physical_analogy": (
+                "Think of S11 in dB like an echo volume meter relative to your shout: a softer echo is always a "
+                "negative dB number (-15 dB means almost no echo). A positive dB echo would mean the wall created "
+                "free energy out of nowhere—a sure sign the measurement microphone (HFSS lumped port) is miswired."
+            ),
+            "key_takeaways": [
+                "S11 in dB = 20 log10(|Γ|) is ALWAYS <= 0 dB for passive structures; -10 dB means 10% power reflected (90% accepted), and -20 dB means 1% reflected.",
+                "If S11 in dB rises above 0 dB (|S11| > 1), HFSS has violated passivity due to under-converged meshing, an airbox closer than λ_0/4, or a lumped port intersecting PEC.",
+                "If linear Re(S11) < 0 (Γ < 0, phase near 180°), the load impedance is lower than Z_0 (Z_in < 50 Ω) or the lumped-port integration line / de-embedding phase is shifted.",
+                "Every HFSS lumped port must span cleanly between signal trace and reference ground, with its integration line pointing strictly from ground to signal and width <= λ_g/10.",
+                "Always verify Passivity (|S11|^2 + |S21|^2 <= 1) and run a Discrete frequency point when an Interpolating sweep produces spikes > 0 dB.",
+            ],
+            "common_misconceptions": [
+                {
+                    "misconception": "A negative S11 value in dB (like -18 dB) indicates an error or negative resistance in HFSS.",
+                    "correction": (
+                        "False: passive reflection magnitude satisfies 0 <= |S11| <= 1, so 20 log10(|S11|) is always "
+                        "negative (or 0 dB for total reflection). More negative dB means better impedance matching."
+                    ),
+                },
+                {
+                    "misconception": "A lumped port can be placed anywhere as an arbitrary huge sheet without affecting impedance.",
+                    "correction": (
+                        "An oversized lumped port sheet acts as an unintended radiating/inductive aperture and couples "
+                        "parasitic shunt capacitance, skewing both Re(S11) and resonant frequency."
+                    ),
+                },
+            ],
+        },
+        equations=[
+            {
+                "id": "eq1",
+                "step_number": 1,
+                "title": "Passive Reflection Coefficient & Negative dB Convention",
+                "latex": r"S_{11,\mathrm{dB}} = 20 \log_{10} |\Gamma| \leq 0\,\mathrm{dB}, \quad |\Gamma| = \left|\frac{Z_{\mathrm{in}} - Z_0}{Z_{\mathrm{in}} + Z_0}\right| \leq 1",
+                "derivation_notes": (
+                    "Energy conservation requires reflected power |Γ|^2 P_inc <= P_inc for passive networks, forcing "
+                    "log-magnitude S11 (dB) to be negative everywhere except lossless open/short extremes (0 dB)."
+                ),
+                "variables": [
+                    {"symbol": "S_11,dB", "meaning": "Input reflection coefficient in decibels", "unit": "dB"},
+                    {"symbol": "Γ", "meaning": "Complex linear reflection coefficient", "unit": "dimensionless"},
+                    {"symbol": "Z_in", "meaning": "Simulated port input impedance", "unit": "Ω"},
+                    {"symbol": "Z_0", "meaning": "Port renormalization impedance", "unit": "Ω"},
+                ],
+                "typical_value_example": (
+                    f"At Z_0 = {z0:.0f} Ω, a matched antenna with Z_in = 45 + j3 Ω gives Γ = -0.051 + j0.033 "
+                    "(negative real part!) and S11 = 20 log10(0.061) = -24.3 dB."
+                ),
+            },
+            {
+                "id": "eq2",
+                "step_number": 2,
+                "title": "Linear Negative Real S11 When Z_in < Z_0",
+                "latex": r"\mathrm{Re}(\Gamma) < 0 \Leftrightarrow |Z_{\mathrm{in}}|^2 < Z_0^2 \quad (\mathrm{e.g.,}\; R_{\mathrm{in}} < Z_0)",
+                "derivation_notes": (
+                    "Expanding Γ = (Z_in - Z_0)/(Z_in + Z_0) shows its real part is (|Z_in|^2 - Z_0^2)/|Z_in + Z_0|^2, "
+                    "which turns negative whenever the DUT presents lower impedance than the 50 Ω port reference."
+                ),
+                "variables": [
+                    {"symbol": "Re(Γ)", "meaning": "Real part of linear complex S11", "unit": "dimensionless"},
+                    {"symbol": "|Z_in|", "meaning": "Magnitude of port input impedance", "unit": "Ω"},
+                ],
+                "typical_value_example": (
+                    "A 25 Ω load on a 50 Ω lumped port yields linear S11 = -0.333 ∠ 180° and S11 = -9.54 dB."
+                ),
+            },
+            {
+                "id": "eq3",
+                "step_number": 3,
+                "title": "HFSS Passivity & Unitarity Check",
+                "latex": r"\sum_{i=1}^{N} |S_{i1}|^2 \leq 1 \quad (\mathrm{1-port:}\; |S_{11}| \leq 1)",
+                "derivation_notes": (
+                    "Checking passivity across all sweep points immediately flags numerical errors from coarse meshes, "
+                    "poor radiation boundaries, or unstable interpolating sweeps."
+                ),
+                "variables": [
+                    {"symbol": "|S_i1|^2", "meaning": "Normalized power scattered into port i from port 1", "unit": "dimensionless"},
+                ],
+                "typical_value_example": (
+                    "If HFSS plots S11 = +0.4 dB (|Γ| = 1.047), |S11|^2 = 1.096 > 1 indicates numerical non-passivity."
+                ),
+            },
+            {
+                "id": "eq4",
+                "step_number": 4,
+                "title": "Lumped Port Parasitic Inductance & Airbox Clearance",
+                "latex": r"d_{\mathrm{airbox}} \geq \frac{\lambda_0}{4} = \frac{c}{4 f_{\mathrm{min}}}, \quad w_{\mathrm{port}} \ll \frac{\lambda_g}{10}",
+                "derivation_notes": (
+                    "Placing a radiation boundary closer than λ_0/4 corrupts reactive near fields and port impedance; "
+                    "keeping the lumped port sheet compact avoids excess parasitic inductance L_port."
+                ),
+                "variables": [
+                    {"symbol": "d_airbox", "meaning": "Minimum spacing from radiator to radiation/PML box", "unit": "m"},
+                    {"symbol": "w_port", "meaning": "Lumped port sheet width", "unit": "m"},
+                ],
+                "typical_value_example": (
+                    f"At f = {f_ghz:.2f} GHz, λ_0/4 = {299.792458 / (4.0 * f_ghz):.1f} mm minimum airbox clearance."
+                ),
+            },
+        ],
+        physical_parameters=[
+            {
+                "name": "frequency_ghz",
+                "label": "Sweep Frequency",
+                "symbol": "f",
+                "unit": "GHz",
+                "min": f_min,
+                "max": f_max,
+                "default": f_ghz,
+                "step": f_step,
+                "description": "Simulation frequency for checking airbox λ_0/4 clearance and port electrical size.",
+                "interactive_slider": True,
+            },
+            {
+                "name": "eps_r",
+                "label": "Substrate Permittivity",
+                "symbol": "ε_r",
+                "unit": "dimensionless",
+                "min": 1.0,
+                "max": 10.5,
+                "default": eps_r,
+                "step": 0.1,
+                "description": "Substrate permittivity governing trace impedance and guided wavelength λ_g.",
+                "interactive_slider": True,
+            },
+            {
+                "name": "attenuation_db_m",
+                "label": "Line Loss Rate",
+                "symbol": "α_dB",
+                "unit": "dB/m",
+                "min": 0.0,
+                "max": 10.0,
+                "default": 1.2,
+                "step": 0.2,
+                "description": "Feed attenuation damping reflected port amplitude.",
+                "interactive_slider": True,
+            },
+            {
+                "name": "z0_ohm",
+                "label": "Port Renorm Z_0",
+                "symbol": "Z_0",
+                "unit": "Ω",
+                "min": 25.0,
+                "max": 100.0,
+                "default": z0,
+                "step": 1.0,
+                "description": "HFSS Lumped Port renormalization impedance.",
+                "interactive_slider": False,
+            },
+        ],
+        summary_table={
+            "caption": "Interpreting S11 Signs & Values in Ansys HFSS Lumped Port Reports",
+            "headers": ["Report Quantity", "Observed Value", "Physical Meaning", "Action Needed"],
+            "rows": [
+                ["dB(S(1,1))", "-15 dB to -30 dB", "Good 50 Ω match (|Γ| = 0.03–0.18)", "Normal passive behavior; none"],
+                ["dB(S(1,1))", "-2 dB to -0.1 dB", "High reflection / mismatch", "Check feed position or matching"],
+                ["dB(S(1,1))", "> 0.0 dB (positive!)", "Passivity violation (|Γ| > 1)", "Tighten Max Delta S <= 0.01 & check airbox"],
+                ["re(S(1,1)) linear", "< 0 (e.g. -0.35)", "Z_in < Z_0 or reversed phase", "Check trace width & port integration line"],
+            ],
+        },
+        hfss_lab_insights={
+            "ansys_hfss_setup": [
+                "Verify the Lumped Port rectangle matches the microstrip trace width (or coax gap) and touches both the signal conductor and ground plane without overlapping PEC side walls.",
+                "Draw the Integration Line straight from ground (lower potential) to signal trace (higher potential), set Full Port Impedance to 50 Ω, and check 'Renormalize All Modes'.",
+                "Set Solution Setup Max Delta S <= 0.01 with Minimum Converged Passes >= 2, and keep Radiation airbox >= λ_0/4 away from all conductors.",
+            ],
+            "hardware_vna_tips": [
+                "Compare HFSS dB(S11) directly against VNA Log-Mag S11 (also negative dB) and verify Smith Chart impedance Z_in = R + jX matches physical intuition.",
+                "If VNA S11 is shifted relative to HFSS, check SMA launch solder fillet and use VNA port extension or TDR gating to separate launch inductance.",
+                "Confirm Return Loss (positive dB = -S11_dB) vs. S11 log-magnitude (negative dB) in test reports so teams never confuse sign conventions.",
+            ],
+            "debugging_checklist": [
+                {
+                    "symptom": "dB(S11) shows positive values (+0.2 to +2 dB) near a sharp spike",
+                    "likely_cause": "Interpolating frequency sweep polynomial overshoot or poorly converged tetrahedral mesh.",
+                    "fix": "Switch sweep type to Discrete at the spike frequency and tighten Max Delta S to 0.005–0.01.",
+                },
+                {
+                    "symptom": "Linear S11 phase is 180° inverted or real(S11) is negative across all frequencies",
+                    "likely_cause": "Z_in < 50 Ω (trace too wide) or integration line orientation / de-embedding distance mismatch.",
+                    "fix": "Plot Active Z(1) / Port Zo(1) in HFSS to verify trace Z_0 ≈ 50 Ω and inspect integration line arrow.",
+                },
+                {
+                    "symptom": "Lumped port warning: 'Port touches non-manifold edge or PEC boundary'",
+                    "likely_cause": "Port sheet extends past the dielectric substrate into surrounding metal or airbox face.",
+                    "fix": "Trim port height strictly to substrate thickness h and ensure only the top/bottom edges contact signal and ground.",
+                },
+            ],
+        },
+        storyboard_title=f"{topic_title} — Lumped Port Wave & Reflection Phase",
+        storyboard_subtitle=f"Passivity check |Γ| <= 1, negative dB(S11) convention, and Z_in vs. {z0:.0f} Ω boundary at {f_ghz:.2f} GHz",
+        visual_elements=[
+            {"id": "e_wave", "label": "Incident Port Wave", "color_hex": "#2563EB", "description": "Excitation launched from the HFSS lumped port into the feed."},
+            {"id": "h_wave", "label": "Reflected Wave Γ", "color_hex": "#DC2626", "description": "Reflected signal whose negative dB magnitude measures match quality."},
+            {"id": "atten_env", "label": "Passivity Bound", "color_hex": "#059669", "description": "Passive boundary |Γ| <= 1 ensuring S11_dB <= 0 dB."},
+        ],
+        readout_metrics=[
+            {"key": "frequency_ghz", "label": "Test Freq f", "unit": "GHz", "formula_note": "HFSS sweep point"},
+            {"key": "lambda_g_mm", "label": "Guided λ_g", "unit": "mm", "formula_note": "c / (f sqrt(ε_r))"},
+            {"key": "vp_over_c", "label": "Speed v_p / c", "unit": "dimensionless", "formula_note": "1 / sqrt(ε_r)"},
+            {"key": "eta_ohm", "label": "Medium η", "unit": "Ω", "formula_note": "376.73 / sqrt(ε_r)"},
+        ],
+        keyframes={
+            "frame_start": {"filename": "frame_start.png", "t_norm": 0.0, "caption": "Lumped port launches incident wave with integration line ground -> signal.", "annotation": "ωt = 0° | Lumped Port Excitation"},
+            "frame_mid": {"filename": "frame_mid.png", "t_norm": 0.25, "caption": "Impedance discontinuity Z_in vs. Z_0 sets linear Γ sign and negative dB(S11).", "annotation": "ωt = 90° | Port Boundary Reflection"},
+            "frame_peak": {"filename": "frame_peak.png", "t_norm": 0.5, "caption": "Converged passive mesh guarantees |S11| <= 1 (S11 <= 0 dB).", "annotation": "ωt = 180° | Passivity Verified"},
+        },
+        beats=[
+            {"t_start": 0.0, "t_end": 0.34, "narration": "A properly sized lumped port injects TEM-like energy along the integration line from ground to signal.", "highlight": "Lumped port excitation"},
+            {"t_start": 0.34, "t_end": 0.67, "narration": "Any passive match yields |Γ| < 1, so S11 in dB is inherently negative (e.g., -18 dB).", "highlight": "Negative dB convention"},
+            {"t_start": 0.67, "t_end": 1.0, "narration": "If linear Re(S11) < 0, Z_in is below 50 Ω; if dB(S11) > 0, fix mesh convergence or airbox spacing.", "highlight": "HFSS port debugging"},
+        ],
+        cue_cards=[
+            {"id": "Q1", "question": "Is a negative value like S11 = -18 dB in HFSS normal for a passive antenna, and what |Γ| does it correspond to?", "answer": "Yes—completely normal and desired! |Γ| = 10^(-18/20) = 0.126, meaning only 1.6% of power is reflected and 98.4% enters the antenna.", "tags": ["s11", "hfss", "return_loss"], "difficulty": "core"},
+            {"id": "Q2", "question": "When does HFSS report a positive S11 (dB > 0 dB) on a passive structure, and how do you fix it?", "answer": "Positive dB(S11) violates passivity due to under-converged adaptive meshing, an airbox < λ_0/4, or interpolating sweep overshoot. Tighten Max Delta S <= 0.01 and verify with a Discrete point.", "tags": ["passivity", "hfss", "lab_debug"], "difficulty": "lab_debug"},
+            {"id": "Q3", "question": "What does a negative REAL part of linear complex S11 (e.g., Γ = -0.33 + j0) physically tell you about Z_in?", "answer": "It means |Z_in| < Z_0 (for purely real load, R_in < 50 Ω, e.g. 25 Ω gives Γ = -0.333) or the electrical reference plane shifted phase by 180°.", "tags": ["reflection_coefficient", "impedance"], "difficulty": "applied"},
+            {"id": "Q4", "question": "How should the integration line of an HFSS Lumped Port on a microstrip feed be drawn?", "answer": "Draw it vertically from the reference ground conductor to the signal trace conductor, centered along the port sheet, with renormalization set to 50 Ω.", "tags": ["lumped_port", "hfss"], "difficulty": "core"},
+            {"id": "Q5", "question": "Why should a lumped port sheet width never be much wider than the microstrip trace?", "answer": "An overly wide lumped port sheet introduces spurious shunt capacitance and parallel-plate radiation modes that distort S11 and resonant frequency.", "tags": ["lumped_port", "parasitics"], "difficulty": "lab_debug"},
+        ],
+        units_glossary=[
+            {"symbol": "dB", "name": "Decibel", "convention": "Log-magnitude S11 unit: S11_dB = 20 log10(|Γ|) <= 0 dB for passive ports."},
+            {"symbol": "Ω", "name": "Ohm", "convention": "Port renormalization and input impedance unit (50 Ω)."},
+            {"symbol": "GHz", "name": "Gigahertz", "convention": "HFSS frequency sweep unit."},
+            {"symbol": "λ", "name": "Wavelength", "convention": "Used to size radiation airbox (>= λ_0/4) and port dimensions (<< λ_g/10)."},
+        ],
+    )
+
+
+def _build_link_budget_concept(topic_title: str, topic_slug: str, parsed: dict[str, Any]) -> dict[str, Any]:
+    """Dynamic builder for Friis / mmWave Backhaul Link Budget calculations."""
+    f_ghz = parsed["frequency_ghz"] or 28.0
+    d_km = parsed["distance_km"] or 1.2
+    c0 = 2.99792458e8
+    lam0_mm = (c0 / (f_ghz * 1e9)) * 1e3
+    fspl_db = 20.0 * math.log10(max(1e-4, d_km)) + 20.0 * math.log10(max(0.01, f_ghz)) + 92.45
+    # Realistic backhaul parameters scaled for mmWave vs sub-6
+    p_tx_dbm = 23.0 if f_ghz >= 10.0 else 30.0
+    g_tx_dbi = 34.0 if f_ghz >= 10.0 else 18.0
+    g_rx_dbi = 34.0 if f_ghz >= 10.0 else 18.0
+    l_misc_db = 2.0
+    l_atm_rain_db = round(4.2 * d_km, 2) if f_ghz >= 20.0 else round(0.5 * d_km, 2)
+    bw_mhz = 400.0 if f_ghz >= 10.0 else 100.0
+    nf_db = 5.0
+    eirp_dbm = p_tx_dbm + g_tx_dbi - 1.0
+    p_rx_dbm = p_tx_dbm + g_tx_dbi + g_rx_dbi - fspl_db - l_misc_db - l_atm_rain_db
+    noise_dbm = -174.0 + 10.0 * math.log10(bw_mhz * 1e6) + nf_db
+    snr_db = p_rx_dbm - noise_dbm
+    f_min, f_max, f_step = _freq_bounds(f_ghz)
+
+    return _assemble_generic_concept(
+        topic_title=topic_title,
+        topic_slug=topic_slug,
+        domain_category="rf_systems_general",
+        keywords=[
+            "link budget",
+            "Friis equation",
+            "FSPL",
+            "mmWave backhaul",
+            "EIRP",
+            "rain fade margin",
+        ],
+        intuition={
+            "summary_30s": (
+                f"{topic_title} tracks every dB of RF power from the transmitter PA through antenna gains, "
+                f"geometric spreading loss (FSPL = {fspl_db:.2f} dB at {f_ghz:.2f} GHz over {d_km:.2f} km), "
+                f"and atmospheric/rain attenuation ({l_atm_rain_db:.2f} dB) down to the receiver thermal noise floor "
+                f"({noise_dbm:.2f} dBm). Because effective isotropic antenna area shrinks as λ^2, doubling "
+                "frequency quadruples FSPL (+6.02 dB), which mmWave links overcome using high-gain directional antennas."
+            ),
+            "physical_analogy": (
+                "Think of shining a flashlight across a misty valley: a wide bare bulb fades rapidly over 1.2 km "
+                "(isotropic FSPL), whereas focusing the beam with a parabolic reflector (34 dBi backhaul dish/array) "
+                "concentrates energy onto the distant receiver dish even through moderate rain mist."
+            ),
+            "key_takeaways": [
+                f"At f = {f_ghz:.2f} GHz and d = {d_km:.2f} km (λ_0 = {lam0_mm:.2f} mm), Free-Space Path Loss is FSPL = 20 log10(d_km) + 20 log10(f_GHz) + 92.45 = {fspl_db:.2f} dB.",
+                f"For a representative {bw_mhz:.0f} MHz channel with NF = {nf_db:.1f} dB, thermal noise floor is N = -174 + 10 log10(B) + NF = {noise_dbm:.2f} dBm.",
+                f"With P_tx = +{p_tx_dbm:.0f} dBm and G_tx = G_rx = {g_tx_dbi:.0f} dBi (EIRP = +{eirp_dbm:.1f} dBm), P_rx = {p_rx_dbm:.2f} dBm yields SNR = {snr_db:.2f} dB.",
+                "At 28 GHz, oxygen absorption is modest (~0.1–0.2 dB/km), whereas heavy rain (25–50 mm/h) adds 3–8 dB/km attenuation—requiring explicit fade margin.",
+                "Friis FSPL assumes Line-of-Sight (LOS) with clear first Fresnel zone (60% clearance); obstructions add severe diffraction loss.",
+            ],
+            "common_misconceptions": [
+                {
+                    "misconception": "Higher carrier frequency physically loses energy faster in empty vacuum than lower frequency.",
+                    "correction": (
+                        "Vacuum does not absorb RF energy; FSPL rises with f^2 because an isotropic receive antenna's "
+                        "effective capture aperture A_eff = λ^2 / (4π) shrinks as frequency rises."
+                    ),
+                },
+                {
+                    "misconception": "Increasing transmitter bandwidth B improves link SNR by letting more energy in.",
+                    "correction": (
+                        "Wider bandwidth admits proportionally more thermal noise (-174 dBm/Hz × B), lowering SNR by "
+                        "10 log10(B) unless transmit power or antenna gain increases."
+                    ),
+                },
+            ],
+        },
+        equations=[
+            {
+                "id": "eq1",
+                "step_number": 1,
+                "title": "Free-Space Path Loss (FSPL) in dB",
+                "latex": r"\mathrm{FSPL}_{\mathrm{dB}} = 20 \log_{10}(d_{\mathrm{km}}) + 20 \log_{10}(f_{\mathrm{GHz}}) + 92.45",
+                "derivation_notes": (
+                    "Derived from Friis transmission formula (4πd/λ)^2 with d converted to km and f to GHz, "
+                    "where 20 log10(4π × 10^12 / c) = 92.45 dB."
+                ),
+                "variables": [
+                    {"symbol": "FSPL_dB", "meaning": "Free-space path loss", "unit": "dB"},
+                    {"symbol": "d_km", "meaning": "Link distance in kilometers", "unit": "km"},
+                    {"symbol": "f_GHz", "meaning": "Carrier frequency in GHz", "unit": "GHz"},
+                ],
+                "typical_value_example": (
+                    f"At d = {d_km:.2f} km and f = {f_ghz:.2f} GHz: "
+                    f"FSPL = {20*math.log10(d_km):.2f} + {20*math.log10(f_ghz):.2f} + 92.45 = {fspl_db:.2f} dB."
+                ),
+            },
+            {
+                "id": "eq2",
+                "step_number": 2,
+                "title": "Received Power & EIRP Link Equation",
+                "latex": r"P_{\mathrm{rx,dBm}} = \mathrm{EIRP}_{\mathrm{dBm}} - \mathrm{FSPL}_{\mathrm{dB}} - L_{\mathrm{rain}} + G_{\mathrm{rx,dBi}} - L_{\mathrm{rx,dB}}",
+                "derivation_notes": (
+                    "Summing gains and subtracting losses in decibels maps transmitter output power P_tx + G_tx - L_tx "
+                    "to received power at the LNA input."
+                ),
+                "variables": [
+                    {"symbol": "P_rx,dBm", "meaning": "Received signal power", "unit": "dBm"},
+                    {"symbol": "EIRP_dBm", "meaning": "Effective Isotropic Radiated Power", "unit": "dBm"},
+                    {"symbol": "G_rx,dBi", "meaning": "Receiver antenna gain", "unit": "dBi"},
+                    {"symbol": "L_rain", "meaning": "Atmospheric and rain fade loss", "unit": "dB"},
+                ],
+                "typical_value_example": (
+                    f"With EIRP = {eirp_dbm:.1f} dBm, FSPL = {fspl_db:.2f} dB, L_rain = {l_atm_rain_db:.2f} dB, "
+                    f"G_rx = {g_rx_dbi:.0f} dBi, L_rx = 1.0 dB -> P_rx = {p_rx_dbm:.2f} dBm."
+                ),
+            },
+            {
+                "id": "eq3",
+                "step_number": 3,
+                "title": "Receiver Thermal Noise Floor & Link SNR",
+                "latex": r"N_{\mathrm{dBm}} = -174 + 10 \log_{10}(B_{\mathrm{Hz}}) + \mathrm{NF}_{\mathrm{dB}}, \quad \mathrm{SNR}_{\mathrm{dB}} = P_{\mathrm{rx,dBm}} - N_{\mathrm{dBm}}",
+                "derivation_notes": (
+                    "Room-temperature thermal noise density kT_0 = -174 dBm/Hz integrates across channel bandwidth B "
+                    "and degrades by the receiver front-end noise figure NF."
+                ),
+                "variables": [
+                    {"symbol": "N_dBm", "meaning": "Receiver noise floor", "unit": "dBm"},
+                    {"symbol": "B_Hz", "meaning": "Occupied RF channel bandwidth", "unit": "Hz"},
+                    {"symbol": "NF_dB", "meaning": "Receiver system noise figure", "unit": "dB"},
+                    {"symbol": "SNR_dB", "meaning": "Signal-to-noise ratio before modulation margin", "unit": "dB"},
+                ],
+                "typical_value_example": (
+                    f"For B = {bw_mhz:.0f} MHz and NF = {nf_db:.1f} dB: N = {noise_dbm:.2f} dBm and "
+                    f"SNR = {p_rx_dbm:.2f} - ({noise_dbm:.2f}) = {snr_db:.2f} dB."
+                ),
+            },
+            {
+                "id": "eq4",
+                "step_number": 4,
+                "title": "First Fresnel Zone Clearance Radius",
+                "latex": r"r_1 = \frac{1}{2} \sqrt{\lambda_0 \, d_{\mathrm{m}}} = 8.657 \sqrt{\frac{d_{\mathrm{km}}}{f_{\mathrm{GHz}}}}",
+                "derivation_notes": (
+                    "Maintaining at least 60% of the mid-path first Fresnel zone radius r_1 free of buildings or "
+                    "terrain prevents knife-edge diffraction loss above FSPL."
+                ),
+                "variables": [
+                    {"symbol": "r_1", "meaning": "Mid-link first Fresnel zone radius", "unit": "m"},
+                    {"symbol": "λ_0", "meaning": "Free-space wavelength", "unit": "m"},
+                ],
+                "typical_value_example": (
+                    f"Over d = {d_km:.2f} km at {f_ghz:.2f} GHz, r_1 = {8.657 * math.sqrt(d_km / f_ghz):.2f} m "
+                    f"(60% clearance = {0.6 * 8.657 * math.sqrt(d_km / f_ghz):.2f} m)."
+                ),
+            },
+        ],
+        physical_parameters=[
+            {
+                "name": "frequency_ghz",
+                "label": "Carrier Frequency",
+                "symbol": "f",
+                "unit": "GHz",
+                "min": f_min,
+                "max": f_max,
+                "default": f_ghz,
+                "step": f_step,
+                "description": f"Backhaul carrier frequency ({f_ghz:.2f} GHz -> λ_0 = {lam0_mm:.2f} mm).",
+                "interactive_slider": True,
+            },
+            {
+                "name": "eps_r",
+                "label": "Radome / Medium ε_r",
+                "symbol": "ε_r",
+                "unit": "dimensionless",
+                "min": 1.0,
+                "max": 4.0,
+                "default": 1.0,
+                "step": 0.1,
+                "description": "Propagation medium effective permittivity (1.0 = free-space air).",
+                "interactive_slider": True,
+            },
+            {
+                "name": "attenuation_db_m",
+                "label": "Atmospheric/Rain Loss",
+                "symbol": "α_rain",
+                "unit": "dB/km",
+                "min": 0.0,
+                "max": 15.0,
+                "default": round(l_atm_rain_db / max(0.1, d_km), 2),
+                "step": 0.2,
+                "description": "Specific rain + atmospheric fade rate in dB/km.",
+                "interactive_slider": True,
+            },
+            {
+                "name": "distance_km",
+                "label": "Link Distance",
+                "symbol": "d",
+                "unit": "km",
+                "min": 0.1,
+                "max": max(5.0, round(d_km * 3.0, 1)),
+                "default": d_km,
+                "step": 0.1,
+                "description": "Line-of-sight hop distance between Tx and Rx backhaul towers.",
+                "interactive_slider": False,
+            },
+        ],
+        summary_table={
+            "caption": f"Computed {f_ghz:.2f} GHz Link Budget Summary Over {d_km:.2f} km",
+            "headers": ["Link Stage", "Assumption / Formula", "Value", "Running Power / Margin"],
+            "rows": [
+                ["Tx Power + Antenna Gain", f"P_tx={p_tx_dbm:.0f} dBm, G_tx={g_tx_dbi:.0f} dBi, L_tx=1 dB", f"+{eirp_dbm:.1f} dBm", "EIRP"],
+                ["Free-Space Path Loss", f"{d_km:.2f} km @ {f_ghz:.2f} GHz", f"-{fspl_db:.2f} dB", f"{eirp_dbm - fspl_db:.2f} dBm"],
+                ["Rain + Misc Loss", f"L_rain={l_atm_rain_db:.2f} dB, L_rx=1 dB", f"-{l_atm_rain_db + 1.0:.2f} dB", f"{p_rx_dbm - g_rx_dbi:.2f} dBm"],
+                ["Rx Gain & Thermal Noise", f"G_rx={g_rx_dbi:.0f} dBi; B={bw_mhz:.0f} MHz, NF={nf_db:.1f} dB", f"N={noise_dbm:.2f} dBm", f"P_rx={p_rx_dbm:.2f} dBm (SNR {snr_db:.1f} dB)"],
+            ],
+        },
+        hfss_lab_insights={
+            "ansys_hfss_setup": [
+                "Use HFSS + SBR+ (Shooting and Bouncing Rays) to simulate antenna-to-radome sidelobes and rooftop multipath reflections across the 28 GHz urban canyon.",
+                "Verify array/horn cross-polarization discrimination (> 25 dB) and sidelobe envelope against ETSI Class 3/4 backhaul masks.",
+                "Include radome thickness (~λ_g/2) and rain-film water layer sensitivity in parametric sweeps to prevent wet-radome gain collapse.",
+            ],
+            "hardware_vna_tips": [
+                "Verify Tx/Rx phased-array or parabolic feed VSWR (< 1.5:1 / S11 < -14 dB) at 28 GHz using calibrated 2.92 mm (K-type) connectors.",
+                "Measure PA 1 dB compression (P1dB) and EVM backoff (~6–8 dB for 256-QAM OFDM) rather than driving the link at saturated CW output power.",
+                "Align narrow-beam (~2°–3° HPBW) backhaul antennas with optical/RSSI peaking so pointing error stays below 0.5 dB.",
+            ],
+            "debugging_checklist": [
+                {
+                    "symptom": "Link drops completely during heavy rainstorms despite clear-sky SNR > 40 dB",
+                    "likely_cause": "Underestimated ITU-R P.838 specific rain attenuation at 28 GHz plus wet-radome film loss.",
+                    "fix": "Allocate >= 10–15 dB rain fade margin, enable Adaptive Coding & Modulation (ACM), and use hydrophobic radomes.",
+                },
+                {
+                    "symptom": "Received power is 8–12 dB lower than Friis calculation even in dry clear sky",
+                    "likely_cause": "Antenna pointing misalignment (2° off boresight on a 34 dBi beam) or Fresnel zone obstruction.",
+                    "fix": "Re-align azimuth/elevation for peak RSSI and verify 60% first Fresnel clearance along the path profile.",
+                },
+                {
+                    "symptom": "High-order 256-QAM constellation shows error floor despite high RSSI",
+                    "likely_cause": "PA nonlinearity (insufficient OBO) or LO phase noise at 28 GHz.",
+                    "fix": "Back off Tx power by 2–3 dB and verify ACLR/EVM on a spectrum analyzer.",
+                },
+            ],
+        },
+        storyboard_title=f"{topic_title} — Wave Spreading & Path Loss",
+        storyboard_subtitle=f"{f_ghz:.2f} GHz propagation over {d_km:.2f} km (FSPL = {fspl_db:.2f} dB, λ_0 = {lam0_mm:.2f} mm)",
+        visual_elements=[
+            {"id": "e_wave", "label": "Tx Carrier Wave", "color_hex": "#2563EB", "description": "28 GHz carrier launched with high directional EIRP."},
+            {"id": "h_wave", "label": "Magnetic Component", "color_hex": "#DC2626", "description": "Coupled orthogonal magnetic field in free space."},
+            {"id": "atten_env", "label": "Path + Rain Decay", "color_hex": "#059669", "description": "Combined FSPL spreading and rain attenuation envelope."},
+        ],
+        readout_metrics=[
+            {"key": "frequency_ghz", "label": "Carrier Freq f", "unit": "GHz", "formula_note": "Backhaul RF band"},
+            {"key": "lambda_g_mm", "label": "Wavelength λ_0", "unit": "mm", "formula_note": "c / f"},
+            {"key": "vp_over_c", "label": "Speed v_p / c", "unit": "dimensionless", "formula_note": "1.0 in air"},
+            {"key": "eta_ohm", "label": "Free-Space η_0", "unit": "Ω", "formula_note": "376.73 Ω"},
+        ],
+        keyframes={
+            "frame_start": {"filename": "frame_start.png", "t_norm": 0.0, "caption": f"Tx aperture launches +{eirp_dbm:.1f} dBm EIRP at {f_ghz:.2f} GHz.", "annotation": "t = 0 | High-Gain mmWave Launch"},
+            "frame_mid": {"filename": "frame_mid.png", "t_norm": 0.25, "caption": f"Wavefront spreads across {d_km:.2f} km encountering FSPL = {fspl_db:.2f} dB and rain fade.", "annotation": "Mid-Hop | FSPL & Rain Fade"},
+            "frame_peak": {"filename": "frame_peak.png", "t_norm": 0.5, "caption": f"Rx aperture recovers P_rx = {p_rx_dbm:.2f} dBm ({snr_db:.1f} dB SNR over {noise_dbm:.2f} dBm noise).", "annotation": "Rx Aperture | Link Margin"},
+        },
+        beats=[
+            {"t_start": 0.0, "t_end": 0.34, "narration": f"A {g_tx_dbi:.0f} dBi directional antenna focuses +{p_tx_dbm:.0f} dBm Tx power into +{eirp_dbm:.1f} dBm EIRP.", "highlight": "Directional mmWave EIRP"},
+            {"t_start": 0.34, "t_end": 0.67, "narration": f"Across {d_km:.2f} km at {f_ghz:.2f} GHz, FSPL reaches {fspl_db:.2f} dB plus rain attenuation.", "highlight": "Friis path loss & rain fade"},
+            {"t_start": 0.67, "t_end": 1.0, "narration": f"Receiver gain recovers {p_rx_dbm:.2f} dBm, delivering {snr_db:.1f} dB SNR above thermal noise.", "highlight": "Thermal noise floor & SNR"},
+        ],
+        cue_cards=[
+            {"id": "Q1", "question": f"Calculate the exact Free-Space Path Loss (FSPL) at {f_ghz:.2f} GHz over {d_km:.2f} km.", "answer": f"FSPL = 20 log10({d_km:.2f}) + 20 log10({f_ghz:.2f}) + 92.45 = {fspl_db:.2f} dB.", "tags": ["fspl", "link_budget"], "difficulty": "core"},
+            {"id": "Q2", "question": "By how many dB does FSPL increase if carrier frequency doubles from 14 GHz to 28 GHz at fixed distance?", "answer": "20 log10(2) = 6.02 dB higher FSPL, because receive aperture area shrinks as λ^2.", "tags": ["friis", "mmwave"], "difficulty": "core"},
+            {"id": "Q3", "question": f"What is the thermal noise floor in a {bw_mhz:.0f} MHz channel with a {nf_db:.1f} dB receiver noise figure?", "answer": f"N = -174 + 10 log10({bw_mhz:.0f}e6) + {nf_db:.1f} = {noise_dbm:.2f} dBm.", "tags": ["noise_floor", "receiver"], "difficulty": "applied"},
+            {"id": "Q4", "question": "Why must mmWave 28 GHz backhaul links reserve a larger rain fade margin than 2.4 GHz links?", "answer": "Raindrop diameters (~1–4 mm) approach the 10.7 mm wavelength at 28 GHz, causing strong Mie scattering and absorption (several dB/km).", "tags": ["rain_fade", "propagation"], "difficulty": "applied"},
+            {"id": "Q5", "question": "Why can two 34 dBi parabolic antennas restore link margin at 28 GHz compared to 2.4 GHz?", "answer": "For fixed physical dish diameter D, gain G = η_ap (π D / λ)^2 scales as f^2 (+6 dB per octave per dish), more than offsetting the +6 dB FSPL increase.", "tags": ["antenna_gain", "mmwave"], "difficulty": "lab_debug"},
+        ],
+        units_glossary=[
+            {"symbol": "dBm", "name": "Decibel-Milliwatt", "convention": "Absolute RF power relative to 1 mW (0 dBm = 1 mW)."},
+            {"symbol": "dBi", "name": "Decibels Isotropic", "convention": "Directional antenna gain relative to an isotropic radiator."},
+            {"symbol": "dB", "name": "Decibel", "convention": "Path loss, noise figure, SNR, and fade margin unit."},
+            {"symbol": "GHz", "name": "Gigahertz", "convention": "Carrier frequency unit."},
+            {"symbol": "km", "name": "Kilometer", "convention": "Hop distance unit in FSPL."},
+        ],
+    )
+
+
+def _build_ebg_metamaterial_concept(topic_title: str, topic_slug: str, parsed: dict[str, Any]) -> dict[str, Any]:
+    """Dynamic builder for EBG / High-Impedance Surface (HIS) Metamaterial Surface-Wave Suppression."""
+    f_ghz = parsed["frequency_ghz"] or 5.8
+    sub_name = parsed["substrate_name"] or "Rogers RO4350B"
+    eps_r = parsed["eps_r"] or 3.48
+    h_mm = parsed["substrate_h_mm"] or 1.524
+    c0 = 2.99792458e8
+    mu0 = 4.0 * math.pi * 1e-7
+    eps0 = 8.854187817e-12
+    lam0_mm = (c0 / (f_ghz * 1e9)) * 1e3
+    # Sievenpiper mushroom EBG analytical sizing targeting f_0
+    l_h = mu0 * (h_mm * 1e-3)  # H
+    c_req_pf = (1.0 / (((2.0 * math.pi * f_ghz * 1e9) ** 2) * l_h)) * 1e12
+    period_mm = round(lam0_mm / 8.0, 2)
+    gap_mm = max(0.2, round(period_mm * 0.08, 2))
+    patch_w_mm = round(period_mm - gap_mm, 2)
+    c_est_pf = (
+        (patch_w_mm * 1e-3 * eps0 * (1.0 + eps_r) / math.pi)
+        * math.acosh(max(1.1, period_mm / gap_mm))
+        * 1e12
+    )
+    fbw_his_pct = (1.0 / 376.73) * math.sqrt(l_h / max(1e-15, c_req_pf * 1e-12)) * 100.0
+    f_min, f_max, f_step = _freq_bounds(f_ghz)
+
+    return _assemble_generic_concept(
+        topic_title=topic_title,
+        topic_slug=topic_slug,
+        domain_category="mimo_isolation",
+        keywords=[
+            "EBG metamaterial",
+            "surface wave suppression",
+            "high-impedance surface",
+            "Sievenpiper mushroom",
+            "patch array coupling",
+            sub_name,
+        ],
+        intuition={
+            "summary_30s": (
+                f"{topic_title} uses a sub-wavelength periodic lattice of metal patches (with or without grounding vias) "
+                "to create an electromagnetic bandgap (EBG) that blocks lateral TM_0 / TE_1 surface waves inside the "
+                "antenna substrate. Each mushroom cell acts as a parallel LC tank whose surface impedance Z_s -> ∞ "
+                f"at resonance f_0 = {f_ghz:.2f} GHz (Artificial Magnetic Conductor behavior). Blocking surface waves "
+                "cuts mutual coupling |S21| between neighboring patch elements by 10–25 dB and eliminates edge diffraction ripples."
+            ),
+            "physical_analogy": (
+                "Think of placing tuned Helmholtz acoustic resonators in the floor between two microphones on a drumhead: "
+                "sound vibrations trying to crawl sideways through the board get trapped and reflected back by the "
+                "resonator bandgap, leaving each microphone isolated while still hearing sound from open air above."
+            ),
+            "key_takeaways": [
+                "The dominant TM_0 surface mode in any grounded dielectric slab has ZERO cutoff frequency (f_c = 0), so thick/high-ε_r substrates always launch lateral surface waves.",
+                "In a Sievenpiper mushroom EBG, vertical vias provide sheet inductance L ≈ μ_0 h while narrow gaps g between adjacent patches provide sheet capacitance C.",
+                "Within the parallel-LC stopband around f_0 = 1 / (2π sqrt(LC)), surface impedance Z_s = jωL / (1 - ω^2 LC) suppresses both TM and TE bound surface waves.",
+                "Placing 2–3 rows of EBG cells between patch array elements at λ_0/2 spacing typically improves port isolation (-|S21|) by 10–25 dB and prevents phased-array scan blindness.",
+                "An EBG also acts as an Artificial Magnetic Conductor (AMC, reflection phase 0° instead of 180°), allowing low-profile antennas within λ_0/20 of the ground.",
+            ],
+            "common_misconceptions": [
+                {
+                    "misconception": "EBG cells must be half a free-space wavelength (λ_0/2) wide like Bragg photonic crystals.",
+                    "correction": (
+                        "Sub-wavelength LC mushroom EBG cells are typically only λ_0/10 to λ_0/6 wide—compact enough "
+                        "to fit 2–3 rows cleanly inside a λ_0/2 patch-array element pitch."
+                    ),
+                },
+                {
+                    "misconception": "Adding EBG cells between patches improves isolation without affecting element resonant frequency.",
+                    "correction": (
+                        "Nearby EBG metallization adds reactive loading to patch fringing edges; keep >= λ_0/10 clearance "
+                        "from radiating edges or slightly re-tune patch length L in HFSS."
+                    ),
+                },
+            ],
+        },
+        equations=[
+            {
+                "id": "eq1",
+                "step_number": 1,
+                "title": "Effective LC Surface Impedance of a Mushroom EBG",
+                "latex": r"Z_s(\omega) = \frac{j \omega L}{1 - \omega^2 L C}, \quad f_0 = \frac{1}{2\pi \sqrt{L C}}",
+                "derivation_notes": (
+                    "Modeling the periodic array as a shunt LC tank over the ground plane yields an inductive "
+                    "surface below f_0 (supporting TM waves) and a capacitive surface above f_0, opening a high-impedance bandgap near f_0."
+                ),
+                "variables": [
+                    {"symbol": "Z_s", "meaning": "Effective surface impedance of EBG layer", "unit": "Ω"},
+                    {"symbol": "L", "meaning": "Effective sheet inductance from via height h", "unit": "H"},
+                    {"symbol": "C", "meaning": "Effective gap capacitance between patches", "unit": "F"},
+                    {"symbol": "f_0", "meaning": "Center frequency of EBG bandgap", "unit": "Hz"},
+                ],
+                "typical_value_example": (
+                    f"On {sub_name} (h = {h_mm:.2f} mm), L ≈ μ_0 h = {l_h*1e9:.2f} nH; targeting f_0 = {f_ghz:.2f} GHz "
+                    f"requires C ≈ {c_req_pf:.3f} pF."
+                ),
+            },
+            {
+                "id": "eq2",
+                "step_number": 2,
+                "title": "Sievenpiper Mushroom Inductance & Gap Capacitance",
+                "latex": r"L = \mu_0 h, \quad C = \frac{w \varepsilon_0 (1 + \varepsilon_r)}{\pi} \cosh^{-1}\left(\frac{w + g}{g}\right)",
+                "derivation_notes": (
+                    "Magnetic flux looping between neighboring patches through the ground vias sets L = μ_0 h, while "
+                    "conformal mapping across the narrow slot g sets fringing capacitance C."
+                ),
+                "variables": [
+                    {"symbol": "h", "meaning": "Substrate thickness (via height)", "unit": "m"},
+                    {"symbol": "w", "meaning": "EBG square patch width", "unit": "m"},
+                    {"symbol": "g", "meaning": "Gap width between adjacent EBG cells", "unit": "m"},
+                ],
+                "typical_value_example": (
+                    f"For period a = {period_mm:.2f} mm (w = {patch_w_mm:.2f} mm, g = {gap_mm:.2f} mm) on "
+                    f"{sub_name} (ε_r = {eps_r:.2f}), analytical C ≈ {c_est_pf:.3f} pF."
+                ),
+            },
+            {
+                "id": "eq3",
+                "step_number": 3,
+                "title": "High-Impedance Bandgap Fractional Bandwidth",
+                "latex": r"\mathrm{FBW}_{\mathrm{EBG}} \approx \frac{1}{\eta_0} \sqrt{\frac{L}{C}}, \quad \eta_0 = 376.73\,\Omega",
+                "derivation_notes": (
+                    "Thicker substrates (larger L = μ_0 h) and wider gaps (smaller C) increase sqrt(L/C), widening "
+                    "the stopband where surface waves cannot propagate."
+                ),
+                "variables": [
+                    {"symbol": "FBW_EBG", "meaning": "Fractional AMC/surface-wave stopband width", "unit": "dimensionless"},
+                    {"symbol": "η_0", "meaning": "Free-space wave impedance", "unit": "Ω"},
+                ],
+                "typical_value_example": (
+                    f"With L = {l_h*1e9:.2f} nH and C = {c_req_pf:.3f} pF, theoretical AMC bandwidth is ~{fbw_his_pct:.1f}% around {f_ghz:.2f} GHz."
+                ),
+            },
+            {
+                "id": "eq4",
+                "step_number": 4,
+                "title": "TM_0 Surface-Wave Cutoff & Mutual Coupling Suppression",
+                "latex": r"\Delta \mathrm{Iso}_{\mathrm{dB}} = |S_{21,\mathrm{ref}}|_{\mathrm{dB}} - |S_{21,\mathrm{EBG}}|_{\mathrm{dB}}, \quad f_{c,\mathrm{TM_0}} = 0\,\mathrm{Hz}",
+                "derivation_notes": (
+                    "Because TM_0 propagates at all frequencies on an unpatterned slab, inserting EBG cells attenuates "
+                    "the lateral surface wave exponentially as exp(-α_ebg N a) across N cell rows."
+                ),
+                "variables": [
+                    {"symbol": "ΔIso_dB", "meaning": "Mutual coupling isolation improvement", "unit": "dB"},
+                    {"symbol": "S_21", "meaning": "Inter-element array coupling coefficient", "unit": "dimensionless"},
+                ],
+                "typical_value_example": (
+                    "Three mushroom EBG rows between λ_0/2-spaced patches typically suppress S21 from -16 dB down to -32 dB (16 dB gain in isolation)."
+                ),
+            },
+        ],
+        physical_parameters=[
+            {
+                "name": "frequency_ghz",
+                "label": "Bandgap Center f_0",
+                "symbol": "f_0",
+                "unit": "GHz",
+                "min": f_min,
+                "max": f_max,
+                "default": f_ghz,
+                "step": f_step,
+                "description": "Target surface-wave stopband frequency matching the patch array operating band.",
+                "interactive_slider": True,
+            },
+            {
+                "name": "eps_r",
+                "label": "Substrate Permittivity",
+                "symbol": "ε_r",
+                "unit": "dimensionless",
+                "min": 1.5,
+                "max": 10.5,
+                "default": eps_r,
+                "step": 0.1,
+                "description": f"Host substrate permittivity ({sub_name} default ε_r = {eps_r:.2f}).",
+                "interactive_slider": True,
+            },
+            {
+                "name": "attenuation_db_m",
+                "label": "Stopband Decay",
+                "symbol": "α_EBG",
+                "unit": "dB/m",
+                "min": 0.0,
+                "max": 12.0,
+                "default": 8.0,
+                "step": 0.5,
+                "description": "Evanescent surface-wave attenuation across the periodic EBG lattice.",
+                "interactive_slider": True,
+            },
+            {
+                "name": "substrate_h_mm",
+                "label": "Via / Substrate Height",
+                "symbol": "h",
+                "unit": "mm",
+                "min": 0.4,
+                "max": 4.0,
+                "default": h_mm,
+                "step": 0.1,
+                "description": "Dielectric thickness setting via inductance L = μ_0 h.",
+                "interactive_slider": False,
+            },
+        ],
+        summary_table={
+            "caption": f"EBG Unit-Cell Synthesis at {f_ghz:.2f} GHz on {sub_name} (h = {h_mm:.2f} mm)",
+            "headers": ["Design Quantity", "Expression", "Nominal Value", "Physical Effect"],
+            "rows": [
+                ["Unit-Cell Period a", "~ λ_0 / 8", f"{period_mm:.2f} mm", "Sub-wavelength lattice spacing"],
+                ["Patch Width w & Gap g", "a = w + g", f"w={patch_w_mm:.2f} mm, g={gap_mm:.2f} mm", "Sets fringing gap capacitance C"],
+                ["Via Inductance L", "μ_0 * h", f"{l_h*1e9:.2f} nH", "Ground-via shunt inductance"],
+                ["Stopband Isolation Gain", "2–3 EBG rows", "10–25 dB Δ|S21|", "Suppresses TM_0 array coupling"],
+            ],
+        },
+        hfss_lab_insights={
+            "ansys_hfss_setup": [
+                "Run a single EBG unit cell in HFSS Eigenmode Solver with Master/Slave (Linked) Periodic Boundaries sweeping the irreducible Brillouin zone (Γ -> X -> M -> Γ) to confirm a complete surface-wave bandgap overlapping f_0.",
+                "Also run a Floquet-port Driven Modal reflection-phase sweep on the unit cell to verify reflection phase crosses 0° (AMC band) with ±90° boundaries matching the array band.",
+                "In the full patch array simulation, compare |S21| and active S-parameters vs. scan angle with and without 2–3 EBG rows to verify elimination of E-plane scan blindness.",
+            ],
+            "hardware_vna_tips": [
+                "Measure |S21| between two small monopole probes or patches separated by the EBG slab on a calibrated 2-port VNA to directly observe the surface-wave transmission notch.",
+                "Check via drill diameter and plating continuity across every mushroom cell; missing or high-inductance vias collapse the bandgap.",
+                "Maintain tight PCB etching tolerance on gap g (typically 0.2–0.4 mm), because gap variation shifts C and moves the stopband center frequency.",
+            ],
+            "debugging_checklist": [
+                {
+                    "symptom": "Bandgap center frequency in full-wave HFSS is 15–20% lower than analytical LC formula",
+                    "likely_cause": "Analytical formula neglects finite via self-inductance (thin vias add inductance) and higher-order Floquet mode capacitance.",
+                    "fix": "Use HFSS Eigenmode dispersion diagram (Γ-X-M) to fine-tune patch width w and gap g numerically.",
+                },
+                {
+                    "symptom": "S21 drops by 12 dB at f_0, but patch S11 detunes upward by 150 MHz",
+                    "likely_cause": "EBG patches placed too close to radiating patch edges alter fringing capacitance.",
+                    "fix": "Increase gap between patch radiating edge and first EBG row to >= 0.1 λ_0 or re-optimize patch length L.",
+                },
+                {
+                    "symptom": "TM_0 suppression is weak even inside the AMC reflection-phase band",
+                    "likely_cause": "Insufficient number of EBG rows (only 1 row) or via-less uniplanar EBG having weaker TM_0 stopband.",
+                    "fix": "Use at least 2–3 rows of via-grounded mushroom cells along the E-plane coupling axis.",
+                },
+            ],
+        },
+        storyboard_title=f"{topic_title} — Surface-Wave Bandgap Suppression",
+        storyboard_subtitle=f"Periodic LC mushroom cells creating an evanescent TM_0 stopband at {f_ghz:.2f} GHz on {sub_name}",
+        visual_elements=[
+            {"id": "e_wave", "label": "Surface Wave TM_0", "color_hex": "#2563EB", "description": "Lateral substrate wave suppressed exponentially across EBG rows."},
+            {"id": "h_wave", "label": "Coupled Field", "color_hex": "#DC2626", "description": "Residual transverse field attenuated by high surface impedance Z_s."},
+            {"id": "atten_env", "label": "Bandgap Decay Envelope", "color_hex": "#059669", "description": "Exponential stopband decay isolating neighboring patch elements."},
+        ],
+        readout_metrics=[
+            {"key": "frequency_ghz", "label": "Bandgap f_0", "unit": "GHz", "formula_note": "1 / (2π sqrt(LC))"},
+            {"key": "lambda_g_mm", "label": "Guided λ_g", "unit": "mm", "formula_note": "c / (f_0 sqrt(ε_r))"},
+            {"key": "vp_over_c", "label": "Speed v_p / c", "unit": "dimensionless", "formula_note": "1 / sqrt(ε_r)"},
+            {"key": "eta_ohm", "label": "Medium η", "unit": "Ω", "formula_note": "376.73 / sqrt(ε_r)"},
+        ],
+        keyframes={
+            "frame_start": {"filename": "frame_start.png", "t_norm": 0.0, "caption": f"Patch 1 launches TM_0 surface waves into the {sub_name} slab.", "annotation": "ωt = 0° | Surface Wave Launch"},
+            "frame_mid": {"filename": "frame_mid.png", "t_norm": 0.25, "caption": f"Sub-wavelength LC cells ({period_mm:.2f} mm pitch) present high impedance Z_s -> ∞.", "annotation": "ωt = 90° | LC Bandgap Reflection"},
+            "frame_peak": {"filename": "frame_peak.png", "t_norm": 0.5, "caption": "Exponential evanescent decay isolates Patch 2 by 10–25 dB.", "annotation": "ωt = 180° | Array Coupling Suppressed"},
+        },
+        beats=[
+            {"t_start": 0.0, "t_end": 0.34, "narration": "TM_0 surface waves have zero cutoff and travel laterally from Patch 1 toward neighboring elements.", "highlight": "Unbound TM_0 surface wave"},
+            {"t_start": 0.34, "t_end": 0.67, "narration": f"Mushroom EBG cells resonate as parallel LC tanks at {f_ghz:.2f} GHz, creating a stopband.", "highlight": "High-impedance LC resonance"},
+            {"t_start": 0.67, "t_end": 1.0, "narration": "Surface-wave amplitude decays exponentially across 2–3 rows, cutting S21 coupling and scan blindness.", "highlight": "Array isolation & scan stability"},
+        ],
+        cue_cards=[
+            {"id": "Q1", "question": "Why do grounded dielectric patch substrates support surface waves even when thin?", "answer": "The dominant TM_0 surface-wave mode on a grounded dielectric slab has zero cutoff frequency (f_c = 0 Hz), so it is excited at every operating frequency.", "tags": ["surface_waves", "tm0"], "difficulty": "core"},
+            {"id": "Q2", "question": "In a Sievenpiper mushroom EBG cell, what physical structures determine L and C?", "answer": "The vertical shorting via height h sets inductance L ≈ μ_0 h, while the narrow gap g between adjacent top patches sets fringing capacitance C.", "tags": ["ebg", "metamaterial"], "difficulty": "core"},
+            {"id": "Q3", "question": "How does an EBG high-impedance surface prevent phased-array scan blindness?", "answer": "By opening a surface-wave stopband at the array frequency, it stops coherent Floquet surface-wave resonance along the substrate at wide scan angles.", "tags": ["phased_array", "scan_blindness"], "difficulty": "applied"},
+            {"id": "Q4", "question": "Which HFSS solver setup directly computes the EBG surface-wave bandgap dispersion diagram?", "answer": "An Eigenmode unit-cell simulation with Master/Slave periodic boundaries swept along the Brillouin zone contour Γ -> X -> M -> Γ.", "tags": ["hfss", "eigenmode"], "difficulty": "lab_debug"},
+            {"id": "Q5", "question": "Why do EBG structures improve antenna front-to-back ratio even for a single patch on a finite ground plane?", "answer": "By blocking surface waves before they reach the PCB edges, EBG cells eliminate edge diffraction that otherwise radiates into the back hemisphere.", "tags": ["diffraction", "patch_antenna"], "difficulty": "applied"},
+        ],
+        units_glossary=[
+            {"symbol": "GHz", "name": "Gigahertz", "convention": "EBG stopband center frequency unit."},
+            {"symbol": "dB", "name": "Decibel", "convention": "Mutual coupling |S21| suppression unit."},
+            {"symbol": "Ω", "name": "Ohm", "convention": "Effective surface impedance Z_s and free-space η_0."},
+            {"symbol": "mm", "name": "Millimeter", "convention": "Unit-cell period a, patch width w, gap g, and substrate height h."},
+        ],
+    )
+
+
+def _build_generic_rf_wave(topic_title: str, topic_slug: str) -> dict[str, Any]:
+    """Smart domain-aware synthesizer for ANY arbitrary RF, antenna, microwave, or telecom concept."""
+    parsed = extract_rf_query_params(topic_title)
+    subtopic = parsed["subtopic"]
+
+    if subtopic == "ebg_metamaterial":
+        return _build_ebg_metamaterial_concept(topic_title, topic_slug, parsed)
+    if subtopic == "hfss_port_s11":
+        return _build_hfss_port_s11_concept(topic_title, topic_slug, parsed)
+    if subtopic == "wilkinson_divider":
+        return _build_wilkinson_concept(topic_title, topic_slug, parsed)
+    if subtopic == "link_budget":
+        return _build_link_budget_concept(topic_title, topic_slug, parsed)
+
+    if subtopic in ("inset_patch", "patch_general"):
         domain_cat = "antennas_arrays"
-        default_freq = 2.45
-        default_eps_r = 4.4
-        default_h_mm = 1.6
-        # Compute verified microstrip patch / resonant antenna metrics at defaults
-        c0 = 2.99792458e8
-        f_hz = default_freq * 1e9
-        lam0_mm = (c0 / f_hz) * 1e3  # 122.36 mm
-        w_mm = (c0 / (2.0 * f_hz)) * math.sqrt(2.0 / (default_eps_r + 1.0)) * 1e3  # 37.26 mm
-        eps_eff = (default_eps_r + 1.0) / 2.0 + ((default_eps_r - 1.0) / 2.0) / math.sqrt(
-            1.0 + 12.0 * (default_h_mm / w_mm)
-        )  # ~4.08
-        l_eff_mm = (c0 / (2.0 * f_hz * math.sqrt(eps_eff))) * 1e3  # ~30.28 mm
-        h_over_lam0 = default_h_mm / lam0_mm  # 0.0131
-        # Typical fractional bandwidth approximation for patch: FBW ≈ 3.77 * ((eps_r - 1)/eps_r^2) * (W/L) * (h/lam0)
-        fbw_pct = 3.77 * ((default_eps_r - 1.0) / (default_eps_r**2)) * (w_mm / l_eff_mm) * h_over_lam0 * 100.0
-        q_total = (2.0 - 1.0) / (math.sqrt(2.0) * (fbw_pct / 100.0))  # VSWR=2:1 relation FBW = (S-1)/(Q sqrt(S))
-        bw_mhz = default_freq * 1000.0 * (fbw_pct / 100.0)
+        default_freq = parsed["frequency_ghz"] or 2.45
+        sub_name = parsed["substrate_name"] or ("Rogers RO4350B" if subtopic == "inset_patch" else "FR-4")
+        default_eps_r = parsed["eps_r"] or (3.48 if sub_name == "Rogers RO4350B" else 4.4)
+        default_h_mm = parsed["substrate_h_mm"] or (0.762 if sub_name == "Rogers RO4350B" else 1.6)
+        z0 = parsed["z0_ohm"]
+        tan_d = parsed["tan_d"] or (0.0037 if sub_name == "Rogers RO4350B" else 0.02)
+        p = compute_patch_design(default_freq, default_eps_r, default_h_mm, z0)
+        f_min, f_max, f_step = _freq_bounds(default_freq, floor_min=0.4)
+        is_inset = subtopic == "inset_patch"
+
+        inset_sentence = (
+            f" Using an inset feed cut depth y_0 = {p['y0_mm']:.2f} mm inside the L = {p['l_mm']:.2f} mm × "
+            f"W = {p['w_mm']:.2f} mm patch on {sub_name} (ε_r = {default_eps_r:.2f}, h = {default_h_mm:.2f} mm) "
+            f"steps the edge input resistance R_in(0) ≈ {p['r_in_edge_ohm']:.1f} Ω down via cos^2(π y_0 / L) "
+            f"to a {z0:.0f} Ω microstrip feed line (width W_50 = {p['w50_mm']:.2f} mm)."
+            if is_inset
+            else ""
+        )
 
         return {
             "schema_version": "1.0.0",
@@ -2381,13 +3745,13 @@ def _build_generic_rf_wave(topic_title: str, topic_slug: str) -> dict[str, Any]:
             "domain_category": domain_cat,
             "difficulty_level": "graduate",
             "keywords": [
-                topic_title.lower()[:32].strip(),
-                "impedance bandwidth",
+                topic_title[:32].strip(),
+                "microstrip patch",
+                "inset feed" if is_inset else "impedance bandwidth",
+                sub_name,
                 "quality factor Q",
                 "VSWR 2:1",
                 "return loss",
-                "microstrip cavity",
-                "substrate permittivity",
             ],
             "intuition": {
                 "summary_30s": (
@@ -2396,7 +3760,7 @@ def _build_generic_rf_wave(topic_title: str, topic_slug: str) -> dict[str, Any]:
                     "high-permittivity dielectric traps fields tightly beneath the copper radiator (high total "
                     "quality factor Q_t), producing a sharp, narrow 10 dB Return Loss notch. Thickening the "
                     "substrate (increasing h/λ_0) or lowering ε_r loosens field confinement, dropping Q_t and "
-                    "directly expanding the usable VSWR <= 2:1 impedance bandwidth."
+                    f"expanding usable VSWR <= 2:1 bandwidth.{inset_sentence}"
                 ),
                 "physical_analogy": (
                     "Think of a tuning fork ringing in air versus a wooden drumhead: a dense, rigid metal fork "
@@ -2445,8 +3809,8 @@ def _build_generic_rf_wave(topic_title: str, topic_slug: str) -> dict[str, Any]:
                         {"symbol": "VSWR", "meaning": "Maximum allowable Voltage Standing Wave Ratio", "unit": "dimensionless"},
                     ],
                     "typical_value_example": (
-                        f"At f_0 = {default_freq:.2f} GHz with Q_t = {q_total:.1f} and VSWR <= 2.0:1, "
-                        f"FBW = {fbw_pct:.2f}% (absolute bandwidth Δf = {bw_mhz:.1f} MHz)."
+                        f"At f_0 = {default_freq:.2f} GHz on {sub_name} (ε_r = {default_eps_r:.2f}, h = {default_h_mm:.2f} mm) "
+                        f"with Q_t = {p['q_total']:.1f} and VSWR <= 2.0:1, FBW = {p['fbw_pct']:.2f}% (Δf = {p['bw_mhz']:.1f} MHz)."
                     ),
                 },
                 {
@@ -2466,49 +3830,48 @@ def _build_generic_rf_wave(topic_title: str, topic_slug: str) -> dict[str, Any]:
                         {"symbol": "Q_sw", "meaning": "Surface-wave loss quality factor", "unit": "dimensionless"},
                     ],
                     "typical_value_example": (
-                        "For Q_rad = 32, Q_c = 400, and FR-4 Q_d = 50 (tanδ = 0.02), Q_t = 18.6 and radiation "
-                        "efficiency drops to 18.6 / 32 = 58% (-2.36 dB loss)."
+                        f"On {sub_name} (tanδ = {tan_d:.4f}), Q_d = {1.0/max(1e-5, tan_d):.0f}; low-loss laminates preserve "
+                        "radiation efficiency above 85% compared to FR-4 (Q_d ≈ 50)."
                     ),
                 },
                 {
                     "id": "eq3",
                     "step_number": 3,
-                    "title": "Effective Permittivity and Half-Wave Resonant Length",
-                    "latex": r"\varepsilon_{\mathrm{eff}} = \frac{\varepsilon_r + 1}{2} + \frac{\varepsilon_r - 1}{2}\left(1 + 12 \frac{h}{W}\right)^{-1/2}, \quad L_{\mathrm{eff}} = \frac{c}{2 f_0 \sqrt{\varepsilon_{\mathrm{eff}}}}",
+                    "title": "Patch Width, Effective Permittivity & Half-Wave Resonant Length",
+                    "latex": r"W = \frac{c}{2 f_0}\sqrt{\frac{2}{\varepsilon_r + 1}}, \quad \varepsilon_{\mathrm{eff}} = \frac{\varepsilon_r + 1}{2} + \frac{\varepsilon_r - 1}{2}\left(1 + 12 \frac{h}{W}\right)^{-1/2}, \quad L = \frac{c}{2 f_0 \sqrt{\varepsilon_{\mathrm{eff}}}} - 2\Delta L",
                     "derivation_notes": (
                         "Fringing electric fields partially travel through air above the dielectric, producing "
-                        "an effective permittivity ε_eff between 1 and ε_r that sets the half-wavelength cavity "
-                        "resonance."
+                        "an effective permittivity ε_eff between 1 and ε_r and lengthening each radiating edge by ΔL."
                     ),
                     "variables": [
+                        {"symbol": "W", "meaning": "Radiating patch width", "unit": "m"},
                         {"symbol": "ε_eff", "meaning": "Effective microstrip relative permittivity", "unit": "dimensionless"},
                         {"symbol": "h", "meaning": "Dielectric substrate thickness", "unit": "m"},
-                        {"symbol": "W", "meaning": "Radiating patch width", "unit": "m"},
-                        {"symbol": "L_eff", "meaning": "Effective electrical resonant length", "unit": "m"},
+                        {"symbol": "L", "meaning": "Physical resonant patch length", "unit": "m"},
                     ],
                     "typical_value_example": (
-                        f"At {default_freq:.2f} GHz on {default_h_mm:.1f} mm FR-4 (ε_r = {default_eps_r:.1f}, W = {w_mm:.1f} mm), "
-                        f"ε_eff = {eps_eff:.2f} and L_eff = {l_eff_mm:.2f} mm."
+                        f"At {default_freq:.2f} GHz on {default_h_mm:.2f} mm {sub_name} (ε_r = {default_eps_r:.2f}): "
+                        f"W = {p['w_mm']:.2f} mm, ε_eff = {p['eps_eff']:.3f}, ΔL = {p['delta_l_mm']:.3f} mm, "
+                        f"and physical L = {p['l_mm']:.2f} mm."
                     ),
                 },
                 {
                     "id": "eq4",
                     "step_number": 4,
-                    "title": "Substrate Geometry Scaling of Patch Bandwidth",
-                    "latex": r"\mathrm{FBW} \propto \frac{\varepsilon_r - 1}{\varepsilon_r^2} \left(\frac{W}{L}\right) \left(\frac{h}{\lambda_0}\right)",
+                    "title": "Inset-Fed 50 Ω Impedance Match & Substrate Bandwidth Scaling",
+                    "latex": r"R_{\mathrm{in}}(y_0) \approx R_{\mathrm{in}}(0) \cos^2\left(\frac{\pi y_0}{L}\right) \Rightarrow y_0 = \frac{L}{\pi} \arccos\left(\sqrt{\frac{Z_0}{R_{\mathrm{in}}(0)}}\right)",
                     "derivation_notes": (
-                        "Cavity-model perturbation reveals why low-permittivity foam/Rogers substrates (ε_r ≈ 2.2) "
-                        "and thicker boards (larger h/λ_0) dramatically widen impedance bandwidth compared to thin "
-                        "high-ε_r ceramics."
+                        "Inside a TM_100 patch cavity, electric field varies as cos(π y / L), dropping input resistance "
+                        "from high edge impedance R_in(0) down to Z_0 = 50 Ω at inset notch depth y_0."
                     ),
                     "variables": [
-                        {"symbol": "h/λ_0", "meaning": "Electrical thickness of substrate in free-space wavelengths", "unit": "λ"},
-                        {"symbol": "ε_r", "meaning": "Substrate relative permittivity", "unit": "dimensionless"},
-                        {"symbol": "W/L", "meaning": "Radiator width-to-length aspect ratio", "unit": "dimensionless"},
+                        {"symbol": "y_0", "meaning": "Inset feed notch depth from radiating edge", "unit": "m"},
+                        {"symbol": "R_in(0)", "meaning": "Radiating edge input resistance", "unit": "Ω"},
+                        {"symbol": "Z_0", "meaning": "Target microstrip feedline impedance", "unit": "Ω"},
                     ],
                     "typical_value_example": (
-                        "Doubling substrate thickness from 1.6 mm (0.013 λ) to 3.2 mm (0.026 λ) at 2.45 GHz "
-                        "roughly doubles the 10 dB Return Loss bandwidth from ~2.1% to ~4.3%."
+                        f"With R_in(0) ≈ {p['r_in_edge_ohm']:.1f} Ω and Z_0 = {z0:.0f} Ω on {sub_name}, "
+                        f"inset depth y_0 = {p['y0_mm']:.2f} mm and {z0:.0f} Ω feed width W_feed = {p['w50_mm']:.2f} mm."
                     ),
                 },
             ],
@@ -2518,10 +3881,10 @@ def _build_generic_rf_wave(topic_title: str, topic_slug: str) -> dict[str, Any]:
                     "label": "Resonant Frequency",
                     "symbol": "f_0",
                     "unit": "GHz",
-                    "min": 0.8,
-                    "max": 10.0,
+                    "min": f_min,
+                    "max": f_max,
                     "default": default_freq,
-                    "step": 0.05,
+                    "step": f_step,
                     "description": "Target resonant center frequency of the radiator.",
                     "interactive_slider": True,
                 },
@@ -2531,10 +3894,10 @@ def _build_generic_rf_wave(topic_title: str, topic_slug: str) -> dict[str, Any]:
                     "symbol": "ε_r",
                     "unit": "dimensionless",
                     "min": 1.2,
-                    "max": 10.2,
+                    "max": 10.5,
                     "default": default_eps_r,
-                    "step": 0.1,
-                    "description": "Relative permittivity controlling field confinement, patch size, and Q_rad.",
+                    "step": 0.05,
+                    "description": f"Relative permittivity ({sub_name} default ε_r = {default_eps_r:.2f}) controlling patch size and Q_rad.",
                     "interactive_slider": True,
                 },
                 {
@@ -2542,10 +3905,10 @@ def _build_generic_rf_wave(topic_title: str, topic_slug: str) -> dict[str, Any]:
                     "label": "Substrate Thickness",
                     "symbol": "h",
                     "unit": "mm",
-                    "min": 0.4,
+                    "min": 0.25,
                     "max": 6.0,
                     "default": default_h_mm,
-                    "step": 0.2,
+                    "step": 0.05,
                     "description": "Dielectric height h; thicker substrates lower Q_t and widen impedance bandwidth.",
                     "interactive_slider": True,
                 },
@@ -2556,21 +3919,20 @@ def _build_generic_rf_wave(topic_title: str, topic_slug: str) -> dict[str, Any]:
                     "unit": "Ω",
                     "min": 25,
                     "max": 100,
-                    "default": 50,
+                    "default": z0,
                     "step": 1,
                     "description": "Reference transmission-line impedance at the antenna feed port.",
                     "interactive_slider": False,
                 },
             ],
             "summary_table": {
-                "caption": f"{topic_title}: Substrate Trade-Off Benchmarks at 2.45 GHz",
-                "headers": ["Substrate", "ε_r", "Height h (mm)", "Est. Q_t", "VSWR 2:1 FBW (%)", "Typical Gain (dBi)"],
+                "caption": f"{topic_title}: Computed Design & Substrate Trade-Offs at {default_freq:.2f} GHz",
+                "headers": ["Substrate / Metric", "ε_r", "Height h (mm)", "Patch W × L (mm)", "Inset y_0 / BW", "Typical Gain (dBi)"],
                 "rows": [
-                    ["Thin FR-4", "4.4", "0.8 mm", "~65", "~1.1%", "4.5 dBi"],
-                    ["Standard FR-4", "4.4", "1.6 mm", "~33", "~2.1%", "5.5 dBi"],
-                    ["Rogers RO4003C", "3.55", "1.52 mm", "~29", "~2.5%", "6.5 dBi"],
-                    ["Rogers RT5880", "2.2", "3.17 mm", "~12", "~6.0%", "7.4 dBi"],
-                    ["Air/Foam Stacked", "1.1", "6.0 mm", "~6", "~12.0%", "8.5 dBi"],
+                    [f"{sub_name} (Target)", f"{default_eps_r:.2f}", f"{default_h_mm:.2f} mm", f"{p['w_mm']:.2f} × {p['l_mm']:.2f}", f"y_0={p['y0_mm']:.2f} mm ({p['fbw_pct']:.1f}%)", "6.8 dBi"],
+                    ["Standard FR-4", "4.40", "1.60 mm", f"{compute_patch_design(default_freq, 4.4, 1.6, z0)['w_mm']:.1f} × {compute_patch_design(default_freq, 4.4, 1.6, z0)['l_mm']:.1f}", f"FBW {compute_patch_design(default_freq, 4.4, 1.6, z0)['fbw_pct']:.1f}%", "5.2 dBi"],
+                    ["Rogers RO4003C", "3.55", "1.52 mm", f"{compute_patch_design(default_freq, 3.55, 1.52, z0)['w_mm']:.1f} × {compute_patch_design(default_freq, 3.55, 1.52, z0)['l_mm']:.1f}", f"FBW {compute_patch_design(default_freq, 3.55, 1.52, z0)['fbw_pct']:.1f}%", "6.5 dBi"],
+                    ["Rogers RT5880", "2.20", "1.57 mm", f"{compute_patch_design(default_freq, 2.2, 1.57, z0)['w_mm']:.1f} × {compute_patch_design(default_freq, 2.2, 1.57, z0)['l_mm']:.1f}", f"FBW {compute_patch_design(default_freq, 2.2, 1.57, z0)['fbw_pct']:.1f}%", "7.3 dBi"],
                 ],
             },
             "hfss_lab_insights": {
@@ -2731,7 +4093,21 @@ def _build_generic_rf_wave(topic_title: str, topic_slug: str) -> dict[str, Any]:
             ],
         }
 
-    # General RF / Microwave / Telecom fallback synthesizer (covers filters, couplers, links, EM waves, etc.)
+    # General RF / Microwave / Telecom fallback synthesizer (dynamically scales with extracted f, substrate, Z_0)
+    gen_freq = parsed["frequency_ghz"] or 2.4
+    gen_sub = parsed["substrate_name"] or "Rogers RT/duroid 5880"
+    gen_eps_r = parsed["eps_r"] or 2.2
+    gen_z0 = parsed["z0_ohm"]
+    gf_min, gf_max, gf_step = _freq_bounds(gen_freq)
+    c0 = 2.99792458e8
+    gen_vp_c = 1.0 / math.sqrt(gen_eps_r)
+    gen_lam_mm = (c0 / (gen_freq * 1e9 * math.sqrt(gen_eps_r))) * 1e3
+    gen_beta = (2.0 * math.pi) / (gen_lam_mm * 1e-3)
+    gen_eta = 376.73 / math.sqrt(gen_eps_r)
+    is_filter_or_passive = any(
+        k in topic_title.lower()
+        for k in ("filter", "coupler", "balun", "resonator", "cavity", "hybrid", "circulator", "transformer")
+    )
     domain_cat = "rf_systems_general" if not is_filter_or_passive else "impedance_matching"
     return {
         "schema_version": "1.0.0",
@@ -2740,20 +4116,20 @@ def _build_generic_rf_wave(topic_title: str, topic_slug: str) -> dict[str, Any]:
         "domain_category": domain_cat,
         "difficulty_level": "graduate",
         "keywords": [
-            topic_title.lower()[:36].strip(),
+            topic_title[:36].strip(),
             "electromagnetic propagation",
             "S-parameters",
             "phase velocity",
             "wave impedance",
-            "RF engineering",
+            gen_sub,
         ],
         "intuition": {
             "summary_30s": (
-                f"{topic_title} operates in the distributed electromagnetic regime where physical dimensions "
-                "are a significant fraction of the guided wavelength λ = c / (f sqrt(ε_r)). Instead of lumped "
-                "voltages and currents, RF engineers analyze coupled E(z,t) and H(z,t) waves, phase delay βz, "
-                "attenuation α, and scattering parameters (S11, S21) referenced to 50 Ω ports to ensure low "
-                "insertion loss, clean phase linearity, and strong impedance matching across the target band."
+                f"{topic_title} operates in the distributed electromagnetic regime at {gen_freq:.2f} GHz on "
+                f"{gen_sub} (ε_r = {gen_eps_r:.2f}), where guided wavelength is λ = {gen_lam_mm:.2f} mm "
+                f"(quarter-wave = {gen_lam_mm/4.0:.2f} mm). Instead of lumped voltages and currents, RF engineers "
+                f"analyze coupled E(z,t) and H(z,t) waves, phase delay βz (β = {gen_beta:.1f} rad/m), attenuation α, "
+                f"and scattering parameters (S11, S21) referenced to {gen_z0:.0f} Ω ports."
             ),
             "physical_analogy": (
                 "Think of guiding ripples through a tuned acoustic channel: smooth impedance transitions let "
@@ -2802,7 +4178,8 @@ def _build_generic_rf_wave(topic_title: str, topic_slug: str) -> dict[str, Any]:
                     {"symbol": "η", "meaning": "Medium intrinsic wave impedance", "unit": "Ω"},
                 ],
                 "typical_value_example": (
-                    "At f = 2.4 GHz in ε_r = 2.2, λ = 84.22 mm, β = 74.60 rad/m, and η = 376.73 / sqrt(2.2) = 254.0 Ω."
+                    f"At f = {gen_freq:.2f} GHz on {gen_sub} (ε_r = {gen_eps_r:.2f}), λ = {gen_lam_mm:.2f} mm, "
+                    f"β = {gen_beta:.2f} rad/m, and η = 376.73 / sqrt({gen_eps_r:.2f}) = {gen_eta:.1f} Ω."
                 ),
             },
             {
@@ -2821,7 +4198,8 @@ def _build_generic_rf_wave(topic_title: str, topic_slug: str) -> dict[str, Any]:
                     {"symbol": "ε_r", "meaning": "Effective relative permittivity", "unit": "dimensionless"},
                 ],
                 "typical_value_example": (
-                    "At 2.4 GHz on ε_r = 2.2, v_p = 2.021e8 m/s (0.674 c) and λ = 84.22 mm (quarter-wave = 21.05 mm)."
+                    f"At {gen_freq:.2f} GHz on {gen_sub} (ε_r = {gen_eps_r:.2f}), v_p = {gen_vp_c:.3f} c and "
+                    f"λ = {gen_lam_mm:.2f} mm (quarter-wave = {gen_lam_mm/4.0:.2f} mm)."
                 ),
             },
             {
@@ -2867,10 +4245,10 @@ def _build_generic_rf_wave(topic_title: str, topic_slug: str) -> dict[str, Any]:
                 "label": "Operating Frequency",
                 "symbol": "f",
                 "unit": "GHz",
-                "min": 0.5,
-                "max": 12.0,
-                "default": 2.4,
-                "step": 0.1,
+                "min": gf_min,
+                "max": gf_max,
+                "default": gen_freq,
+                "step": gf_step,
                 "description": "RF signal frequency governing wavelength λ and phase constant β.",
                 "interactive_slider": True,
             },
@@ -2880,10 +4258,10 @@ def _build_generic_rf_wave(topic_title: str, topic_slug: str) -> dict[str, Any]:
                 "symbol": "ε_r",
                 "unit": "dimensionless",
                 "min": 1.0,
-                "max": 10.2,
-                "default": 2.2,
+                "max": 10.5,
+                "default": gen_eps_r,
                 "step": 0.1,
-                "description": "Relative permittivity controlling wave speed v_p and intrinsic impedance η.",
+                "description": f"Relative permittivity ({gen_sub} default ε_r = {gen_eps_r:.2f}) controlling wave speed and η.",
                 "interactive_slider": True,
             },
             {
@@ -2905,21 +4283,21 @@ def _build_generic_rf_wave(topic_title: str, topic_slug: str) -> dict[str, Any]:
                 "unit": "Ω",
                 "min": 25,
                 "max": 100,
-                "default": 50,
+                "default": gen_z0,
                 "step": 1,
                 "description": "Reference port impedance for S-parameter characterization.",
                 "interactive_slider": False,
             },
         ],
         "summary_table": {
-            "caption": f"{topic_title}: Key RF Propagation Benchmarks at 2.4 GHz",
+            "caption": f"{topic_title}: Key RF Propagation Benchmarks at {gen_freq:.2f} GHz",
             "headers": ["Dielectric", "ε_r", "Phase Speed v_p / c", "Guided λ (mm)", "Quarter-Wave λ/4 (mm)", "Intrinsic η (Ω)"],
             "rows": [
-                ["Air / Vacuum", "1.0", "1.000", "124.9 mm", "31.2 mm", "376.7 Ω"],
-                ["Rogers RT5880", "2.2", "0.674", "84.2 mm", "21.1 mm", "254.0 Ω"],
-                ["Rogers RO4003C", "3.55", "0.531", "66.3 mm", "16.6 mm", "199.9 Ω"],
-                ["Standard FR-4", "4.4", "0.477", "59.6 mm", "14.9 mm", "179.6 Ω"],
-                ["Alumina Ceramic", "9.8", "0.319", "39.9 mm", "10.0 mm", "120.3 Ω"],
+                ["Air / Vacuum", "1.0", "1.000", f"{(c0/(gen_freq*1e9))*1e3:.1f} mm", f"{(c0/(gen_freq*1e9))*1e3/4:.1f} mm", "376.7 Ω"],
+                ["Rogers RT5880", "2.2", "0.674", f"{(c0/(gen_freq*1e9*math.sqrt(2.2)))*1e3:.1f} mm", f"{(c0/(gen_freq*1e9*math.sqrt(2.2)))*1e3/4:.1f} mm", "254.0 Ω"],
+                ["Rogers RO4350B", "3.48", "0.536", f"{(c0/(gen_freq*1e9*math.sqrt(3.48)))*1e3:.1f} mm", f"{(c0/(gen_freq*1e9*math.sqrt(3.48)))*1e3/4:.1f} mm", "201.9 Ω"],
+                ["Standard FR-4", "4.4", "0.477", f"{(c0/(gen_freq*1e9*math.sqrt(4.4)))*1e3:.1f} mm", f"{(c0/(gen_freq*1e9*math.sqrt(4.4)))*1e3/4:.1f} mm", "179.6 Ω"],
+                ["Alumina Ceramic", "9.8", "0.319", f"{(c0/(gen_freq*1e9*math.sqrt(9.8)))*1e3:.1f} mm", f"{(c0/(gen_freq*1e9*math.sqrt(9.8)))*1e3/4:.1f} mm", "120.3 Ω"],
             ],
         },
         "hfss_lab_insights": {

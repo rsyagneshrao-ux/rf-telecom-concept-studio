@@ -76,9 +76,10 @@ def _compute_ecc(s11: complex, s21: complex, s12: complex, s22: complex) -> floa
     d1 = 1.0 - (abs(s11) ** 2) - (abs(s21) ** 2)
     d2 = 1.0 - (abs(s22) ** 2) - (abs(s12) ** 2)
     denom = d1 * d2
-    if denom <= 1e-12:
+    if d1 <= 1e-12 or d2 <= 1e-12 or denom <= 1e-12:
         return 1.0
-    return max(0.0, min(1.0, num / denom))
+    val = num / denom
+    return max(0.0, min(1.0, val)) if math.isfinite(val) else 1.0
 
 
 def _compute_ecc_nport(s_mat: list[list[complex]], i: int, j: int) -> float:
@@ -88,9 +89,10 @@ def _compute_ecc_nport(s_mat: list[list[complex]], i: int, j: int) -> float:
     d_i = 1.0 - sum(abs(s_mat[k][i]) ** 2 for k in range(n))
     d_j = 1.0 - sum(abs(s_mat[k][j]) ** 2 for k in range(n))
     denom = d_i * d_j
-    if denom <= 1e-12:
+    if d_i <= 1e-12 or d_j <= 1e-12 or denom <= 1e-12:
         return 1.0
-    return max(0.0, min(1.0, num / denom))
+    val = num / denom
+    return max(0.0, min(1.0, val)) if math.isfinite(val) else 1.0
 
 
 def _compute_dg_db(ecc: float) -> float:
@@ -101,19 +103,27 @@ def _compute_dg_db(ecc: float) -> float:
 def _reactance_to_component(x_ohm: float, omega0: float) -> dict[str, Any]:
     """Convert series reactance X (ohms) to an L (nH) or C (pF) component dict."""
     if x_ohm >= 0.0:
-        l_nh = round((x_ohm / omega0) * 1e9, 3)
-        return {"type": "L", "value": l_nh, "unit": "nH", "_raw_si": l_nh * 1e-9}
-    c_pf = round((-1.0 / (omega0 * x_ohm)) * 1e12, 3)
-    return {"type": "C", "value": c_pf, "unit": "pF", "_raw_si": c_pf * 1e-12}
+        l_si = x_ohm / omega0
+        l_nh = l_si * 1e9
+        l_disp = round(l_nh, 3) if l_nh >= 0.005 else round(l_nh, 6)
+        return {"type": "L", "value": l_disp, "unit": "nH", "_raw_si": l_si}
+    c_si = -1.0 / (omega0 * x_ohm)
+    c_pf = c_si * 1e12
+    c_disp = round(c_pf, 3) if c_pf >= 0.005 else round(c_pf, 6)
+    return {"type": "C", "value": c_disp, "unit": "pF", "_raw_si": c_si}
 
 
 def _susceptance_to_component(b_siemens: float, omega0: float) -> dict[str, Any]:
     """Convert shunt susceptance B (siemens) to a C (pF) or L (nH) component dict."""
     if b_siemens >= 0.0:
-        c_pf = round((b_siemens / omega0) * 1e12, 3)
-        return {"type": "C", "value": c_pf, "unit": "pF", "_raw_si": c_pf * 1e-12}
-    l_nh = round((-1.0 / (omega0 * b_siemens)) * 1e9, 3)
-    return {"type": "L", "value": l_nh, "unit": "nH", "_raw_si": l_nh * 1e-9}
+        c_si = b_siemens / omega0
+        c_pf = c_si * 1e12
+        c_disp = round(c_pf, 3) if c_pf >= 0.005 else round(c_pf, 6)
+        return {"type": "C", "value": c_disp, "unit": "pF", "_raw_si": c_si}
+    l_si = -1.0 / (omega0 * b_siemens)
+    l_nh = l_si * 1e9
+    l_disp = round(l_nh, 3) if l_nh >= 0.005 else round(l_nh, 6)
+    return {"type": "L", "value": l_disp, "unit": "nH", "_raw_si": l_si}
 
 
 def _cascade_lmatch_impedance(
@@ -148,6 +158,10 @@ def _cascade_lmatch_impedance(
         return 1.0 / y_in if abs(y_in) > _EPS else complex(1e6, 0.0)
 
 
+def _safe_inv(val: complex) -> complex:
+    return (1.0 / val) if abs(val) > _EPS else complex(1e6, 0.0)
+
+
 def _build_smith_trajectory(
     z_load: complex,
     z0: float,
@@ -160,14 +174,15 @@ def _build_smith_trajectory(
 ) -> list[dict[str, Any]]:
     """Trace smooth Smith Chart arcs from Load Z_L -> Intermediate -> Matched Z0."""
     traj: list[dict[str, Any]] = []
+    z_eff = complex(max(z_load.real, 1e-3), z_load.imag)
 
     if topology_code.startswith("shunt_load"):
-        y_load = 1.0 / z_load
+        y_load = _safe_inv(z_eff)
         # Arc 1: constant conductance circle (shunt element at load)
         for k in range(steps_per_arc + 1):
             frac = k / steps_per_arc
             y_cur = y_load + complex(0.0, frac * b_shunt)
-            g_cur = _z_to_gamma(1.0 / y_cur, z0)
+            g_cur = _z_to_gamma(_safe_inv(y_cur), z0)
             if k == 0:
                 label = "Load Z_L"
             elif k == steps_per_arc:
@@ -176,7 +191,7 @@ def _build_smith_trajectory(
                 label = ""
             traj.append({"re": round(g_cur.real, 5), "im": round(g_cur.imag, 5), "label": label})
 
-        z_mid = 1.0 / (y_load + complex(0.0, b_shunt))
+        z_mid = _safe_inv(y_load + complex(0.0, b_shunt))
         # Arc 2: constant resistance circle (series element toward source)
         for k in range(1, steps_per_arc + 1):
             frac = k / steps_per_arc
@@ -188,7 +203,7 @@ def _build_smith_trajectory(
         # Arc 1: constant resistance circle (series element at load)
         for k in range(steps_per_arc + 1):
             frac = k / steps_per_arc
-            z_cur = z_load + complex(0.0, frac * x_series)
+            z_cur = z_eff + complex(0.0, frac * x_series)
             g_cur = _z_to_gamma(z_cur, z0)
             if k == 0:
                 label = "Load Z_L"
@@ -198,12 +213,12 @@ def _build_smith_trajectory(
                 label = ""
             traj.append({"re": round(g_cur.real, 5), "im": round(g_cur.imag, 5), "label": label})
 
-        y_mid = 1.0 / (z_load + complex(0.0, x_series))
+        y_mid = _safe_inv(z_eff + complex(0.0, x_series))
         # Arc 2: constant conductance circle (shunt element toward source)
         for k in range(1, steps_per_arc + 1):
             frac = k / steps_per_arc
             y_cur = y_mid + complex(0.0, frac * b_shunt)
-            g_cur = _z_to_gamma(1.0 / y_cur, z0)
+            g_cur = _z_to_gamma(_safe_inv(y_cur), z0)
             label = f"Matched ({z0:.0f} Ω)" if k == steps_per_arc else ""
             traj.append({"re": round(g_cur.real, 5), "im": round(g_cur.imag, 5), "label": label})
 
@@ -221,9 +236,10 @@ def _solve_l_match(
     """Compute exact analytical L-section matching network at f0 and sweep across frequency."""
     r_l = max(z_load.real, 1e-3)
     x_l = z_load.imag
-    omega0 = 2.0 * math.pi * max(f0_ghz, 1e-6) * 1e9
+    z_eff = complex(r_l, x_l)
+    omega0 = 2.0 * math.pi * max(f0_ghz, 1e-9) * 1e9
 
-    y_load = 1.0 / complex(r_l, x_l)
+    y_load = 1.0 / z_eff
     g_l = y_load.real
     b_l = y_load.imag
 
@@ -345,19 +361,20 @@ def _solve_l_match(
         l_nh = p_comp["value"] if p_comp["type"] == "L" else 0.0
 
     # Verify analytically at f0 and across entire frequency sweep
-    z_matched_f0 = _cascade_lmatch_impedance(z_load, f0_ghz, best["topology_code"], s_comp, p_comp)
+    z_matched_f0 = _cascade_lmatch_impedance(z_eff, f0_ghz, best["topology_code"], s_comp, p_comp)
     gamma_matched_f0 = _z_to_gamma(z_matched_f0, z0)
     matched_s11_db_f0 = _mag_to_db(abs(gamma_matched_f0))
     matched_vswr_f0 = _gamma_to_vswr(gamma_matched_f0)
 
     matched_s11_sweep: list[float] = []
     for f_ghz, z_f in zip(freqs_ghz, z_sweep):
-        z_m = _cascade_lmatch_impedance(z_f, f_ghz, best["topology_code"], s_comp, p_comp)
+        z_f_eff = complex(max(z_f.real, 1e-3), z_f.imag)
+        z_m = _cascade_lmatch_impedance(z_f_eff, f_ghz, best["topology_code"], s_comp, p_comp)
         g_m = _z_to_gamma(z_m, z0)
         matched_s11_sweep.append(round(_mag_to_db(abs(g_m)), 3))
 
     smith_traj = _build_smith_trajectory(
-        z_load=z_load,
+        z_load=z_eff,
         z0=z0,
         topology_code=best["topology_code"],
         x_series=best["x_series"],
@@ -504,7 +521,7 @@ def analyze_touchstone(text: str, filename: str = "upload.s1p") -> dict[str, Any
 
     smith_raw = [
         {
-            "f_ghz": round(f_val, 5),
+            "f_ghz": round(f_val, 9) if f_val >= 1e-6 else float(f_val),
             "re": round(g_val.real, 5),
             "im": round(g_val.imag, 5),
             "z_re": round(z_val.real, 3),
@@ -611,7 +628,7 @@ def analyze_touchstone(text: str, filename: str = "upload.s1p") -> dict[str, Any
     )
 
     kpis = {
-        "f0_ghz": round(f0_ghz, 5),
+        "f0_ghz": round(f0_ghz, 9) if f0_ghz >= 1e-6 else float(f0_ghz),
         "min_s11_db": round(min_s11_db, 3),
         "vswr_at_f0": round(vswr_at_f0, 3),
         "bw_10db_mhz": round(bw_10db_mhz, 2),
@@ -642,7 +659,7 @@ def analyze_touchstone(text: str, filename: str = "upload.s1p") -> dict[str, Any
         "kpis": kpis,
         "l_match": l_match,
         "sweeps": {
-            "freqs_ghz": [round(f, 5) for f in freqs_ghz],
+            "freqs_ghz": [round(f, 9) if f >= 1e-6 else float(f) for f in freqs_ghz],
             "s11_db": [round(v, 3) for v in s11_db],
             "vswr": [round(v, 3) for v in vswr],
             "s21_db": s21_db_list,

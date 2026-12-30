@@ -379,6 +379,11 @@ def submit_payment(
     proof_bytes: bytes | None = None,
 ) -> dict[str, Any]:
     """Validate and record a direct UPI payment submission (Standard ₹299 or Student ₹49)."""
+    if "\x00" in (plan_type or "") or "\x00" in (email or "") or "\x00" in (utr or "") or "\x00" in (proof_filename or ""):
+        raise ValueError("Input must not contain null bytes.")
+    if len((email or "").strip()) > 254:
+        raise ValueError("Email address exceeds maximum allowed length (254 characters).")
+
     norm_plan = normalize_plan_type(plan_type)
     email_clean = (email or "").strip()
     email_check = validate_college_email(email_clean)
@@ -389,19 +394,44 @@ def submit_payment(
     if not _UTR_RE.match(utr_clean):
         raise ValueError("Please enter a valid 12-digit UPI UTR / Transaction Reference ID.")
 
+    with _STORE_LOCK:
+        existing_local = _read_json_list_locked(SUBMISSIONS_FILE)
+        dup_local = next(
+            (
+                s
+                for s in existing_local
+                if str(s.get("utr") or "").strip() == utr_clean
+                and str(s.get("status") or "pending").strip().lower() in ("pending", "approved")
+            ),
+            None,
+        )
+    if dup_local is not None:
+        raise ValueError(
+            f"UTR {utr_clean} has already been submitted (status: {dup_local.get('status', 'pending')})."
+        )
+
+    cloud = _get_cloud_storage()
+    if cloud is not None and hasattr(cloud, "find_payment_request_by_utr"):
+        dup_remote = cloud.find_payment_request_by_utr(utr_clean)
+        if dup_remote is not None and str(dup_remote.get("status") or "pending").lower() in ("pending", "approved"):
+            raise ValueError(
+                f"UTR {utr_clean} has already been submitted (status: {dup_remote.get('status', 'pending')})."
+            )
+
     amount_inr = PRO_STUDENT_PRICE_INR if norm_plan == "student" else PRO_STANDARD_PRICE_INR
     submission_id = f"sub_{uuid.uuid4().hex[:12]}"
 
     saved_proof_name: str | None = None
     proof_mime: str | None = None
     proof_size = 0
+    clean_orig_name = Path((proof_filename or "").replace("\\", "/").strip()).name[:180] if (proof_filename or "").strip() else ""
 
     if norm_plan == "student":
         if not proof_bytes:
             raise ValueError(
                 "College Student plan (₹49) requires uploading your College ID Card or Fee Receipt (.jpg, .png, or .pdf, max 5 MB)."
             )
-        ext, mime = _detect_proof_ext(proof_filename, proof_bytes)
+        ext, mime = _detect_proof_ext(clean_orig_name or proof_filename, proof_bytes)
         _ensure_dirs()
         saved_proof_name = f"{submission_id}{ext}"
         (PROOFS_DIR / saved_proof_name).write_bytes(proof_bytes)
@@ -409,7 +439,7 @@ def submit_payment(
         proof_size = len(proof_bytes)
     elif proof_bytes:
         # Optional proof attached on standard plan — validate & store cleanly
-        ext, mime = _detect_proof_ext(proof_filename, proof_bytes)
+        ext, mime = _detect_proof_ext(clean_orig_name or proof_filename, proof_bytes)
         _ensure_dirs()
         saved_proof_name = f"{submission_id}{ext}"
         (PROOFS_DIR / saved_proof_name).write_bytes(proof_bytes)
@@ -427,7 +457,7 @@ def submit_payment(
         "email_note": email_check["note"],
         "utr": utr_clean,
         "proof_stored_name": saved_proof_name,
-        "proof_original_name": (proof_filename or "").strip() or saved_proof_name,
+        "proof_original_name": clean_orig_name or saved_proof_name,
         "proof_mime": proof_mime,
         "proof_size_bytes": proof_size,
         "proof_signed_url": None,
@@ -438,7 +468,6 @@ def submit_payment(
     }
 
     synced_remote = False
-    cloud = _get_cloud_storage()
     if cloud is not None:
         if saved_proof_name and proof_bytes:
             upload_res = cloud.upload_student_proof(
@@ -513,6 +542,10 @@ def create_admin_token() -> str:
         expired = [k for k, exp in _ADMIN_TOKENS.items() if exp <= now]
         for k in expired:
             del _ADMIN_TOKENS[k]
+        if len(_ADMIN_TOKENS) >= 256:
+            oldest = sorted(_ADMIN_TOKENS.items(), key=lambda kv: kv[1])[: len(_ADMIN_TOKENS) - 255]
+            for k, _ in oldest:
+                _ADMIN_TOKENS.pop(k, None)
         _ADMIN_TOKENS[token] = now + _ADMIN_TOKEN_TTL_SEC
     return token
 
@@ -776,7 +809,9 @@ def approve_submission(submission_id: str) -> dict[str, Any]:
                     local_match["access_code"] = code_str
                     local_match["reviewed_at"] = now_iso
                     local_match["reject_reason"] = ""
-                    _write_json_locked(SUBMISSIONS_FILE, submissions)
+                else:
+                    submissions.insert(0, dict(final_sub))
+                _write_json_locked(SUBMISSIONS_FILE, submissions)
                 codes = _read_json_list_locked(CODES_FILE)
                 if not any(c.get("code") == code_str for c in codes):
                     codes.insert(0, final_code)
@@ -869,7 +904,9 @@ def reject_submission(submission_id: str, reason: str = "") -> dict[str, Any]:
                     local_match["status"] = "rejected"
                     local_match["reject_reason"] = clean_reason
                     local_match["reviewed_at"] = now_iso
-                    _write_json_locked(SUBMISSIONS_FILE, submissions)
+                else:
+                    submissions.insert(0, dict(final_sub))
+                _write_json_locked(SUBMISSIONS_FILE, submissions)
 
             return {"status": "rejected", "submission": final_sub}
 
@@ -888,6 +925,16 @@ def reject_submission(submission_id: str, reason: str = "") -> dict[str, Any]:
 
 def generate_owner_code(note: str = "Owner Pro Access", email: str = "", plan_type: str = "owner") -> dict[str, Any]:
     """Generate a standalone 90-day RFPRO-XXXX-XXXX code directly from /admin."""
+    clean_plan = (plan_type or "owner").strip().lower()
+    if clean_plan not in ("owner", "standard", "student"):
+        raise ValueError("Invalid plan_type. Expected 'owner', 'standard', or 'student'.")
+    clean_email = (email or "").strip()
+    if clean_email:
+        email_check = validate_college_email(clean_email)
+        if not email_check["valid"]:
+            raise ValueError(email_check["note"])
+    clean_note = (note or "Owner generated").strip()[:200] or "Owner generated"
+
     cloud = _get_cloud_storage()
     if cloud is not None:
         remote_codes = cloud.list_pro_codes() or []
@@ -897,10 +944,10 @@ def generate_owner_code(note: str = "Owner Pro Access", email: str = "", plan_ty
             code_str = _mint_unique_code_locked(remote_codes + local_codes)
         rec: dict[str, Any] = {
             "code": code_str,
-            "plan_type": plan_type,
-            "email": (email or "").strip(),
+            "plan_type": clean_plan,
+            "email": clean_email,
             "submission_id": None,
-            "note": (note or "Owner generated").strip(),
+            "note": clean_note,
             "active": True,
             "duration_days": PRO_DURATION_DAYS,
             "created_at": now.isoformat(),
@@ -921,10 +968,10 @@ def generate_owner_code(note: str = "Owner Pro Access", email: str = "", plan_ty
         codes = _read_json_list_locked(CODES_FILE)
         rec = _create_code_record_locked(
             codes,
-            plan_type=plan_type,
-            email=(email or "").strip(),
+            plan_type=clean_plan,
+            email=clean_email,
             submission_id=None,
-            note=(note or "Owner generated").strip(),
+            note=clean_note,
         )
         _write_json_locked(CODES_FILE, codes)
     return rec
@@ -951,8 +998,8 @@ def is_code_active(code: str | None) -> dict[str, Any] | None:
             # Expired since cached; fall through to re-check
 
         reached, rec = cloud.lookup_pro_code(cleaned)
-        if reached:
-            info = _build_active_code_info(rec, now) if rec is not None else None
+        if reached and rec is not None:
+            info = _build_active_code_info(rec, now)
             _cache_active_code(cloud.supabase_url, cleaned, info)
             return info
 
@@ -960,7 +1007,10 @@ def is_code_active(code: str | None) -> dict[str, Any] | None:
         codes = _read_json_list_locked(CODES_FILE)
         rec = next((c for c in codes if c.get("code") == cleaned), None)
 
-    return _build_active_code_info(rec, now) if rec is not None else None
+    info = _build_active_code_info(rec, now) if rec is not None else None
+    if cloud is not None and info is None:
+        _cache_active_code(cloud.supabase_url, cleaned, None)
+    return info
 
 
 def redeem_code(code: str) -> dict[str, Any]:
@@ -973,8 +1023,8 @@ def redeem_code(code: str) -> dict[str, Any]:
     cloud = _get_cloud_storage()
     if cloud is not None:
         reached, rec = cloud.lookup_pro_code(cleaned)
-        if reached:
-            if rec is None or not rec.get("active"):
+        if reached and rec is not None:
+            if not rec.get("active"):
                 _cache_active_code(cloud.supabase_url, cleaned, None)
                 raise ValueError("Access code not found or no longer active.")
             exp = _parse_iso(rec.get("expires_at"))

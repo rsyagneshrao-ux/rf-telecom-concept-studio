@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import html
 import math
 import tempfile
 import threading
@@ -121,31 +122,34 @@ def _render_figures(analysis: dict[str, Any], tmp_dir: Path) -> tuple[Path, Path
 
         # 2. Return Loss + VSWR / S21 Figure
         fig_w, (ax1, ax2) = plt.subplots(2, 1, figsize=(6.6, 5.2), dpi=220, sharex=True)
+        pt_marker = "o" if len(freqs) == 1 else None
+        safe_name = str(analysis["filename"])
 
         # Top panel: |S11| raw vs L-matched
-        ax1.plot(freqs, s11_raw, color="#2563eb", linewidth=1.8, label="Raw |S11| (dB)")
-        ax1.plot(freqs, s11_matched, color="#16a34a", linewidth=1.8, linestyle="--", label="L-Matched |S11| (dB)")
+        ax1.plot(freqs, s11_raw, color="#2563eb", linewidth=1.8, marker=pt_marker, markersize=4, label="Raw |S11| (dB)")
+        ax1.plot(freqs, s11_matched, color="#16a34a", linewidth=1.8, linestyle="--", marker=pt_marker, markersize=4, label="L-Matched |S11| (dB)")
         ax1.axhline(-10.0, color="#dc2626", linewidth=0.9, linestyle=":", label="-10 dB Spec")
         ax1.axvline(kpis["f0_ghz"], color="#64748b", linewidth=0.8, linestyle="-.")
         ax1.set_ylabel("|S11| (dB)", fontsize=9, fontweight="bold")
         ax1.set_title(
-            f"Frequency Response — {analysis['filename']}",
+            f"Frequency Response — {safe_name}",
             fontsize=10.5,
             fontweight="bold",
             color="#0f172a",
         )
         y_min = min(float(np.min(s11_raw)), float(np.min(s11_matched)), -30.0)
-        ax1.set_ylim(max(y_min - 3.0, -50.0), 1.5)
+        y_max = max(1.5, float(np.max(s11_raw)) + 1.0, float(np.max(s11_matched)) + 1.0)
+        ax1.set_ylim(max(y_min - 3.0, -50.0), y_max)
         ax1.grid(True, linestyle=":", alpha=0.55)
         ax1.legend(loc="lower right", fontsize=7.5, frameon=True)
 
         # Bottom panel: S21/S31/S41 isolation (multi-port) or VSWR (1-port)
         if s21_db is not None and analysis["n_ports"] >= 2:
-            ax2.plot(freqs, np.array(s21_db, dtype=float), color="#0284c7", linewidth=1.8, label="|S21| (dB)")
+            ax2.plot(freqs, np.array(s21_db, dtype=float), color="#0284c7", linewidth=1.8, marker=pt_marker, markersize=4, label="|S21| (dB)")
             if s31_db is not None:
-                ax2.plot(freqs, np.array(s31_db, dtype=float), color="#059669", linewidth=1.6, label="|S31| (dB)")
+                ax2.plot(freqs, np.array(s31_db, dtype=float), color="#059669", linewidth=1.6, marker=pt_marker, markersize=4, label="|S31| (dB)")
             if s41_db is not None:
-                ax2.plot(freqs, np.array(s41_db, dtype=float), color="#7c3aed", linewidth=1.6, label="|S41| (dB)")
+                ax2.plot(freqs, np.array(s41_db, dtype=float), color="#7c3aed", linewidth=1.6, marker=pt_marker, markersize=4, label="|S41| (dB)")
             ax2.axhline(-15.0, color="#d97706", linewidth=0.9, linestyle=":", label="-15 dB Isolation Ref")
             ax2.axvline(kpis["f0_ghz"], color="#64748b", linewidth=0.8, linestyle="-.")
             ax2.set_ylabel("Coupling |Sij| (dB)", fontsize=9, fontweight="bold")
@@ -153,7 +157,7 @@ def _render_figures(analysis: dict[str, Any], tmp_dir: Path) -> tuple[Path, Path
             ax2.legend(loc="lower right", ncol=2, fontsize=7.2, frameon=True)
         else:
             vswr_clipped = np.clip(vswr_raw, 1.0, 10.0)
-            ax2.plot(freqs, vswr_clipped, color="#ea580c", linewidth=1.8, label="Raw VSWR")
+            ax2.plot(freqs, vswr_clipped, color="#ea580c", linewidth=1.8, marker=pt_marker, markersize=4, label="Raw VSWR")
             ax2.axhline(2.0, color="#dc2626", linewidth=0.9, linestyle=":", label="VSWR 2.0:1 Spec")
             ax2.axvline(kpis["f0_ghz"], color="#64748b", linewidth=0.8, linestyle="-.")
             ax2.set_ylabel("VSWR (:1)", fontsize=9, fontweight="bold")
@@ -238,8 +242,8 @@ def build_touchstone_pdf_report(analysis: dict[str, Any], output_path: Path | st
             ],
             [
                 Paragraph(
-                    f"File: {analysis['filename']} &nbsp;|&nbsp; Ports: {analysis['n_ports']} &nbsp;|&nbsp; "
-                    f"Z0: {analysis['z0_ohm']:.0f} Ω &nbsp;|&nbsp; Analysis ID: {analysis['analysis_id']} &nbsp;|&nbsp; {ts_str}",
+                    f"File: {html.escape(str(analysis['filename']))} &nbsp;|&nbsp; Ports: {analysis['n_ports']} &nbsp;|&nbsp; "
+                    f"Z0: {analysis['z0_ohm']:.0f} Ω &nbsp;|&nbsp; Analysis ID: {html.escape(str(analysis['analysis_id']))} &nbsp;|&nbsp; {ts_str}",
                     subtitle_style,
                 )
             ],

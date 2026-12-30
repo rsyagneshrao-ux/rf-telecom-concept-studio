@@ -34,10 +34,14 @@ def _extract_freq_ghz(query: str, params: Optional[Dict[str, Any]] = None, defau
 
     m_ghz = re.search(r"(\d+(?:\.\d+)?)\s*ghz\b", query, flags=re.IGNORECASE)
     if m_ghz:
-        return float(m_ghz.group(1))
+        val = float(m_ghz.group(1))
+        if val > 0.0:
+            return val
     m_mhz = re.search(r"(\d+(?:\.\d+)?)\s*mhz\b", query, flags=re.IGNORECASE)
     if m_mhz:
-        return round(float(m_mhz.group(1)) / 1000.0, 4)
+        val = float(m_mhz.group(1))
+        if val > 0.0:
+            return round(val / 1000.0, 4)
 
     q = query.lower()
     if "n78" in q:
@@ -120,7 +124,11 @@ def _extract_load_impedance(
     if r_val is not None or x_val is not None:
         return max(1.0, r_val if r_val is not None else default_r), (x_val if x_val is not None else 0.0)
 
-    # Match single resistive load like "100 ohm" or "25 ohms" (excluding "50 ohm" Z0 reference)
+    # Explicit 50-ohm load phrases (e.g. "50 ohm load", "load = 50 ohm")
+    if re.search(r"(?:load\s*(?:is|=|:)?\s*50(?:\.0+)?\s*(?:ohm|ohms|Ω)|50(?:\.0+)?\s*(?:ohm|ohms|Ω)\s*load)", query, flags=re.IGNORECASE):
+        return 50.0, 0.0
+
+    # Match single resistive load like "100 ohm" or "25 ohms" (excluding "to 50 ohm" Z0 reference)
     for m_ohm in re.finditer(r"(\d+(?:\.\d+)?)\s*(?:ohm|ohms|Ω)\b", query, flags=re.IGNORECASE):
         cand = float(m_ohm.group(1))
         if abs(cand - 50.0) > 1e-3 and cand > 1.0:
@@ -158,7 +166,7 @@ def _extract_er_and_h(query: str, params: Optional[Dict[str, Any]] = None) -> Tu
         if params.get("substrate"):
             sub_name = str(params["substrate"])
 
-    return sub_name, round(er, 4), round(h_mm, 4)
+    return sub_name, round(max(1.05, er), 4), round(max(0.05, h_mm), 4)
 
 
 def _microstrip_50ohm_eps_eff(er: float, h_mm: float, z0: float = 50.0) -> Tuple[float, float]:
@@ -367,6 +375,11 @@ class PyAEDTSetupWizardSkill(BaseRFSkill):
         ("convergence issue", 4.5),
         ("debug hfss", 4.5),
         ("pyaedt", 1.5),
+        ("lumped port", 4.5),
+        ("positive s11", 5.0),
+        ("negative s11", 4.0),
+        ("s11 > 0", 5.0),
+        ("passivity", 4.5),
         ("error", 2.0),
     )
 
@@ -528,7 +541,10 @@ def inspect_live_hfss_project(project_path: Path, aedt_version: str = TARGET_AED
     try:
         from ansys.aedt.core import Hfss  # type: ignore
     except ImportError:
-        return [("Live HFSS Project", "FAIL", "ansys.aedt.core not installed; cannot open .aedt project")]
+        try:
+            from pyaedt import Hfss  # type: ignore
+        except ImportError:
+            return [("Live HFSS Project", "FAIL", "ansys.aedt.core (or pyaedt) not installed; cannot open .aedt project")]
 
     hfss = Hfss(
         project=str(project_path),
@@ -583,12 +599,12 @@ if __name__ == "__main__":
         ast.parse(script_code, filename=artifact_filename)
 
         checklist = [
-            f"Confirm Python >= 3.10 and install `ansys-aedt-core` matching AEDT {aedt_version} (`pip install ansys-aedt-core`).",
-            f"Verify `ANSYSEM_ROOT*` and `ANSYSLMD_LICENSE_FILE` (port@host) are visible in the same terminal session launching PyAEDT.",
-            f"Keep Radiation/FE-BI airbox clearance >= lambda_max/4 = {min_airbox_pad_mm:.2f} mm at f_min = {f_min_ghz:.3f} GHz on all 6 faces.",
-            f"Size microstrip Wave Ports to {waveport_w_min:.2f}–{waveport_w_max:.2f} mm wide by {waveport_h_min:.2f}–{waveport_h_max:.2f} mm tall (never overlapping adjacent resonators, and capped if inside the radiation box).",
-            "For Lumped Ports, verify the port sheet strictly bridges ground (z=0) to the 50-ohm trace (z=h) with a +Z integration line and zero air gap.",
-            "Set DrivenModal convergence to MaxDeltaS <= 0.01 with MinimumConvergedPasses >= 2 and inspect Port Field Display before trusting S-parameters.",
+            f"Step 1 — AEDT License & Version Check: Verify Python >= 3.10, `ansys-aedt-core` (or `pyaedt` fallback), `ANSYSEM_ROOT*`, and `ANSYSLMD_LICENSE_FILE` reachability for AEDT {aedt_version}.",
+            f"Step 2 — Port Aperture & De-Embedding: Size microstrip Wave Ports to {waveport_w_min:.2f}–{waveport_w_max:.2f} mm x {waveport_h_min:.2f}–{waveport_h_max:.2f} mm (or ensure Lumped Port sheets bridge ground z=0 to trace z=h with +Z integration line) and enable de-embedding.",
+            f"Step 3 — Radiation Airbox Margin: Enforce Radiation/FE-BI padding >= lambda_max/4 = {min_airbox_pad_mm:.2f} mm at f_min = {f_min_ghz:.3f} GHz on all 6 faces.",
+            "Step 4 — Adaptive Mesh Delta-S Convergence: Set DrivenModal `MaxDeltaS <= 0.01` with `MinimumConvergedPasses >= 2` and inspect Port Field Display before sweeping.",
+            "Step 5 — Passivity & Causality Check: Confirm `|S11| <= 0 dB` and singular values `<= 1.0` across the entire Interpolating sweep.",
+            f"Step 6 — Error Recovery (if `|S11| > 0 dB` or non-convergence): Lower `MaxDeltaS` to `0.005`, narrow wave port width below lambda_g/2, cap internal wave ports with PEC, kill stale `ansysedt.exe` on `GrpcError`, and verify `release_desktop()` runs in `finally`.",
         ]
 
         thinking_summary = (
@@ -710,7 +726,7 @@ class TouchstonePostProcessorSkill(BaseRFSkill):
             else:
                 n_ports = 2 if (".s2p" in q or "s2p" in q or "2-port" in q) else 4
 
-        z0_ohm = float((params or {}).get("z0_ohm", 50.0))
+        z0_ohm = max(1.0, float((params or {}).get("z0_ohm", 50.0)))
         freq_tag = f"{freq_ghz:.2f}".rstrip("0").rstrip(".").replace(".", "p")
         artifact_filename = f"touchstone_s{n_ports}p_postproc_{freq_tag}ghz.py"
         title = f"Touchstone .s{n_ports}p Multi-Port Post-Processor ({freq_ghz} GHz, ECC & DG)"
@@ -800,6 +816,9 @@ def load_touchstone_arrays(path: Path) -> tuple[np.ndarray, np.ndarray, float]:
             continue
         tokens.extend(float(t) for t in clean.split())
 
+    if any(not math.isfinite(t) for t in tokens):
+        raise ValueError(f"Non-finite numeric token found in {{path}}")
+
     n_freq = len(tokens) // tokens_per_rec
     freqs = np.zeros(n_freq, dtype=float)
     s_mat = np.zeros((n_freq, n_ports, n_ports), dtype=complex)
@@ -807,6 +826,8 @@ def load_touchstone_arrays(path: Path) -> tuple[np.ndarray, np.ndarray, float]:
     for k in range(n_freq):
         chunk = tokens[k * tokens_per_rec : (k + 1) * tokens_per_rec]
         freqs[k] = chunk[0] * freq_scale
+        if freqs[k] <= 0.0:
+            raise ValueError(f"Touchstone frequency must be > 0, got {{freqs[k]}} GHz")
         if n_ports == 1:
             s_mat[k, 0, 0] = _pair_to_complex(chunk[1], chunk[2], fmt)
         elif n_ports == 2:
@@ -831,7 +852,8 @@ def compute_ecc_dg(s_mat: np.ndarray, i: int, j: int) -> tuple[np.ndarray, np.nd
     d_i = 1.0 - np.sum(np.abs(s_mat[:, :, i]) ** 2, axis=1)
     d_j = 1.0 - np.sum(np.abs(s_mat[:, :, j]) ** 2, axis=1)
     denom = d_i * d_j
-    ecc = np.where(denom > 1e-12, num / np.maximum(denom, 1e-12), 1.0)
+    valid = (d_i > 1e-12) & (d_j > 1e-12) & (denom > 1e-12)
+    ecc = np.where(valid, num / np.where(valid, denom, 1.0), 1.0)
     ecc = np.clip(ecc, 0.0, 1.0)
     dg_db = 10.0 * np.sqrt(np.maximum(0.0, 1.0 - ecc ** 2))
     return ecc, dg_db
@@ -919,23 +941,24 @@ def analyze_file(path: Path, out_dir: Path | None = None, show: bool = False) ->
             sp.set_color(PALETTE["border"])
         ax.grid(True, color=PALETTE["border"], linestyle=":", alpha=0.8)
 
-    axes_flat[0].plot(freqs, s11_db, color=PALETTE["s11"], lw=2.0, label="|S11| (dB)")
+    pt_marker = "o" if len(freqs) == 1 else None
+    axes_flat[0].plot(freqs, s11_db, color=PALETTE["s11"], lw=2.0, marker=pt_marker, markersize=5, label="|S11| (dB)")
     axes_flat[0].axhline(-10.0, color=PALETTE["spec"], ls=":", lw=1.0)
     axes_flat[0].set_title(f"{{path.name}} — Return Loss |S11|")
     axes_flat[0].set_xlabel("Frequency (GHz)")
     axes_flat[0].set_ylabel("|S11| (dB)")
 
-    axes_flat[1].plot(freqs, np.clip(vswr, 1.0, 10.0), color=PALETTE["s11"], lw=2.0, label="VSWR")
+    axes_flat[1].plot(freqs, np.clip(vswr, 1.0, 10.0), color=PALETTE["s11"], lw=2.0, marker=pt_marker, markersize=5, label="VSWR")
     axes_flat[1].axhline(2.0, color=PALETTE["spec"], ls=":", lw=1.0)
     axes_flat[1].set_title("VSWR (:1)")
     axes_flat[1].set_xlabel("Frequency (GHz)")
     axes_flat[1].set_ylabel("VSWR")
 
     if n_ports >= 2 and len(axes_flat) >= 4:
-        axes_flat[2].plot(freqs, 20.0 * np.log10(np.maximum(np.abs(s_mat[:, 1, 0]), 1e-9)), color=PALETTE["s21"], lw=2.0, label="|S21|")
+        axes_flat[2].plot(freqs, 20.0 * np.log10(np.maximum(np.abs(s_mat[:, 1, 0]), 1e-9)), color=PALETTE["s21"], lw=2.0, marker=pt_marker, markersize=5, label="|S21|")
         if n_ports >= 4:
-            axes_flat[2].plot(freqs, 20.0 * np.log10(np.maximum(np.abs(s_mat[:, 2, 0]), 1e-9)), color=PALETTE["s31"], lw=1.8, label="|S31|")
-            axes_flat[2].plot(freqs, 20.0 * np.log10(np.maximum(np.abs(s_mat[:, 3, 0]), 1e-9)), color=PALETTE["s41"], lw=1.8, label="|S41|")
+            axes_flat[2].plot(freqs, 20.0 * np.log10(np.maximum(np.abs(s_mat[:, 2, 0]), 1e-9)), color=PALETTE["s31"], lw=1.8, marker=pt_marker, markersize=4, label="|S31|")
+            axes_flat[2].plot(freqs, 20.0 * np.log10(np.maximum(np.abs(s_mat[:, 3, 0]), 1e-9)), color=PALETTE["s41"], lw=1.8, marker=pt_marker, markersize=4, label="|S41|")
         axes_flat[2].axhline(-15.0, color=PALETTE["spec"], ls=":", lw=1.0)
         axes_flat[2].set_title("Port-to-Port Coupling |Sij| (dB)")
         axes_flat[2].set_xlabel("Frequency (GHz)")
@@ -946,7 +969,7 @@ def analyze_file(path: Path, out_dir: Path | None = None, show: bool = False) ->
 
         pair_colors = {{"1-2": PALETTE["s21"], "1-3": PALETTE["s31"], "1-4": PALETTE["s41"]}}
         for pair_label, arr in ecc_curves.items():
-            axes_flat[3].plot(freqs, arr, color=pair_colors.get(pair_label, PALETTE["s21"]), lw=1.9, label=f"ECC ({{pair_label}})")
+            axes_flat[3].plot(freqs, arr, color=pair_colors.get(pair_label, PALETTE["s21"]), lw=1.9, marker=pt_marker, markersize=4, label=f"ECC ({{pair_label}})")
         axes_flat[3].set_title("MIMO ECC & Diversity Gain")
         axes_flat[3].set_xlabel("Frequency (GHz)")
         axes_flat[3].set_ylabel("ECC")
@@ -1006,11 +1029,11 @@ if __name__ == "__main__":
         ast.parse(script_code, filename=artifact_filename)
 
         checklist = [
-            "Confirm VNA full N-port SOLT/ECal calibration covers the exact sweep range and port count (terminate unused ports with 50-ohm precision loads if measuring a 4-port array on a 2-port VNA).",
-            "Verify Touchstone option line (`# GHz S RI R 50`, `MA`, or `DB`) and confirm row-major S-matrix ordering for 4-port `.s4p` exports.",
-            "Audit passivity (`max singular value <= 1.0`) and reciprocity (`|Sij - Sji| < -40 dB`) before trusting S-parameter ECC estimates.",
-            "Remember that S-parameter ECC assumes high radiation efficiency; cross-check against 3D far-field pattern ECC when antenna efficiency drops below ~75%.",
-            "Check MIMO targets across the entire -10 dB operating band: worst port isolation >= 15–20 dB, ECC < 0.05 (5G n78 target), and Diversity Gain > 9.95 dB.",
+            "Step 1 — VNA Calibration & Reference Plane: Confirm full N-port SOLT/ECal across the exact sweep range (terminate unused ports with precision 50-ohm loads for 4-port arrays on 2-port VNAs).",
+            "Step 2 — Touchstone Format & Ordering Audit: Verify the `#` option line (`Hz/kHz/MHz/GHz`, `RI/MA/DB`, `R Z0`) and row-major S-matrix ordering for `.s4p` exports.",
+            "Step 3 — Passivity & Reciprocity Check: Verify `max singular value <= 1.0` (`passive=True`) and `|Sij - Sji| < -40 dB` before interpreting S-parameter ECC.",
+            "Step 4 — MIMO KPI Verification: Confirm worst port isolation >= 15–20 dB, S-parameter ECC < 0.05 (5G n78 target), and Diversity Gain > 9.95 dB across the -10 dB operating band.",
+            "Step 5 — Error Recovery (if `passive=False`, `|S11| > 0 dB`, or `ECC > 0.5`): Re-run VNA calibration / tighten HFSS `MaxDeltaS` to `0.005`, cross-check against 3D far-field ECC if radiation efficiency < 75%, and apply DGS/neutralization decoupling.",
         ]
 
         thinking_summary = (
@@ -1109,7 +1132,7 @@ class SmithLMatchStubSkill(BaseRFSkill):
         params: Optional[Dict[str, Any]] = None,
     ) -> Dict[str, Any]:
         freq_ghz = _extract_freq_ghz(query, params=params, default=2.45)
-        z0_ohm = float((params or {}).get("z0_ohm", 50.0))
+        z0_ohm = max(1.0, float((params or {}).get("z0_ohm", 50.0)))
         r_load, x_load = _extract_load_impedance(query, params=params, default_r=28.0, default_x=18.0)
         sub_name, er, h_mm = _extract_er_and_h(query, params=params)
         w50_mm, eps_eff = _microstrip_50ohm_eps_eff(er, h_mm, z0=z0_ohm)
@@ -1183,10 +1206,10 @@ def gamma_to_db(g: complex) -> float:
 
 
 def solve_l_match(z_load: complex, f0_ghz: float = F0_GHZ, z0: float = Z0_OHM) -> dict[str, Any]:
-    """Synthesize primary LC L-section matching network at f0."""
-    r_l, x_l = z_load.real, z_load.imag
+    """Synthesize primary LC L-section matching network at f0 (returns direct if already matched)."""
+    r_l, x_l = max(1e-3, z_load.real), z_load.imag
     omega0 = 2.0 * math.pi * f0_ghz * 1e9
-    y_l = 1.0 / z_load
+    y_l = 1.0 / complex(r_l, x_l)
     g_l, b_l = y_l.real, y_l.imag
     cands: list[dict[str, Any]] = []
 
@@ -1194,12 +1217,30 @@ def solve_l_match(z_load: complex, f0_ghz: float = F0_GHZ, z0: float = Z0_OHM) -
         b_mag = math.sqrt(max(0.0, g_l * ((1.0 / z0) - g_l)))
         for sgn in (+1.0, -1.0):
             b_tot = sgn * b_mag
-            cands.append({{"placement": "shunt_load", "b_shunt": b_tot - b_l, "x_series": z0 * (b_tot / g_l)}})
+            b_shunt = b_tot - b_l
+            x_series = z0 * (b_tot / g_l)
+            if abs(b_shunt) < 1e-12 or abs(x_series) < 1e-12:
+                continue
+            cands.append({{"placement": "shunt_load", "b_shunt": b_shunt, "x_series": x_series}})
     if r_l < z0 - 1e-9:
         x_mag = math.sqrt(max(0.0, r_l * (z0 - r_l)))
         for sgn in (+1.0, -1.0):
             x_tot = sgn * x_mag
-            cands.append({{"placement": "series_load", "x_series": x_tot - x_l, "b_shunt": x_tot / (r_l * z0)}})
+            x_series = x_tot - x_l
+            b_shunt = x_tot / (r_l * z0)
+            if abs(b_shunt) < 1e-12 or abs(x_series) < 1e-12:
+                continue
+            cands.append({{"placement": "series_load", "x_series": x_series, "b_shunt": b_shunt}})
+
+    if not cands:
+        return {{
+            "placement": "direct",
+            "series_type": "NONE",
+            "series_si": 0.0,
+            "shunt_type": "NONE",
+            "shunt_si": 0.0,
+            "is_lp": True,
+        }}
 
     for c in cands:
         xs, bs = c["x_series"], c["b_shunt"]
@@ -1214,12 +1255,17 @@ def solve_l_match(z_load: complex, f0_ghz: float = F0_GHZ, z0: float = Z0_OHM) -
 
 
 def cascade_l_match(z_load: complex, freq_ghz: float, net: dict[str, Any]) -> complex:
-    omega = 2.0 * math.pi * freq_ghz * 1e9
-    zs = complex(0.0, omega * net["series_si"]) if net["series_type"] == "L" else complex(0.0, -1.0 / (omega * net["series_si"]))
-    yp = complex(0.0, omega * net["shunt_si"]) if net["shunt_type"] == "C" else complex(0.0, -1.0 / (omega * net["shunt_si"]))
+    if net.get("placement") == "direct":
+        return z_load
+    omega = 2.0 * math.pi * max(freq_ghz, 1e-9) * 1e9
+    zs = complex(0.0, omega * net["series_si"]) if net["series_type"] == "L" else complex(0.0, -1.0 / max(omega * net["series_si"], 1e-18))
+    yp = complex(0.0, omega * net["shunt_si"]) if net["shunt_type"] == "C" else complex(0.0, -1.0 / max(omega * net["shunt_si"], 1e-18))
     if net["placement"] == "shunt_load":
-        return (1.0 / ((1.0 / z_load) + yp)) + zs
-    return 1.0 / ((1.0 / (z_load + zs)) + yp)
+        y_mid = (1.0 / z_load) + yp
+        return (1.0 / y_mid if abs(y_mid) > 1e-12 else complex(1e6, 0.0)) + zs
+    z_mid = z_load + zs
+    y_in = (1.0 / z_mid if abs(z_mid) > 1e-12 else complex(1e6, 0.0)) + yp
+    return (1.0 / y_in) if abs(y_in) > 1e-12 else complex(1e6, 0.0)
 
 
 def solve_single_shunt_stub(z_load: complex, z0: float = Z0_OHM) -> dict[str, float]:
@@ -1275,7 +1321,10 @@ def main() -> None:
     print("=" * 76)
     print(f"SMITH CHART L-MATCH & STUB SYNTHESIS @ {{F0_GHZ}} GHz (Z_L = {{Z_LOAD.real:.2f}} {{'+' if Z_LOAD.imag >= 0 else '-'}} j{{abs(Z_LOAD.imag):.2f}} Ohm)")
     print("-" * 76)
-    print(f"L-Match ({{lnet['placement']}}): Series {{lnet['series_type']}} = {{lnet['series_si']*s_scale:.3f}} {{s_unit}}, Shunt {{lnet['shunt_type']}} = {{lnet['shunt_si']*p_scale:.3f}} {{p_unit}}")
+    if lnet.get("placement") == "direct":
+        print("L-Match (direct): Load already matches Z0 (no L/C network required)")
+    else:
+        print(f"L-Match ({{lnet['placement']}}): Series {{lnet['series_type']}} = {{lnet['series_si']*s_scale:.3f}} {{s_unit}}, Shunt {{lnet['shunt_type']}} = {{lnet['shunt_si']*p_scale:.3f}} {{p_unit}}")
     print(f"Single Shunt Stub (lambda_g = {{LAMBDA_G_MM:.3f}} mm):")
     print(f"  Distance from load d = {{stub['d_lambda']:.4f}} lam_g ({{stub['d_lambda']*LAMBDA_G_MM:.3f}} mm)")
     print(f"  Open-Circuit Stub l  = {{stub['l_oc_lambda']:.4f}} lam_g ({{stub['l_oc_lambda']*LAMBDA_G_MM:.3f}} mm)")
@@ -1354,9 +1403,14 @@ if __name__ == "__main__":
             "| Candidate Topology | Series Element | Shunt Element | Loaded $Q$ |",
             "|---|---|---|---|",
         ]
-        for cand in lmatch_sols[:4]:
+        if lmatch_sols:
+            for cand in lmatch_sols[:4]:
+                lm_rows.append(
+                    f"| {cand['topology']} | `{cand['series']}` | `{cand['shunt']}` | `{cand['q_factor']:.2f}` |"
+                )
+        else:
             lm_rows.append(
-                f"| {cand['topology']} | `{cand['series']}` | `{cand['shunt']}` | `{cand['q_factor']:.2f}` |"
+                f"| Direct {z0_ohm:.0f} Ω Feed (Already Matched) | `None (0 nH)` | `None (0 pF)` | `0.00` |"
             )
 
         stub_rows = [
@@ -1371,11 +1425,12 @@ if __name__ == "__main__":
             )
 
         checklist = [
-            f"De-embed the feed transmission line on the VNA using Port Extension to verify the true load impedance Z_L = {r_load:.1f} {sign_x} j{abs(x_load):.1f} Ω right at the matching plane.",
-            f"For lumped L-match builds at {freq_ghz} GHz, pick high-Q 0402/0603 RF SMD inductors & NP0/C0G capacitors with Self-Resonant Frequency (SRF) > {max(2.5 * freq_ghz, 6.0):.1f} GHz.",
-            "Include solder pad shunt capacitance (~0.08–0.15 pF) and series via inductance (~0.3–0.5 nH) in your EM co-simulation before locking BOM values.",
-            f"For the Open-Circuit microstrip stub ({primary_stub['open_stub_mm']:.2f} mm on {sub_name}), shorten physical length by ~0.3–0.5h ({0.4 * h_mm:.2f} mm) to compensate open-end fringing capacitance.",
-            f"For the Short-Circuit stub ({primary_stub['short_stub_mm']:.2f} mm), place dual ground vias at the stub end to minimize grounding inductance.",
+            f"Step 1 — VNA Port De-Embedding: Apply VNA Port Extension to the exact feed reference plane to confirm Z_L = {r_load:.1f} {sign_x} j{abs(x_load):.1f} Ω before placing matching parts.",
+            f"Step 2 — Topology & SRF Selection: Pick high-Q 0402/0603 RF SMD parts with Self-Resonant Frequency (SRF) > {max(2.5 * freq_ghz, 6.0):.1f} GHz (or direct 50-ohm trace if already matched).",
+            "Step 3 — Parasitic & End-Effect Compensation: Model pad shunt capacitance (~0.08–0.15 pF) and via inductance (~0.3–0.5 nH); shorten the open stub "
+            f"({primary_stub['open_stub_mm']:.2f} mm on {sub_name}) by ~{0.4 * h_mm:.2f} mm for fringing capacitance and use dual ground vias on the short stub ({primary_stub['short_stub_mm']:.2f} mm).",
+            "Step 4 — EM Passivity & Bandwidth Check: Verify `|S11| <= 0 dB` across 0.75*f0..1.25*f0 and confirm -10 dB fractional bandwidth meets target.",
+            "Step 5 — Error Recovery (if `|S11| > 0 dB`, detuned f0, or narrow BW): Re-check VNA SOLT cal if `|S11| > 0 dB`, swap LP/HP L-match branch if component values are impractical, or step up to a 2-section / quarter-wave transformer for lower loaded Q.",
         ]
 
         thinking_summary = (

@@ -33,10 +33,14 @@ def _extract_freq_ghz(query: str, params: Optional[Dict[str, Any]] = None) -> fl
 
     m_ghz = re.search(r"(\d+(?:\.\d+)?)\s*ghz\b", query, flags=re.IGNORECASE)
     if m_ghz:
-        return float(m_ghz.group(1))
+        val = float(m_ghz.group(1))
+        if val > 0.0:
+            return val
     m_mhz = re.search(r"(\d+(?:\.\d+)?)\s*mhz\b", query, flags=re.IGNORECASE)
     if m_mhz:
-        return round(float(m_mhz.group(1)) / 1000.0, 4)
+        val = float(m_mhz.group(1))
+        if val > 0.0:
+            return round(val / 1000.0, 4)
 
     q = query.lower()
     if "n78" in q or "3.5" in q:
@@ -265,13 +269,12 @@ class DeepResearchSkill(BaseRFSkill):
             )
 
         checklist = [
-            "Perform full 2-port SOLT (or TRL for on-board microstrip fixtures) calibration at the exact coaxial reference plane using a torque wrench (8 in-lb for SMA).",
-            "Apply VNA Port Extension / Time-Domain Reflectometry (TDR) gating to isolate the SMA launch discontinuity from the antenna or filter intrinsic return loss.",
-            "Audit cable & adapter insertion loss before trusting deep |S11| nulls: 1.5 dB of uncalibrated cable loss artificially improves measured |S11| by 3.0 dB.",
-            "In Ansys HFSS, enforce DrivenModal adaptive convergence MaxDeltaS <= 0.01 with at least 2 consecutive converged passes and a lambda/4+ radiation boundary.",
-            "Verify copper surface roughness (Huray/Groisse model, Rq ≈ 0.4–1.5 µm) when copper skin depth drops near surface roughness (here δ_s = "
-            f"{skin_depth_um:.2f} µm at {freq_ghz} GHz).",
-            "Cross-check simulated vs. measured S11 phase and Smith chart locus (not just scalar |S11| dB) to distinguish series inductance (SMA pin) from resonant length error.",
+            "Step 1 — VNA Calibration & Reference Plane: Perform full 2-port SOLT (or TRL for microstrip fixtures) at the exact coaxial reference plane using an 8 in-lb SMA torque wrench.",
+            "Step 2 — Port De-Embedding & TDR Gating: Apply VNA Port Extension / TDR gating to separate the SMA launch discontinuity from the intrinsic antenna/filter response, and audit cable loss (1.5 dB uncalibrated loss fakes 3.0 dB better |S11|).",
+            "Step 3 — Adaptive Mesh & Surface Roughness: In Ansys HFSS, enforce DrivenModal `MaxDeltaS <= 0.01` (>= 2 converged passes), >= lambda/4 airbox, and enable Huray/Groisse roughness (`Rq ≈ 0.4–1.5 µm`) since copper skin depth is "
+            f"`δ_s = {skin_depth_um:.2f} µm` at `{freq_ghz} GHz`.",
+            "Step 4 — Passivity, Causality & Smith Phase Check: Verify `|S11| <= 0 dB` across the band and compare complex Smith chart locus (not just scalar |S11| dB) to distinguish SMA pin series inductance from resonant length detuning.",
+            "Step 5 — Error Recovery (if `|S11| > 0 dB`, non-convergence, or f0 shift): Re-torque connectors / tighten `MaxDeltaS` to `0.005` if `|S11| > 0 dB`, and compensate ±0.05 mm etch or ±2% `ε_r` drift via inset/stub tuning.",
         ]
 
         checklist_md = "\n".join(f"- [ ] {item}" for item in checklist)

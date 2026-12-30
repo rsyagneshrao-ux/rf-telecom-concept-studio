@@ -161,7 +161,8 @@ def _compute_ecc_nport_np(s_mat: np.ndarray, i: int, j: int) -> np.ndarray:
     d_i = 1.0 - np.sum(np.abs(s_mat[:, :, i]) ** 2, axis=1)
     d_j = 1.0 - np.sum(np.abs(s_mat[:, :, j]) ** 2, axis=1)
     denom = d_i * d_j
-    out = np.where(denom > 1e-12, num / np.maximum(denom, 1e-12), 1.0)
+    valid = (d_i > 1e-12) & (d_j > 1e-12) & (denom > 1e-12)
+    out = np.where(valid, num / np.where(valid, denom, 1.0), 1.0)
     return np.clip(out, 0.0, 1.0)
 
 
@@ -290,8 +291,9 @@ def plot_rf_dashboard(data: dict[str, Any], save_path: Path | None = None, show:
     )
 
     # Panel 1: Return Loss |S11| Raw vs L-Matched
+    pt_marker = "o" if len(freqs) == 1 else None
     _style_axis(ax_s11)
-    ax_s11.plot(freqs, s11_db, color=PALETTE["s11"], linewidth=2.1, label="Raw |S11| (dB)")
+    ax_s11.plot(freqs, s11_db, color=PALETTE["s11"], linewidth=2.1, marker=pt_marker, markersize=5, label="Raw |S11| (dB)")
     if len(matched_s11) == len(freqs):
         ax_s11.plot(
             freqs,
@@ -299,6 +301,8 @@ def plot_rf_dashboard(data: dict[str, Any], save_path: Path | None = None, show:
             color=PALETTE["matched"],
             linewidth=2.0,
             linestyle="--",
+            marker=pt_marker,
+            markersize=4,
             label="L-Matched |S11| (dB)",
         )
     ax_s11.axhline(-10.0, color=PALETTE["spec"], linewidth=1.0, linestyle=":", label="-10 dB Spec")
@@ -312,7 +316,7 @@ def plot_rf_dashboard(data: dict[str, Any], save_path: Path | None = None, show:
 
     # Panel 2: VSWR
     _style_axis(ax_vswr)
-    ax_vswr.plot(freqs, vswr, color=PALETTE["s11"], linewidth=2.0, label="Raw VSWR (:1)")
+    ax_vswr.plot(freqs, vswr, color=PALETTE["s11"], linewidth=2.0, marker=pt_marker, markersize=5, label="Raw VSWR (:1)")
     ax_vswr.axhline(2.0, color=PALETTE["spec"], linewidth=1.0, linestyle=":", label="VSWR 2.0:1 Spec")
     ax_vswr.axvline(f0_ghz, color=PALETTE["muted"], linewidth=0.9, linestyle="-.")
     ax_vswr.set_title("Voltage Standing Wave Ratio (VSWR)", fontsize=10.5, fontweight="bold")
@@ -326,11 +330,11 @@ def plot_rf_dashboard(data: dict[str, Any], save_path: Path | None = None, show:
     # Panel 3 & 4 (Multi-Port): Mutual Coupling & MIMO ECC/DG
     if is_multiport and ax_iso is not None and ax_mimo is not None:
         _style_axis(ax_iso)
-        ax_iso.plot(freqs, np.array(data["s21_db"], dtype=float), color=PALETTE["s21"], linewidth=2.0, label="|S21| (dB)")
+        ax_iso.plot(freqs, np.array(data["s21_db"], dtype=float), color=PALETTE["s21"], linewidth=2.0, marker=pt_marker, markersize=5, label="|S21| (dB)")
         if data.get("s31_db") is not None:
-            ax_iso.plot(freqs, np.array(data["s31_db"], dtype=float), color=PALETTE["s31"], linewidth=2.0, label="|S31| (dB)")
+            ax_iso.plot(freqs, np.array(data["s31_db"], dtype=float), color=PALETTE["s31"], linewidth=2.0, marker=pt_marker, markersize=4, label="|S31| (dB)")
         if data.get("s41_db") is not None:
-            ax_iso.plot(freqs, np.array(data["s41_db"], dtype=float), color=PALETTE["s41"], linewidth=2.0, label="|S41| (dB)")
+            ax_iso.plot(freqs, np.array(data["s41_db"], dtype=float), color=PALETTE["s41"], linewidth=2.0, marker=pt_marker, markersize=4, label="|S41| (dB)")
         ax_iso.axhline(-15.0, color=PALETTE["spec"], linewidth=1.0, linestyle=":", label="-15 dB Spec")
         ax_iso.axvline(f0_ghz, color=PALETTE["muted"], linewidth=0.9, linestyle="-.")
         ax_iso.set_title("Multi-Port Mutual Coupling & Isolation", fontsize=10.5, fontweight="bold")
@@ -343,12 +347,12 @@ def plot_rf_dashboard(data: dict[str, Any], save_path: Path | None = None, show:
         _style_axis(ax_mimo)
         ecc12 = np.array(data.get("ecc_12") or np.zeros_like(freqs), dtype=float)
         dg12 = np.array(data.get("dg_12_db") or (10.0 * np.ones_like(freqs)), dtype=float)
-        l1 = ax_mimo.plot(freqs, ecc12, color=PALETTE["s21"], linewidth=2.0, label="ECC (1-2)")
+        l1 = ax_mimo.plot(freqs, ecc12, color=PALETTE["s21"], linewidth=2.0, marker=pt_marker, markersize=5, label="ECC (1-2)")
         lines_all = list(l1)
         if data.get("ecc_13") is not None:
-            lines_all.extend(ax_mimo.plot(freqs, np.array(data["ecc_13"], dtype=float), color=PALETTE["s31"], linewidth=1.7, label="ECC (1-3)"))
+            lines_all.extend(ax_mimo.plot(freqs, np.array(data["ecc_13"], dtype=float), color=PALETTE["s31"], linewidth=1.7, marker=pt_marker, markersize=4, label="ECC (1-3)"))
         if data.get("ecc_14") is not None:
-            lines_all.extend(ax_mimo.plot(freqs, np.array(data["ecc_14"], dtype=float), color=PALETTE["s41"], linewidth=1.7, label="ECC (1-4)"))
+            lines_all.extend(ax_mimo.plot(freqs, np.array(data["ecc_14"], dtype=float), color=PALETTE["s41"], linewidth=1.7, marker=pt_marker, markersize=4, label="ECC (1-4)"))
         ax_mimo.set_title("MIMO Envelope Correlation (ECC) & Diversity Gain", fontsize=10.5, fontweight="bold")
         ax_mimo.set_ylabel("ECC (lower is better)")
         ax_mimo.set_xlabel("Frequency (GHz)")
@@ -359,9 +363,9 @@ def plot_rf_dashboard(data: dict[str, Any], save_path: Path | None = None, show:
         ax_dg.yaxis.label.set_color(PALETTE["s11"])
         for spine in ax_dg.spines.values():
             spine.set_color(PALETTE["border"])
-        lines_all.extend(ax_dg.plot(freqs, dg12, color=PALETTE["s11"], linewidth=1.8, linestyle="--", label="DG (1-2) dB"))
+        lines_all.extend(ax_dg.plot(freqs, dg12, color=PALETTE["s11"], linewidth=1.8, linestyle="--", marker=pt_marker, markersize=4, label="DG (1-2) dB"))
         ax_dg.set_ylabel("Diversity Gain (dB)")
-        ax_dg.set_ylim(max(8.5, float(np.min(dg12)) - 0.15), 10.08)
+        ax_dg.set_ylim(min(max(0.0, float(np.min(dg12)) - 0.2), 8.5), 10.08)
 
         labels_all = [ln.get_label() for ln in lines_all]
         leg4 = ax_mimo.legend(lines_all, labels_all, facecolor=PALETTE["canvas"], edgecolor=PALETTE["border"], fontsize=8.0, loc="best")
