@@ -412,7 +412,10 @@
     <div class="modal-box">
       <div class="modal-head">
         <strong id="proofModalTitle">Student Proof Preview</strong>
-        <button id="closeProofModalBtn" type="button" class="btn btn-sm">Close</button>
+        <div style="display:flex; align-items:center; gap:8px;">
+          <a id="proofExternalLink" href="#" target="_blank" rel="noopener noreferrer" class="btn btn-sm hidden">Open Signed URL</a>
+          <button id="closeProofModalBtn" type="button" class="btn btn-sm">Close</button>
+        </div>
       </div>
       <div id="proofModalBody" class="modal-body"></div>
     </div>
@@ -443,6 +446,7 @@
         codesTableBody: document.getElementById("codesTableBody"),
         proofModal: document.getElementById("proofModal"),
         proofModalTitle: document.getElementById("proofModalTitle"),
+        proofExternalLink: document.getElementById("proofExternalLink"),
         proofModalBody: document.getElementById("proofModalBody"),
         closeProofModalBtn: document.getElementById("closeProofModalBtn"),
       };
@@ -483,32 +487,60 @@
       function closeProofModal() {
         el.proofModal.classList.add("hidden");
         el.proofModalBody.innerHTML = "";
+        el.proofExternalLink.classList.add("hidden");
+        el.proofExternalLink.setAttribute("href", "#");
         if (activeProofBlobUrl) {
           URL.revokeObjectURL(activeProofBlobUrl);
           activeProofBlobUrl = null;
         }
       }
 
-      async function openProofPreview(submissionId, originalName, mime) {
+      async function loadProofViaBackend(submissionId, originalName, mime) {
+        const resp = await fetch(`/api/admin/proof/${encodeURIComponent(submissionId)}`, {
+          headers: authHeaders(),
+        });
+        if (!resp.ok) {
+          const err = await resp.json().catch(() => ({}));
+          throw new Error(err.detail || `Failed to fetch proof (${resp.status})`);
+        }
+        const blob = await resp.blob();
+        if (activeProofBlobUrl) URL.revokeObjectURL(activeProofBlobUrl);
+        activeProofBlobUrl = URL.createObjectURL(blob);
+        el.proofModalTitle.textContent = originalName || `Proof (${submissionId})`;
+        const resolvedMime = (mime || blob.type || "").toLowerCase();
+        if (resolvedMime.includes("pdf")) {
+          el.proofModalBody.innerHTML = `<iframe src="${activeProofBlobUrl}" title="Uploaded PDF Proof"></iframe>`;
+        } else {
+          el.proofModalBody.innerHTML = `<img src="${activeProofBlobUrl}" alt="Uploaded Student ID or Fee Receipt">`;
+        }
+        el.proofModal.classList.remove("hidden");
+      }
+
+      async function openProofPreview(submissionId, originalName, mime, signedUrl) {
         try {
-          const resp = await fetch(`/api/admin/proof/${encodeURIComponent(submissionId)}`, {
-            headers: authHeaders(),
-          });
-          if (!resp.ok) {
-            const err = await resp.json().catch(() => ({}));
-            throw new Error(err.detail || `Failed to fetch proof (${resp.status})`);
+          if (signedUrl) {
+            el.proofModalTitle.textContent = originalName || `Proof (${submissionId})`;
+            el.proofExternalLink.setAttribute("href", signedUrl);
+            el.proofExternalLink.classList.remove("hidden");
+            const lowerMime = String(mime || "").toLowerCase();
+            const lowerName = String(originalName || "").toLowerCase();
+            if (lowerMime.includes("pdf") || lowerName.endsWith(".pdf")) {
+              el.proofModalBody.innerHTML = `<iframe src="${esc(signedUrl)}" title="Uploaded PDF Proof"></iframe>`;
+            } else {
+              el.proofModalBody.innerHTML = "";
+              const img = document.createElement("img");
+              img.src = signedUrl;
+              img.alt = "Uploaded Student ID or Fee Receipt";
+              img.addEventListener("error", () => {
+                loadProofViaBackend(submissionId, originalName, mime).catch(() => {});
+              }, { once: true });
+              el.proofModalBody.appendChild(img);
+            }
+            el.proofModal.classList.remove("hidden");
+            return;
           }
-          const blob = await resp.blob();
-          if (activeProofBlobUrl) URL.revokeObjectURL(activeProofBlobUrl);
-          activeProofBlobUrl = URL.createObjectURL(blob);
-          el.proofModalTitle.textContent = originalName || `Proof (${submissionId})`;
-          const resolvedMime = (mime || blob.type || "").toLowerCase();
-          if (resolvedMime.includes("pdf")) {
-            el.proofModalBody.innerHTML = `<iframe src="${activeProofBlobUrl}" title="Uploaded PDF Proof"></iframe>`;
-          } else {
-            el.proofModalBody.innerHTML = `<img src="${activeProofBlobUrl}" alt="Uploaded Student ID or Fee Receipt">`;
-          }
-          el.proofModal.classList.remove("hidden");
+          el.proofExternalLink.classList.add("hidden");
+          await loadProofViaBackend(submissionId, originalName, mime);
         } catch (err) {
           showBanner(err.message || "Could not preview uploaded proof.", true);
         }
@@ -612,13 +644,13 @@
             `;
 
             const actions = card.querySelector(".sub-actions");
-            if (s.proof_stored_name) {
+            if (s.proof_stored_name || s.proof_signed_url) {
               const prevBtn = document.createElement("button");
               prevBtn.type = "button";
               prevBtn.className = "btn btn-sm";
               prevBtn.textContent = "Preview Proof";
               prevBtn.addEventListener("click", () =>
-                openProofPreview(s.submission_id, s.proof_original_name, s.proof_mime)
+                openProofPreview(s.submission_id, s.proof_original_name, s.proof_mime, s.proof_signed_url)
               );
               actions.appendChild(prevBtn);
             }

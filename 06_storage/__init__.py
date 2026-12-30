@@ -2,6 +2,11 @@
 
 from __future__ import annotations
 
-from .cloud_store import StudioStorage
+from .cloud_store import DEFAULT_BUCKET, DEFAULT_PROOFS_BUCKET, StudioStorage, clear_schema_cache
 
-__all__ = ["StudioStorage"]
+__all__ = [
+    "DEFAULT_BUCKET",
+    "DEFAULT_PROOFS_BUCKET",
+    "StudioStorage",
+    "clear_schema_cache",
+]

@@ -1,17 +1,25 @@
 """Direct UPI QR generation, Student verification submissions, Admin auth, and 90-day Pro Access Codes.
 
-All persistent state is stored under ``outputs/_billing/`` (automatically excluded by ``.gitignore``).
+When ``SUPABASE_URL`` and ``SUPABASE_KEY`` are configured, persists payment submissions to
+``payment_requests``, uploads student ID / fee receipts to the private ``student-proofs``
+bucket (generating signed preview URLs for ``/admin``), and mints/verifies 90-day
+``RFPRO-XXXX-XXXX`` access codes against ``pro_codes`` via ``06_storage/cloud_store.py``.
+
+When Supabase credentials are unset (local dev), falls back transparently to local disk
+storage under ``outputs/_billing/`` (automatically excluded by ``.gitignore``).
 Never hardcodes ``OWNER_UPI_ID`` or ``ADMIN_PASSWORD`` — both are read dynamically from the environment.
 """
 
 from __future__ import annotations
 
 import hmac
+import importlib
 import io
 import json
 import os
 import re
 import secrets
+import sys
 import threading
 import time
 import urllib.parse
@@ -25,7 +33,8 @@ from .plans import PRO_DURATION_DAYS, PRO_STANDARD_PRICE_INR, PRO_STUDENT_PRICE_
 WEB_APP_DIR = Path(__file__).resolve().parent
 PROJECT_ROOT = WEB_APP_DIR.parent
 ENV_PATH = PROJECT_ROOT / ".env"
-BILLING_DIR = PROJECT_ROOT / "outputs" / "_billing"
+OUTPUTS_DIR = PROJECT_ROOT / "outputs"
+BILLING_DIR = OUTPUTS_DIR / "_billing"
 PROOFS_DIR = BILLING_DIR / "proofs"
 SUBMISSIONS_FILE = BILLING_DIR / "submissions.json"
 CODES_FILE = BILLING_DIR / "codes.json"
@@ -91,6 +100,9 @@ _STORE_LOCK = threading.Lock()
 _ADMIN_TOKENS: dict[str, float] = {}
 _ADMIN_TOKEN_TTL_SEC = 12 * 3600
 
+_ACTIVE_CODE_CACHE_TTL_SEC = 60.0
+_ACTIVE_CODE_CACHE: dict[tuple[str, str], tuple[float, dict[str, Any] | None]] = {}
+
 
 def _load_env_if_present() -> None:
     """Refresh env vars from .env without overriding already-set process env vars."""
@@ -115,6 +127,47 @@ def _load_env_if_present() -> None:
                 os.environ[key] = val
     except Exception:
         pass
+
+
+def _get_cloud_storage() -> Any | None:
+    """Return configured ``StudioStorage`` instance when Supabase env vars are set, else None."""
+    if str(PROJECT_ROOT) not in sys.path:
+        sys.path.insert(0, str(PROJECT_ROOT))
+    try:
+        cloud_mod = importlib.import_module("06_storage.cloud_store")
+        storage = cloud_mod.StudioStorage(OUTPUTS_DIR)
+        if storage.configured:
+            return storage
+    except Exception:
+        pass
+    return None
+
+
+def _cache_active_code(supabase_url: str, cleaned_code: str, info: dict[str, Any] | None) -> None:
+    with _STORE_LOCK:
+        _ACTIVE_CODE_CACHE[(supabase_url, cleaned_code)] = (
+            time.monotonic() + _ACTIVE_CODE_CACHE_TTL_SEC,
+            info,
+        )
+
+
+def _get_cached_active_code(supabase_url: str, cleaned_code: str) -> tuple[bool, dict[str, Any] | None]:
+    now_mono = time.monotonic()
+    with _STORE_LOCK:
+        entry = _ACTIVE_CODE_CACHE.get((supabase_url, cleaned_code))
+        if entry is None:
+            return False, None
+        expires_mono, info = entry
+        if expires_mono <= now_mono:
+            _ACTIVE_CODE_CACHE.pop((supabase_url, cleaned_code), None)
+            return False, None
+        return True, info
+
+
+def clear_active_code_cache() -> None:
+    """Clear the in-memory active Pro code verification cache (useful in tests)."""
+    with _STORE_LOCK:
+        _ACTIVE_CODE_CACHE.clear()
 
 
 def _utc_now() -> datetime:
@@ -160,9 +213,41 @@ def _write_json_locked(path: Path, data: Any) -> None:
     tmp.replace(path)
 
 
+def _build_active_code_info(rec: dict[str, Any], now: datetime) -> dict[str, Any] | None:
+    if not rec or not rec.get("active"):
+        return None
+    exp = _parse_iso(rec.get("expires_at"))
+    if exp is None or exp <= now:
+        return None
+    days_left = max(1, int((exp - now).total_seconds() // 86400) + 1)
+    return {
+        "code": str(rec.get("code") or "").strip().upper(),
+        "plan_type": rec.get("plan_type", "standard"),
+        "email": rec.get("email", ""),
+        "expires_at": rec.get("expires_at"),
+        "days_remaining": days_left,
+    }
+
+
+def _enrich_submission_email_meta(sub: dict[str, Any]) -> dict[str, Any]:
+    email_val = str(sub.get("email") or "").strip()
+    if email_val and (sub.get("is_college_email") is None or not sub.get("email_domain")):
+        check = validate_college_email(email_val)
+        if sub.get("is_college_email") is None:
+            sub["is_college_email"] = check["is_college_email"]
+        if not sub.get("email_domain"):
+            sub["email_domain"] = check["domain"]
+        if not sub.get("email_note"):
+            sub["email_note"] = check["note"]
+    if sub.get("is_college_email") is None:
+        sub["is_college_email"] = False
+    return sub
+
+
 # ---------------------------------------------------------------------------
 # Direct UPI QR Helpers
 # ---------------------------------------------------------------------------
+
 
 def get_owner_upi_id() -> tuple[str, bool]:
     """Return (owner_upi_id, is_configured) from OWNER_UPI_ID env var."""
@@ -223,6 +308,7 @@ def render_upi_qr_png(plan_type: str = "standard") -> bytes:
 # Email & Proof Validation + Submission Storage
 # ---------------------------------------------------------------------------
 
+
 def validate_college_email(email: str) -> dict[str, Any]:
     """Validate email syntax and flag institutional / college email domains."""
     cleaned = (email or "").strip().lower()
@@ -236,7 +322,10 @@ def validate_college_email(email: str) -> dict[str, Any]:
     domain = cleaned.split("@", 1)[1]
     is_academic_suffix = any(domain.endswith(sfx) for sfx in _ACADEMIC_SUFFIXES)
     is_personal = domain in _PERSONAL_DOMAINS
-    is_institutional = is_academic_suffix or (not is_personal and ("college" in domain or "univ" in domain or "iit" in domain or "nit" in domain or "iiit" in domain))
+    is_institutional = is_academic_suffix or (
+        not is_personal
+        and ("college" in domain or "univ" in domain or "iit" in domain or "nit" in domain or "iiit" in domain)
+    )
     if is_institutional:
         note = f"Institutional domain detected ({domain})."
     elif is_personal:
@@ -341,11 +430,34 @@ def submit_payment(
         "proof_original_name": (proof_filename or "").strip() or saved_proof_name,
         "proof_mime": proof_mime,
         "proof_size_bytes": proof_size,
+        "proof_signed_url": None,
         "access_code": None,
         "reject_reason": "",
         "created_at": _utc_now_iso(),
         "reviewed_at": None,
     }
+
+    synced_remote = False
+    cloud = _get_cloud_storage()
+    if cloud is not None:
+        if saved_proof_name and proof_bytes:
+            upload_res = cloud.upload_student_proof(
+                saved_proof_name,
+                proof_bytes,
+                proof_mime or "application/octet-stream",
+            )
+            if upload_res.get("uploaded") and upload_res.get("object_path"):
+                record["proof_stored_name"] = upload_res["object_path"]
+
+        inserted = cloud.insert_payment_request(record)
+        if inserted is not None:
+            synced_remote = True
+            db_sub_id = str(inserted.get("submission_id") or "").strip()
+            if db_sub_id:
+                submission_id = db_sub_id
+                record["submission_id"] = db_sub_id
+            if inserted.get("id") is not None:
+                record["id"] = inserted["id"]
 
     with _STORE_LOCK:
         submissions = _read_json_list_locked(SUBMISSIONS_FILE)
@@ -362,6 +474,7 @@ def submit_payment(
         "email_note": email_check["note"],
         "utr": utr_clean,
         "proof_uploaded": bool(saved_proof_name),
+        "storage_backend": "supabase" if synced_remote else "local",
         "message": (
             "Payment verification submitted! Once approved in the owner panel, "
             "you will receive your 90-day RFPRO access code by email."
@@ -372,6 +485,7 @@ def submit_payment(
 # ---------------------------------------------------------------------------
 # Admin Password Auth (env-only, never hardcoded)
 # ---------------------------------------------------------------------------
+
 
 def _get_admin_password() -> str:
     _load_env_if_present()
@@ -429,8 +543,9 @@ def verify_admin_credentials(token: str | None = None, password: str | None = No
 # Access Code Generation (RFPRO-XXXX-XXXX, 90-day validity) & Redemption
 # ---------------------------------------------------------------------------
 
+
 def _mint_unique_code_locked(existing_codes: list[dict[str, Any]]) -> str:
-    used = {c.get("code") for c in existing_codes}
+    used = {str(c.get("code") or "").strip().upper() for c in existing_codes}
     for _ in range(64):
         part1 = "".join(secrets.choice(_CODE_ALPHABET) for _ in range(4))
         part2 = "".join(secrets.choice(_CODE_ALPHABET) for _ in range(4))
@@ -469,13 +584,66 @@ def _create_code_record_locked(
 
 
 def list_submissions_and_codes() -> dict[str, Any]:
+    upi_id, upi_configured = get_owner_upi_id()
+    cloud = _get_cloud_storage()
+    if cloud is not None:
+        remote_subs = cloud.list_payment_requests()
+        remote_codes = cloud.list_pro_codes()
+        if remote_subs is not None and remote_codes is not None:
+            code_by_sub: dict[str, str] = {}
+            code_by_email: dict[str, str] = {}
+            for code_item in remote_codes:
+                code_str = str(code_item.get("code") or "").strip().upper()
+                if not code_str:
+                    continue
+                sub_ref = code_item.get("submission_id")
+                if sub_ref and str(sub_ref) not in code_by_sub:
+                    code_by_sub[str(sub_ref)] = code_str
+                email_key = str(code_item.get("email") or "").strip().lower()
+                if email_key and email_key not in code_by_email:
+                    code_by_email[email_key] = code_str
+
+            for sub in remote_subs:
+                _enrich_submission_email_meta(sub)
+                if sub.get("status") == "approved" and not sub.get("access_code"):
+                    sub_key = str(sub.get("submission_id") or "")
+                    id_key = str(sub.get("id") or "")
+                    email_key = str(sub.get("email") or "").strip().lower()
+                    matched_code = (
+                        code_by_sub.get(sub_key)
+                        or code_by_sub.get(id_key)
+                        or code_by_email.get(email_key)
+                    )
+                    if matched_code:
+                        sub["access_code"] = matched_code
+                if sub.get("proof_stored_name"):
+                    sub["proof_signed_url"] = cloud.create_proof_signed_url(
+                        str(sub["proof_stored_name"]),
+                        expires_in=3600,
+                    )
+
+            pending_count = sum(1 for s in remote_subs if s.get("status") == "pending")
+            approved_count = sum(1 for s in remote_subs if s.get("status") == "approved")
+            return {
+                "submissions": remote_subs,
+                "codes": remote_codes,
+                "stats": {
+                    "total_submissions": len(remote_subs),
+                    "pending": pending_count,
+                    "approved": approved_count,
+                    "active_codes": sum(1 for c in remote_codes if c.get("active")),
+                },
+                "owner_upi_id": upi_id,
+                "upi_configured": upi_configured,
+                "storage_backend": "supabase",
+            }
+
     with _STORE_LOCK:
         submissions = _read_json_list_locked(SUBMISSIONS_FILE)
         codes = _read_json_list_locked(CODES_FILE)
 
     pending_count = sum(1 for s in submissions if s.get("status") == "pending")
     approved_count = sum(1 for s in submissions if s.get("status") == "approved")
-    upi_id, upi_configured = get_owner_upi_id()
     return {
         "submissions": submissions,
         "codes": codes,
@@ -487,24 +655,51 @@ def list_submissions_and_codes() -> dict[str, Any]:
         },
         "owner_upi_id": upi_id,
         "upi_configured": upi_configured,
+        "storage_backend": "local",
     }
 
 
 def get_proof_file(submission_id: str) -> tuple[Path, str]:
     if not submission_id or not _SAFE_ID_RE.match(submission_id):
         raise FileNotFoundError("Invalid submission ID.")
+
     with _STORE_LOCK:
         submissions = _read_json_list_locked(SUBMISSIONS_FILE)
-        target = next((s for s in submissions if s.get("submission_id") == submission_id), None)
-    if target is None or not target.get("proof_stored_name"):
-        raise FileNotFoundError("No uploaded proof file found for this submission.")
+        target = next((s for s in submissions if str(s.get("submission_id")) == submission_id), None)
 
-    stored = str(target["proof_stored_name"])
-    proof_path = (PROOFS_DIR / stored).resolve()
-    if proof_path.parent != PROOFS_DIR.resolve() or not proof_path.is_file():
-        raise FileNotFoundError("Proof file is missing on disk.")
-    mime = target.get("proof_mime") or ALLOWED_PROOF_EXTS.get(proof_path.suffix.lower(), "application/octet-stream")
-    return proof_path, mime
+    if target is not None and target.get("proof_stored_name"):
+        stored = Path(str(target["proof_stored_name"])).name
+        proof_path = (PROOFS_DIR / stored).resolve()
+        if proof_path.parent == PROOFS_DIR.resolve() and proof_path.is_file():
+            mime = target.get("proof_mime") or ALLOWED_PROOF_EXTS.get(
+                proof_path.suffix.lower(), "application/octet-stream"
+            )
+            return proof_path, mime
+
+    # Fallback: fetch from Supabase private `student-proofs` bucket (e.g. after Render restart)
+    cloud = _get_cloud_storage()
+    if cloud is not None:
+        found = cloud.get_payment_request(submission_id)
+        if found is not None:
+            remote_sub, _ = found
+            proof_ref = remote_sub.get("proof_stored_name")
+            if proof_ref:
+                safe_name = Path(str(proof_ref)).name
+                cached_path = (PROOFS_DIR / safe_name).resolve()
+                if cached_path.parent != PROOFS_DIR.resolve():
+                    raise FileNotFoundError("Invalid proof path.")
+                if not cached_path.is_file():
+                    raw_bytes = cloud.download_student_proof(str(proof_ref))
+                    if not raw_bytes:
+                        raise FileNotFoundError("Proof file could not be downloaded from student-proofs bucket.")
+                    _ensure_dirs()
+                    cached_path.write_bytes(raw_bytes)
+                mime = remote_sub.get("proof_mime") or ALLOWED_PROOF_EXTS.get(
+                    cached_path.suffix.lower(), "application/octet-stream"
+                )
+                return cached_path, mime
+
+    raise FileNotFoundError("No uploaded proof file found for this submission.")
 
 
 def approve_submission(submission_id: str) -> dict[str, Any]:
@@ -512,11 +707,95 @@ def approve_submission(submission_id: str) -> dict[str, Any]:
     if not submission_id or not _SAFE_ID_RE.match(submission_id):
         raise ValueError("Invalid submission ID.")
 
+    cloud = _get_cloud_storage()
+    if cloud is not None:
+        found = cloud.get_payment_request(submission_id)
+        if found is not None:
+            target, raw_row = found
+            _enrich_submission_email_meta(target)
+            if target.get("status") == "approved" and target.get("access_code"):
+                existing_code = cloud.get_pro_code(target["access_code"])
+                return {
+                    "status": "approved",
+                    "already_approved": True,
+                    "submission": target,
+                    "access_code": target["access_code"],
+                    "code_record": existing_code,
+                }
+
+            remote_codes = cloud.list_pro_codes() or []
+            now = _utc_now()
+            now_iso = now.isoformat()
+            expires_iso = (now + timedelta(days=PRO_DURATION_DAYS)).isoformat()
+            with _STORE_LOCK:
+                local_codes = _read_json_list_locked(CODES_FILE)
+                code_str = _mint_unique_code_locked(remote_codes + local_codes)
+
+            code_rec: dict[str, Any] = {
+                "code": code_str,
+                "plan_type": target.get("plan_type", "standard"),
+                "email": target.get("email", ""),
+                "submission_id": target.get("submission_id") or submission_id,
+                "note": f"Approved UTR {target.get('utr', '')}".strip(),
+                "active": True,
+                "duration_days": PRO_DURATION_DAYS,
+                "created_at": now_iso,
+                "expires_at": expires_iso,
+                "redeemed_at": None,
+                "redeem_count": 0,
+            }
+
+            inserted_code = cloud.insert_pro_code(code_rec, payment_raw_row=raw_row)
+            updated_sub = cloud.update_payment_request(
+                submission_id,
+                {
+                    "status": "approved",
+                    "access_code": code_str,
+                    "reviewed_at": now_iso,
+                    "reject_reason": "",
+                },
+                raw_row=raw_row,
+            )
+
+            final_sub = updated_sub or target
+            final_sub["status"] = "approved"
+            final_sub["access_code"] = code_str
+            final_sub["reviewed_at"] = now_iso
+            final_sub["reject_reason"] = ""
+            final_code = inserted_code or code_rec
+
+            # Mirror locally & prime active code cache
+            with _STORE_LOCK:
+                submissions = _read_json_list_locked(SUBMISSIONS_FILE)
+                local_match = next(
+                    (s for s in submissions if str(s.get("submission_id")) == submission_id),
+                    None,
+                )
+                if local_match is not None:
+                    local_match["status"] = "approved"
+                    local_match["access_code"] = code_str
+                    local_match["reviewed_at"] = now_iso
+                    local_match["reject_reason"] = ""
+                    _write_json_locked(SUBMISSIONS_FILE, submissions)
+                codes = _read_json_list_locked(CODES_FILE)
+                if not any(c.get("code") == code_str for c in codes):
+                    codes.insert(0, final_code)
+                    _write_json_locked(CODES_FILE, codes)
+
+            _cache_active_code(cloud.supabase_url, code_str, _build_active_code_info(final_code, now))
+            return {
+                "status": "approved",
+                "already_approved": False,
+                "submission": final_sub,
+                "access_code": code_str,
+                "code_record": final_code,
+            }
+
     with _STORE_LOCK:
         submissions = _read_json_list_locked(SUBMISSIONS_FILE)
         codes = _read_json_list_locked(CODES_FILE)
 
-        target = next((s for s in submissions if s.get("submission_id") == submission_id), None)
+        target = next((s for s in submissions if str(s.get("submission_id")) == submission_id), None)
         if target is None:
             raise LookupError(f"Submission {submission_id!r} not found.")
 
@@ -558,14 +837,50 @@ def reject_submission(submission_id: str, reason: str = "") -> dict[str, Any]:
     if not submission_id or not _SAFE_ID_RE.match(submission_id):
         raise ValueError("Invalid submission ID.")
 
+    clean_reason = (reason or "").strip()
+    now_iso = _utc_now_iso()
+
+    cloud = _get_cloud_storage()
+    if cloud is not None:
+        found = cloud.get_payment_request(submission_id)
+        if found is not None:
+            target, raw_row = found
+            updated = cloud.update_payment_request(
+                submission_id,
+                {
+                    "status": "rejected",
+                    "reject_reason": clean_reason,
+                    "reviewed_at": now_iso,
+                },
+                raw_row=raw_row,
+            )
+            final_sub = updated or target
+            final_sub["status"] = "rejected"
+            final_sub["reject_reason"] = clean_reason
+            final_sub["reviewed_at"] = now_iso
+
+            with _STORE_LOCK:
+                submissions = _read_json_list_locked(SUBMISSIONS_FILE)
+                local_match = next(
+                    (s for s in submissions if str(s.get("submission_id")) == submission_id),
+                    None,
+                )
+                if local_match is not None:
+                    local_match["status"] = "rejected"
+                    local_match["reject_reason"] = clean_reason
+                    local_match["reviewed_at"] = now_iso
+                    _write_json_locked(SUBMISSIONS_FILE, submissions)
+
+            return {"status": "rejected", "submission": final_sub}
+
     with _STORE_LOCK:
         submissions = _read_json_list_locked(SUBMISSIONS_FILE)
-        target = next((s for s in submissions if s.get("submission_id") == submission_id), None)
+        target = next((s for s in submissions if str(s.get("submission_id")) == submission_id), None)
         if target is None:
             raise LookupError(f"Submission {submission_id!r} not found.")
         target["status"] = "rejected"
-        target["reject_reason"] = (reason or "").strip()
-        target["reviewed_at"] = _utc_now_iso()
+        target["reject_reason"] = clean_reason
+        target["reviewed_at"] = now_iso
         _write_json_locked(SUBMISSIONS_FILE, submissions)
 
     return {"status": "rejected", "submission": target}
@@ -573,6 +888,35 @@ def reject_submission(submission_id: str, reason: str = "") -> dict[str, Any]:
 
 def generate_owner_code(note: str = "Owner Pro Access", email: str = "", plan_type: str = "owner") -> dict[str, Any]:
     """Generate a standalone 90-day RFPRO-XXXX-XXXX code directly from /admin."""
+    cloud = _get_cloud_storage()
+    if cloud is not None:
+        remote_codes = cloud.list_pro_codes() or []
+        now = _utc_now()
+        with _STORE_LOCK:
+            local_codes = _read_json_list_locked(CODES_FILE)
+            code_str = _mint_unique_code_locked(remote_codes + local_codes)
+        rec: dict[str, Any] = {
+            "code": code_str,
+            "plan_type": plan_type,
+            "email": (email or "").strip(),
+            "submission_id": None,
+            "note": (note or "Owner generated").strip(),
+            "active": True,
+            "duration_days": PRO_DURATION_DAYS,
+            "created_at": now.isoformat(),
+            "expires_at": (now + timedelta(days=PRO_DURATION_DAYS)).isoformat(),
+            "redeemed_at": None,
+            "redeem_count": 0,
+        }
+        inserted = cloud.insert_pro_code(rec)
+        final_rec = inserted or rec
+        with _STORE_LOCK:
+            codes = _read_json_list_locked(CODES_FILE)
+            codes.insert(0, final_rec)
+            _write_json_locked(CODES_FILE, codes)
+        _cache_active_code(cloud.supabase_url, code_str, _build_active_code_info(final_rec, now))
+        return final_rec
+
     with _STORE_LOCK:
         codes = _read_json_list_locked(CODES_FILE)
         rec = _create_code_record_locked(
@@ -594,26 +938,29 @@ def is_code_active(code: str | None) -> dict[str, Any] | None:
     if not _CODE_RE.match(cleaned):
         return None
 
+    now = _utc_now()
+    cloud = _get_cloud_storage()
+    if cloud is not None:
+        hit, cached_info = _get_cached_active_code(cloud.supabase_url, cleaned)
+        if hit:
+            if cached_info is None:
+                return None
+            exp = _parse_iso(cached_info.get("expires_at"))
+            if exp is not None and exp > now:
+                return cached_info
+            # Expired since cached; fall through to re-check
+
+        reached, rec = cloud.lookup_pro_code(cleaned)
+        if reached:
+            info = _build_active_code_info(rec, now) if rec is not None else None
+            _cache_active_code(cloud.supabase_url, cleaned, info)
+            return info
+
     with _STORE_LOCK:
         codes = _read_json_list_locked(CODES_FILE)
         rec = next((c for c in codes if c.get("code") == cleaned), None)
 
-    if rec is None or not rec.get("active"):
-        return None
-
-    exp = _parse_iso(rec.get("expires_at"))
-    now = _utc_now()
-    if exp is None or exp <= now:
-        return None
-
-    days_left = max(1, int((exp - now).total_seconds() // 86400) + 1)
-    return {
-        "code": cleaned,
-        "plan_type": rec.get("plan_type", "standard"),
-        "email": rec.get("email", ""),
-        "expires_at": rec.get("expires_at"),
-        "days_remaining": days_left,
-    }
+    return _build_active_code_info(rec, now) if rec is not None else None
 
 
 def redeem_code(code: str) -> dict[str, Any]:
@@ -623,6 +970,35 @@ def redeem_code(code: str) -> dict[str, Any]:
         raise ValueError("Invalid code format. Expected RFPRO-XXXX-XXXX.")
 
     now = _utc_now()
+    cloud = _get_cloud_storage()
+    if cloud is not None:
+        reached, rec = cloud.lookup_pro_code(cleaned)
+        if reached:
+            if rec is None or not rec.get("active"):
+                _cache_active_code(cloud.supabase_url, cleaned, None)
+                raise ValueError("Access code not found or no longer active.")
+            exp = _parse_iso(rec.get("expires_at"))
+            if exp is None or exp <= now:
+                _cache_active_code(cloud.supabase_url, cleaned, None)
+                raise ValueError("This Pro Access Code has expired.")
+
+            redeemed_at = rec.get("redeemed_at") or now.isoformat()
+            redeem_count = int(rec.get("redeem_count", 0)) + 1
+            cloud.mark_pro_code_redeemed(cleaned, redeemed_at, redeem_count)
+
+            info = _build_active_code_info(rec, now)
+            _cache_active_code(cloud.supabase_url, cleaned, info)
+            days_left = info["days_remaining"] if info else max(1, int((exp - now).total_seconds() // 86400) + 1)
+            return {
+                "valid": True,
+                "active_tier": "pro",
+                "code": cleaned,
+                "plan_type": rec.get("plan_type", "standard"),
+                "expires_at": rec.get("expires_at"),
+                "days_remaining": days_left,
+                "message": f"Pro Plan unlocked! Valid for {days_left} days.",
+            }
+
     with _STORE_LOCK:
         codes = _read_json_list_locked(CODES_FILE)
         rec = next((c for c in codes if c.get("code") == cleaned), None)

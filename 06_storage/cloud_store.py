@@ -1,23 +1,37 @@
-"""Supabase Storage + Clean Local Fallback for RF & Telecom Concept Studio.
+"""Supabase Postgres REST + Storage + Clean Local Fallback for RF & Telecom Concept Studio.
 
-Reads ``SUPABASE_URL``, ``SUPABASE_KEY``, and ``SUPABASE_BUCKET`` (default
-``rf-studio-bundles``) from ``<project_root>/.env`` or environment variables. Uses the
-Supabase Storage REST API via ``httpx`` when configured, and falls back transparently to
-local disk storage under ``local_root`` whenever credentials are unset or network calls fail.
+Reads ``SUPABASE_URL``, ``SUPABASE_KEY``, ``SUPABASE_BUCKET`` (default ``rf-artifacts``),
+and ``SUPABASE_PROOFS_BUCKET`` (default ``student-proofs``) from ``<project_root>/.env``
+or environment variables. Uses ``httpx`` to talk directly to Supabase PostgREST
+(``/rest/v1/``) and Supabase Storage (``/storage/v1/``) for:
+- ``payment_requests`` & ``pro_codes`` tables + private ``student-proofs`` bucket
+- ``study_concepts`` table + public ``rf-artifacts`` bucket
+
+Falls back transparently to local disk storage under ``local_root`` whenever
+``SUPABASE_URL`` or ``SUPABASE_KEY`` is unset or network calls fail.
 """
 
 from __future__ import annotations
 
 import json
+import logging
 import os
 import re
 import shutil
+import threading
+import time
+import urllib.parse
+import uuid
+from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any
 
 PROJECT_ROOT = Path(__file__).resolve().parent.parent
 ENV_PATH = PROJECT_ROOT / ".env"
-DEFAULT_BUCKET = "rf-studio-bundles"
+DEFAULT_BUCKET = "rf-artifacts"
+DEFAULT_PROOFS_BUCKET = "student-proofs"
+
+logger = logging.getLogger(__name__)
 
 _PLACEHOLDER_VALUES = frozenset(
     {
@@ -26,6 +40,8 @@ _PLACEHOLDER_VALUES = frozenset(
         "your_supabase_key_here",
         "your-supabase-url",
         "your-supabase-key",
+        "your_supabase_anon_or_service_key",
+        "your_service_role_key",
         "changeme",
         "replace_me",
         "none",
@@ -34,6 +50,46 @@ _PLACEHOLDER_VALUES = frozenset(
 )
 
 _SAFE_SEGMENT_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]*$")
+_UUID_RE = re.compile(
+    r"^[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12}$"
+)
+_MISSING_COL_RE = re.compile(
+    r"Could not find the '([^']+)' column|column \"([^\"]+)\" of relation",
+    re.IGNORECASE,
+)
+
+_MIME_BY_EXT: dict[str, str] = {
+    ".jpg": "image/jpeg",
+    ".jpeg": "image/jpeg",
+    ".png": "image/png",
+    ".pdf": "application/pdf",
+    ".docx": "application/vnd.openxmlformats-officedocument.wordprocessingml.document",
+    ".gif": "image/gif",
+    ".mp4": "video/mp4",
+    ".csv": "text/csv; charset=utf-8",
+    ".md": "text/markdown; charset=utf-8",
+    ".html": "text/html; charset=utf-8",
+    ".json": "application/json",
+}
+
+_SCHEMA_TTL_SEC = 300.0
+_CACHE_LOCK = threading.Lock()
+_SCHEMA_CACHE: dict[str, tuple[float, dict[str, dict[str, dict[str, Any]]]]] = {}
+_MISSING_COLS_CACHE: dict[tuple[str, str], set[str]] = {}
+
+_FORMAT_URL_COLUMNS: dict[str, tuple[str, ...]] = {
+    "pdf": ("pdf_url",),
+    "docx": ("docx_url",),
+    "gif": ("gif_url",),
+    "video": ("video_url", "mp4_url"),
+    "csv": ("csv_url", "anki_url"),
+    "md": ("md_url",),
+    "motion": ("motion_url", "html_url"),
+}
+
+
+def _utc_now_iso() -> str:
+    return datetime.now(timezone.utc).isoformat()
 
 
 def _load_env_file() -> None:
@@ -76,8 +132,132 @@ def _validate_segment(value: str, label: str) -> str:
     return cleaned
 
 
+def _normalize_object_path(path_or_url: str, bucket: str) -> str:
+    """Extract a safe relative object path inside ``bucket`` from a path or Supabase URL."""
+    raw = (path_or_url or "").strip()
+    if not raw:
+        raise ValueError("Object path cannot be empty.")
+
+    if raw.startswith(("http://", "https://")):
+        parsed = urllib.parse.urlparse(raw)
+        raw = urllib.parse.unquote(parsed.path or "")
+
+    # Remove query string if present on relative path
+    if "?" in raw:
+        raw = raw.split("?", 1)[0]
+
+    raw = raw.lstrip("/")
+    prefixes = (
+        f"storage/v1/object/public/{bucket}/",
+        f"storage/v1/object/authenticated/{bucket}/",
+        f"storage/v1/object/sign/{bucket}/",
+        f"storage/v1/object/{bucket}/",
+        f"object/public/{bucket}/",
+        f"object/authenticated/{bucket}/",
+        f"object/sign/{bucket}/",
+        f"object/{bucket}/",
+        f"{bucket}/",
+    )
+    for prefix in prefixes:
+        if raw.startswith(prefix):
+            raw = raw[len(prefix) :]
+            break
+
+    raw = raw.strip("/")
+    if not raw or "\\" in raw:
+        raise ValueError(f"Invalid object path: {path_or_url!r}")
+
+    parts = raw.split("/")
+    safe_parts = [_validate_segment(part, "object path segment") for part in parts]
+    return "/".join(safe_parts)
+
+
+def _extract_missing_column(resp_text: str) -> str | None:
+    if not resp_text:
+        return None
+    match = _MISSING_COL_RE.search(resp_text)
+    if not match:
+        return None
+    return match.group(1) or match.group(2)
+
+
+def _coerce_value_for_prop(val: Any, prop: dict[str, Any] | None) -> tuple[bool, Any]:
+    """Coerce ``val`` to match a PostgREST OpenAPI property schema when known."""
+    if val is None:
+        return True, None
+    if not prop:
+        return True, val
+
+    ptype = str(prop.get("type") or "").lower()
+    pfmt = str(prop.get("format") or "").lower()
+
+    if isinstance(val, (dict, list)):
+        if ptype == "string" and pfmt in ("", "text", "character varying", "varchar"):
+            return True, json.dumps(val, ensure_ascii=False)
+        return True, val
+
+    if pfmt == "uuid":
+        text_val = str(val).strip()
+        if _UUID_RE.match(text_val):
+            return True, text_val
+        return False, None
+
+    if ptype == "integer" or pfmt in ("bigint", "integer", "smallint", "int4", "int8"):
+        if isinstance(val, bool):
+            return False, None
+        try:
+            return True, int(val)
+        except (TypeError, ValueError):
+            return False, None
+
+    if ptype == "number" or pfmt in ("numeric", "double precision", "real"):
+        if isinstance(val, bool):
+            return False, None
+        try:
+            return True, float(val)
+        except (TypeError, ValueError):
+            return False, None
+
+    if ptype == "boolean" or pfmt == "boolean":
+        if isinstance(val, bool):
+            return True, val
+        if isinstance(val, str):
+            return True, val.strip().lower() in ("true", "1", "yes")
+        return True, bool(val)
+
+    return True, val
+
+
+def _parse_maybe_json(value: Any, expected_type: type) -> Any:
+    if isinstance(value, expected_type):
+        return value
+    if isinstance(value, str) and value.strip():
+        try:
+            parsed = json.loads(value)
+            if isinstance(parsed, expected_type):
+                return parsed
+        except Exception:
+            pass
+    return expected_type()
+
+
+def _infer_mime_from_path(path_str: str | None) -> str | None:
+    if not path_str:
+        return None
+    clean = path_str.split("?", 1)[0]
+    ext = Path(clean).suffix.lower()
+    return _MIME_BY_EXT.get(ext)
+
+
+def clear_schema_cache() -> None:
+    """Clear cached OpenAPI schemas and missing-column hints (useful in tests)."""
+    with _CACHE_LOCK:
+        _SCHEMA_CACHE.clear()
+        _MISSING_COLS_CACHE.clear()
+
+
 class StudioStorage:
-    """Hybrid Supabase Storage + local filesystem bundle store."""
+    """Hybrid Supabase Postgres + Storage + local filesystem store."""
 
     def __init__(self, local_root: Path | str) -> None:
         self.local_root = Path(local_root).resolve()
@@ -87,11 +267,14 @@ class StudioStorage:
         raw_url = _clean_env("SUPABASE_URL").rstrip("/")
         raw_key = _clean_env("SUPABASE_KEY")
         raw_bucket = _clean_env("SUPABASE_BUCKET") or DEFAULT_BUCKET
+        raw_proofs_bucket = _clean_env("SUPABASE_PROOFS_BUCKET") or DEFAULT_PROOFS_BUCKET
 
         self.supabase_url = raw_url if raw_url.startswith(("http://", "https://")) else ""
         self.supabase_key = raw_key
         self.bucket = raw_bucket
+        self.proofs_bucket = raw_proofs_bucket
         self.configured = bool(self.supabase_url and self.supabase_key)
+        self.last_rest_error: str | None = None
 
     def get_status(self) -> dict[str, Any]:
         """Return active storage backend configuration status."""
@@ -99,8 +282,13 @@ class StudioStorage:
             "backend": "supabase" if self.configured else "local",
             "configured": self.configured,
             "bucket": self.bucket,
+            "proofs_bucket": self.proofs_bucket,
             "local_root": str(self.local_root),
         }
+
+    # ------------------------------------------------------------------
+    # Local Path & Auth Header Helpers
+    # ------------------------------------------------------------------
 
     def _bundle_dir(self, slug: str, *, create: bool = True) -> Path:
         safe_slug = _validate_segment(slug, "slug")
@@ -119,14 +307,69 @@ class StudioStorage:
             raise ValueError(f"Invalid filename path traversal: {filename!r}")
         return target
 
-    def _auth_headers(self, content_type: str | None = None) -> dict[str, str]:
+    def _auth_headers(
+        self,
+        content_type: str | None = None,
+        *,
+        accept: str | None = None,
+        prefer: str | None = None,
+    ) -> dict[str, str]:
         headers = {
             "Authorization": f"Bearer {self.supabase_key}",
             "apikey": self.supabase_key,
         }
         if content_type:
             headers["Content-Type"] = content_type
+        if accept:
+            headers["Accept"] = accept
+        if prefer:
+            headers["Prefer"] = prefer
         return headers
+
+    def _normalize_signed_url(self, raw_signed: str) -> str:
+        cleaned = (raw_signed or "").strip()
+        if cleaned.startswith(("http://", "https://")):
+            return cleaned
+        if cleaned.startswith("/storage/v1/"):
+            return f"{self.supabase_url}{cleaned}"
+        if cleaned.startswith("/"):
+            return f"{self.supabase_url}/storage/v1{cleaned}"
+        return f"{self.supabase_url}/storage/v1/{cleaned}"
+
+    # ------------------------------------------------------------------
+    # Supabase Storage REST Operations (rf-artifacts & student-proofs)
+    # ------------------------------------------------------------------
+
+    def _upload_bytes_to_bucket(
+        self,
+        bucket: str,
+        object_path: str,
+        payload: bytes,
+        content_type: str,
+    ) -> bool:
+        if not self.configured:
+            return False
+        try:
+            import httpx
+
+            clean_path = _normalize_object_path(object_path, bucket)
+            upload_url = f"{self.supabase_url}/storage/v1/object/{bucket}/{clean_path}"
+            headers = self._auth_headers(content_type or "application/octet-stream")
+            headers["x-upsert"] = "true"
+            with httpx.Client(timeout=30.0) as client:
+                resp = client.post(upload_url, headers=headers, content=payload)
+                if 200 <= resp.status_code < 300:
+                    return True
+                logger.warning(
+                    "Supabase Storage upload failed (%s) for %s/%s: %s",
+                    resp.status_code,
+                    bucket,
+                    clean_path,
+                    resp.text[:300],
+                )
+        except Exception as exc:
+            logger.warning("Supabase Storage upload error for %s/%s: %s", bucket, object_path, exc)
+        return False
 
     def _upload_bytes_remote(
         self,
@@ -136,39 +379,146 @@ class StudioStorage:
     ) -> str | None:
         if not self.configured:
             return None
-        try:
-            import httpx
-
-            upload_url = f"{self.supabase_url}/storage/v1/object/{self.bucket}/{object_path}"
-            headers = self._auth_headers(content_type)
-            headers["x-upsert"] = "true"
-            with httpx.Client(timeout=20.0) as client:
-                resp = client.post(upload_url, headers=headers, content=payload)
-                if 200 <= resp.status_code < 300:
-                    return f"{self.supabase_url}/storage/v1/object/public/{self.bucket}/{object_path}"
-        except Exception:
-            return None
+        clean_path = _normalize_object_path(object_path, self.bucket)
+        ok = self._upload_bytes_to_bucket(self.bucket, clean_path, payload, content_type)
+        if ok:
+            return f"{self.supabase_url}/storage/v1/object/public/{self.bucket}/{clean_path}"
         return None
 
-    def _download_bytes_remote(self, object_path: str) -> bytes | None:
+    def _download_bytes_from_bucket(
+        self,
+        bucket: str,
+        object_path: str,
+        *,
+        try_public: bool = False,
+    ) -> bytes | None:
         if not self.configured:
             return None
         try:
             import httpx
 
-            endpoints = (
-                f"{self.supabase_url}/storage/v1/object/authenticated/{self.bucket}/{object_path}",
-                f"{self.supabase_url}/storage/v1/object/{self.bucket}/{object_path}",
-            )
+            clean_path = _normalize_object_path(object_path, bucket)
+            endpoints: list[str] = []
+            if try_public:
+                endpoints.append(f"{self.supabase_url}/storage/v1/object/public/{bucket}/{clean_path}")
+            endpoints.append(f"{self.supabase_url}/storage/v1/object/authenticated/{bucket}/{clean_path}")
+            endpoints.append(f"{self.supabase_url}/storage/v1/object/{bucket}/{clean_path}")
+
             headers = self._auth_headers()
-            with httpx.Client(timeout=20.0) as client:
+            with httpx.Client(timeout=25.0) as client:
                 for url in endpoints:
                     resp = client.get(url, headers=headers)
                     if resp.status_code == 200:
                         return resp.content
-        except Exception:
-            return None
+        except Exception as exc:
+            logger.warning("Supabase Storage download error for %s/%s: %s", bucket, object_path, exc)
         return None
+
+    def _download_bytes_remote(self, object_path: str) -> bytes | None:
+        return self._download_bytes_from_bucket(self.bucket, object_path, try_public=True)
+
+    def upload_student_proof(
+        self,
+        object_path: str,
+        payload: bytes,
+        content_type: str = "application/octet-stream",
+    ) -> dict[str, Any]:
+        """Upload a student ID / fee receipt to the private ``student-proofs`` bucket."""
+        clean_path = _normalize_object_path(object_path, self.proofs_bucket)
+        uploaded = self._upload_bytes_to_bucket(
+            self.proofs_bucket,
+            clean_path,
+            payload,
+            content_type or "application/octet-stream",
+        )
+        return {
+            "uploaded": uploaded,
+            "bucket": self.proofs_bucket,
+            "object_path": clean_path,
+        }
+
+    def create_proof_signed_url(self, proof_ref: str, expires_in: int = 3600) -> str | None:
+        """Generate a signed preview URL for an object in private ``student-proofs``."""
+        if not self.configured or not proof_ref:
+            return None
+        try:
+            import httpx
+
+            clean_path = _normalize_object_path(proof_ref, self.proofs_bucket)
+            sign_url = f"{self.supabase_url}/storage/v1/object/sign/{self.proofs_bucket}/{clean_path}"
+            headers = self._auth_headers("application/json", accept="application/json")
+            with httpx.Client(timeout=15.0) as client:
+                resp = client.post(sign_url, headers=headers, json={"expiresIn": int(expires_in)})
+                if 200 <= resp.status_code < 300:
+                    data = resp.json()
+                    if isinstance(data, dict):
+                        raw_signed = data.get("signedURL") or data.get("signedUrl") or ""
+                        if raw_signed:
+                            return self._normalize_signed_url(str(raw_signed))
+                logger.warning(
+                    "Supabase Storage sign failed (%s) for %s/%s: %s",
+                    resp.status_code,
+                    self.proofs_bucket,
+                    clean_path,
+                    resp.text[:300],
+                )
+        except Exception as exc:
+            logger.warning("Supabase Storage sign error for %s: %s", proof_ref, exc)
+        return None
+
+    def download_student_proof(self, proof_ref: str) -> bytes | None:
+        """Download raw proof bytes from private ``student-proofs`` bucket."""
+        if not self.configured or not proof_ref:
+            return None
+        data = self._download_bytes_from_bucket(self.proofs_bucket, proof_ref, try_public=False)
+        if data is not None:
+            return data
+
+        signed_url = self.create_proof_signed_url(proof_ref, expires_in=120)
+        if signed_url:
+            try:
+                import httpx
+
+                with httpx.Client(timeout=20.0) as client:
+                    resp = client.get(signed_url)
+                    if resp.status_code == 200:
+                        return resp.content
+            except Exception as exc:
+                logger.warning("Signed proof download error for %s: %s", proof_ref, exc)
+        return None
+
+    def download_artifact_bytes(
+        self,
+        slug: str,
+        filename: str,
+        public_url: str | None = None,
+    ) -> bytes | None:
+        """Download an exported artifact via stored public URL or ``rf-artifacts`` bucket."""
+        if public_url and public_url.startswith(("http://", "https://")):
+            try:
+                import httpx
+
+                headers = (
+                    self._auth_headers()
+                    if self.configured and public_url.startswith(self.supabase_url)
+                    else {}
+                )
+                with httpx.Client(timeout=25.0, follow_redirects=True) as client:
+                    resp = client.get(public_url, headers=headers)
+                    if resp.status_code == 200 and resp.content:
+                        return resp.content
+            except Exception as exc:
+                logger.warning("Artifact public URL download error (%s): %s", public_url, exc)
+
+        if not self.configured:
+            return None
+        safe_slug = _validate_segment(slug, "slug")
+        safe_name = _validate_segment(filename, "filename")
+        return self._download_bytes_from_bucket(
+            self.bucket,
+            f"{safe_slug}/{safe_name}",
+            try_public=True,
+        )
 
     def save_json(self, slug: str, filename: str, data: Any) -> Path:
         """Persist JSON locally and best-effort sync to Supabase Storage if configured."""
@@ -236,6 +586,7 @@ class StudioStorage:
         return {
             "local_path": str(dest),
             "remote_url": remote_url,
+            "public_url": remote_url,
             "synced": synced,
         }
 
@@ -272,5 +623,834 @@ class StudioStorage:
 
         return sorted(slugs)
 
+    # ------------------------------------------------------------------
+    # Supabase PostgREST (/rest/v1/) Adaptive Client
+    # ------------------------------------------------------------------
 
-__all__ = ["DEFAULT_BUCKET", "StudioStorage"]
+    def _introspect_table_columns(self, table: str) -> dict[str, dict[str, Any]] | None:
+        """Read exposed column definitions for ``table`` from PostgREST OpenAPI spec."""
+        if not self.configured:
+            return None
+
+        now = time.monotonic()
+        with _CACHE_LOCK:
+            cached = _SCHEMA_CACHE.get(self.supabase_url)
+            if cached is not None and cached[0] > now:
+                return cached[1].get(table)
+
+        tables_map: dict[str, dict[str, dict[str, Any]]] = {}
+        try:
+            import httpx
+
+            root_url = f"{self.supabase_url}/rest/v1/"
+            headers = self._auth_headers(accept="application/openapi+json")
+            with httpx.Client(timeout=12.0) as client:
+                resp = client.get(root_url, headers=headers)
+                if 200 <= resp.status_code < 300:
+                    spec = resp.json()
+                    if isinstance(spec, dict):
+                        defs = spec.get("definitions") or {}
+                        if isinstance(defs, dict):
+                            for tbl_name, tbl_def in defs.items():
+                                if isinstance(tbl_def, dict):
+                                    props = tbl_def.get("properties")
+                                    if isinstance(props, dict):
+                                        tables_map[str(tbl_name)] = props
+        except Exception as exc:
+            logger.debug("PostgREST OpenAPI introspection skipped: %s", exc)
+
+        with _CACHE_LOCK:
+            _SCHEMA_CACHE[self.supabase_url] = (now + _SCHEMA_TTL_SEC, tables_map)
+        return tables_map.get(table)
+
+    def _get_missing_cols(self, table: str) -> set[str]:
+        with _CACHE_LOCK:
+            return set(_MISSING_COLS_CACHE.get((self.supabase_url, table), set()))
+
+    def _record_missing_col(self, table: str, col_name: str) -> None:
+        with _CACHE_LOCK:
+            bucket = _MISSING_COLS_CACHE.setdefault((self.supabase_url, table), set())
+            bucket.add(col_name)
+
+    def _resolve_column_name(
+        self,
+        table: str,
+        candidates: tuple[str, ...],
+        *,
+        cols: dict[str, dict[str, Any]] | None = None,
+    ) -> str | None:
+        missing = self._get_missing_cols(table)
+        if cols is not None:
+            for cand in candidates:
+                if cand in cols and cand not in missing:
+                    return cand
+            return None
+        for cand in candidates:
+            if cand not in missing:
+                return cand
+        return None
+
+    def _build_row_for_table(
+        self,
+        table: str,
+        field_specs: list[tuple[tuple[str, ...], Any]],
+        *,
+        skip_none: bool = True,
+    ) -> dict[str, Any]:
+        cols = self._introspect_table_columns(table)
+        missing = self._get_missing_cols(table)
+        payload: dict[str, Any] = {}
+
+        for candidates, value in field_specs:
+            if skip_none and value is None:
+                continue
+            chosen: str | None = None
+            prop: dict[str, Any] | None = None
+            if cols is not None:
+                for cand in candidates:
+                    if cand in cols and cand not in missing:
+                        chosen = cand
+                        prop = cols[cand]
+                        break
+            else:
+                for cand in candidates:
+                    if cand not in missing:
+                        chosen = cand
+                        break
+
+            if not chosen:
+                continue
+            ok, coerced = _coerce_value_for_prop(value, prop)
+            if ok:
+                payload[chosen] = coerced
+
+        return payload
+
+    def _rest_select(
+        self,
+        table: str,
+        params: dict[str, str] | None = None,
+    ) -> list[dict[str, Any]] | None:
+        if not self.configured:
+            return None
+        self.last_rest_error = None
+        try:
+            import httpx
+
+            url = f"{self.supabase_url}/rest/v1/{table}"
+            headers = self._auth_headers(accept="application/json")
+            with httpx.Client(timeout=20.0) as client:
+                resp = client.get(url, headers=headers, params=params or {})
+                if 200 <= resp.status_code < 300:
+                    data = resp.json()
+                    return data if isinstance(data, list) else []
+                self.last_rest_error = f"HTTP {resp.status_code}: {resp.text[:300]}"
+                logger.warning("PostgREST SELECT %s failed: %s", table, self.last_rest_error)
+        except Exception as exc:
+            self.last_rest_error = str(exc)
+            logger.warning("PostgREST SELECT %s error: %s", table, exc)
+        return None
+
+    def _rest_insert(
+        self,
+        table: str,
+        field_specs: list[tuple[tuple[str, ...], Any]],
+        *,
+        skip_none: bool = True,
+    ) -> dict[str, Any] | None:
+        if not self.configured:
+            return None
+        self.last_rest_error = None
+        try:
+            import httpx
+
+            url = f"{self.supabase_url}/rest/v1/{table}"
+            headers = self._auth_headers(
+                "application/json",
+                accept="application/json",
+                prefer="return=representation",
+            )
+            with httpx.Client(timeout=20.0) as client:
+                for _ in range(12):
+                    payload = self._build_row_for_table(table, field_specs, skip_none=skip_none)
+                    if not payload:
+                        return None
+                    resp = client.post(url, headers=headers, json=payload)
+                    if 200 <= resp.status_code < 300:
+                        data = resp.json()
+                        if isinstance(data, list) and data:
+                            return data[0]
+                        if isinstance(data, dict):
+                            return data
+                        return payload
+                    missing_col = _extract_missing_column(resp.text)
+                    if resp.status_code == 400 and missing_col:
+                        self._record_missing_col(table, missing_col)
+                        continue
+                    self.last_rest_error = f"HTTP {resp.status_code}: {resp.text[:300]}"
+                    logger.warning("PostgREST INSERT %s failed: %s", table, self.last_rest_error)
+                    return None
+        except Exception as exc:
+            self.last_rest_error = str(exc)
+            logger.warning("PostgREST INSERT %s error: %s", table, exc)
+        return None
+
+    def _rest_update(
+        self,
+        table: str,
+        match_params: dict[str, str],
+        field_specs: list[tuple[tuple[str, ...], Any]],
+        *,
+        skip_none: bool = True,
+    ) -> list[dict[str, Any]] | None:
+        if not self.configured:
+            return None
+        self.last_rest_error = None
+        try:
+            import httpx
+
+            url = f"{self.supabase_url}/rest/v1/{table}"
+            headers = self._auth_headers(
+                "application/json",
+                accept="application/json",
+                prefer="return=representation",
+            )
+            with httpx.Client(timeout=20.0) as client:
+                for _ in range(12):
+                    payload = self._build_row_for_table(table, field_specs, skip_none=skip_none)
+                    if not payload:
+                        return []
+                    resp = client.patch(url, headers=headers, params=match_params, json=payload)
+                    if 200 <= resp.status_code < 300:
+                        data = resp.json()
+                        if isinstance(data, list):
+                            return data
+                        if isinstance(data, dict):
+                            return [data]
+                        return [payload]
+                    missing_col = _extract_missing_column(resp.text)
+                    if resp.status_code == 400 and missing_col:
+                        self._record_missing_col(table, missing_col)
+                        continue
+                    self.last_rest_error = f"HTTP {resp.status_code}: {resp.text[:300]}"
+                    logger.warning("PostgREST UPDATE %s failed: %s", table, self.last_rest_error)
+                    return None
+        except Exception as exc:
+            self.last_rest_error = str(exc)
+            logger.warning("PostgREST UPDATE %s error: %s", table, exc)
+        return None
+
+    # ------------------------------------------------------------------
+    # Table 1: payment_requests
+    # ------------------------------------------------------------------
+
+    def _normalize_payment_row(self, row: dict[str, Any]) -> dict[str, Any]:
+        raw_id = row.get("id")
+        sub_id = str(row.get("submission_id") or row.get("request_id") or raw_id or "")
+        raw_plan = str(row.get("plan_type") or row.get("plan") or row.get("tier") or "standard").strip().lower()
+        plan_type = "student" if raw_plan in ("student", "college", "college_student", "49") else "standard"
+        default_amount = 49 if plan_type == "student" else 299
+        raw_amount = row.get("amount_inr")
+        if raw_amount is None:
+            raw_amount = row.get("amount")
+        if raw_amount is None:
+            raw_amount = row.get("price_inr")
+        try:
+            amount_inr = int(raw_amount) if raw_amount is not None else default_amount
+        except (TypeError, ValueError):
+            amount_inr = default_amount
+
+        email_str = str(row.get("email") or row.get("user_email") or row.get("student_email") or "").strip()
+        utr_str = str(
+            row.get("utr")
+            or row.get("utr_number")
+            or row.get("utr_id")
+            or row.get("transaction_id")
+            or row.get("upi_ref")
+            or ""
+        ).strip()
+
+        proof_raw = (
+            row.get("proof_path")
+            or row.get("proof_stored_name")
+            or row.get("proof_url")
+            or row.get("student_proof_path")
+            or row.get("student_proof_url")
+            or row.get("proof_file")
+            or row.get("receipt_path")
+            or row.get("receipt_url")
+        )
+        proof_stored_name: str | None = None
+        if proof_raw:
+            try:
+                proof_stored_name = _normalize_object_path(str(proof_raw), self.proofs_bucket)
+            except ValueError:
+                proof_stored_name = str(proof_raw).strip()
+
+        proof_orig = (
+            row.get("proof_original_name")
+            or row.get("proof_filename")
+            or row.get("original_filename")
+            or (Path(proof_stored_name).name if proof_stored_name else None)
+        )
+        proof_mime = (
+            row.get("proof_mime")
+            or row.get("proof_content_type")
+            or row.get("mime_type")
+            or row.get("content_type")
+            or _infer_mime_from_path(proof_stored_name)
+        )
+        raw_size = row.get("proof_size_bytes")
+        if raw_size is None:
+            raw_size = row.get("file_size")
+        try:
+            proof_size = int(raw_size) if raw_size is not None else 0
+        except (TypeError, ValueError):
+            proof_size = 0
+
+        access_code = (
+            row.get("access_code")
+            or row.get("pro_code")
+            or row.get("generated_code")
+            or row.get("code")
+            or None
+        )
+        reject_reason = str(
+            row.get("reject_reason")
+            or row.get("reason")
+            or row.get("admin_note")
+            or ""
+        ).strip()
+
+        is_college = row.get("is_college_email")
+        if is_college is None:
+            is_college = row.get("college_email")
+        if is_college is None:
+            is_college = row.get("is_student_email")
+
+        return {
+            "id": raw_id,
+            "submission_id": sub_id,
+            "status": str(row.get("status") or "pending").strip().lower(),
+            "plan_type": plan_type,
+            "amount_inr": amount_inr,
+            "email": email_str,
+            "email_domain": str(row.get("email_domain") or row.get("domain") or "").strip(),
+            "is_college_email": bool(is_college) if is_college is not None else None,
+            "email_note": str(row.get("email_note") or row.get("verification_note") or "").strip(),
+            "utr": utr_str,
+            "proof_stored_name": proof_stored_name,
+            "proof_original_name": proof_orig,
+            "proof_mime": proof_mime,
+            "proof_size_bytes": proof_size,
+            "proof_signed_url": None,
+            "access_code": str(access_code).strip().upper() if access_code else None,
+            "reject_reason": reject_reason,
+            "created_at": str(row.get("created_at") or row.get("submitted_at") or ""),
+            "reviewed_at": row.get("reviewed_at") or row.get("approved_at") or row.get("updated_at"),
+        }
+
+    def insert_payment_request(self, record: dict[str, Any]) -> dict[str, Any] | None:
+        """Insert a payment verification row into ``payment_requests``."""
+        if not self.configured:
+            return None
+
+        cols = self._introspect_table_columns("payment_requests")
+        field_specs: list[tuple[tuple[str, ...], Any]] = [
+            (("submission_id", "request_id"), record.get("submission_id")),
+            (("email", "user_email", "student_email"), record.get("email")),
+            (("plan_type", "plan", "tier"), record.get("plan_type")),
+            (("amount_inr", "amount", "price_inr"), record.get("amount_inr")),
+            (("utr", "utr_number", "utr_id", "transaction_id", "upi_ref"), record.get("utr")),
+            (("status",), record.get("status", "pending")),
+            (
+                (
+                    "proof_path",
+                    "proof_stored_name",
+                    "proof_url",
+                    "student_proof_path",
+                    "student_proof_url",
+                    "proof_file",
+                    "receipt_path",
+                    "receipt_url",
+                ),
+                record.get("proof_stored_name"),
+            ),
+            (("proof_original_name", "proof_filename", "original_filename"), record.get("proof_original_name")),
+            (("proof_mime", "proof_content_type", "mime_type", "content_type"), record.get("proof_mime")),
+            (("proof_size_bytes", "file_size"), record.get("proof_size_bytes")),
+            (("is_college_email", "college_email", "is_student_email"), record.get("is_college_email")),
+            (("email_domain", "domain"), record.get("email_domain")),
+            (("email_note", "verification_note"), record.get("email_note")),
+            (("created_at", "submitted_at"), record.get("created_at") or _utc_now_iso()),
+        ]
+
+        # Only populate primary key `id` explicitly if schema shows no default and no `submission_id` column.
+        if cols is not None and "id" in cols and "submission_id" not in cols and "request_id" not in cols:
+            id_prop = cols["id"]
+            if "default" not in id_prop:
+                id_fmt = str(id_prop.get("format") or "").lower()
+                if id_fmt == "uuid":
+                    field_specs.insert(0, (("id",), str(uuid.uuid4())))
+                elif id_fmt in ("text", "character varying", "varchar", ""):
+                    field_specs.insert(0, (("id",), record.get("submission_id")))
+
+        inserted = self._rest_insert("payment_requests", field_specs, skip_none=True)
+        if inserted is None:
+            return None
+        return self._normalize_payment_row(inserted)
+
+    def list_payment_requests(self, limit: int = 200) -> list[dict[str, Any]] | None:
+        """Load payment submissions from ``payment_requests``, sorted newest-first."""
+        if not self.configured:
+            return None
+        rows = self._rest_select("payment_requests", params={"limit": str(limit)})
+        if rows is None:
+            return None
+        normalized = [self._normalize_payment_row(r) for r in rows]
+        normalized.sort(key=lambda item: item.get("created_at") or "", reverse=True)
+        return normalized
+
+    def get_payment_request(self, submission_id: str) -> tuple[dict[str, Any], dict[str, Any]] | None:
+        """Fetch a single row from ``payment_requests`` by ``submission_id`` or ``id``."""
+        if not self.configured or not submission_id:
+            return None
+        cols = self._introspect_table_columns("payment_requests")
+
+        # Try explicit submission_id / request_id columns first when present
+        for col in ("submission_id", "request_id"):
+            if cols is None or col in cols:
+                rows = self._rest_select("payment_requests", params={col: f"eq.{submission_id}", "limit": "1"})
+                if rows:
+                    return self._normalize_payment_row(rows[0]), rows[0]
+
+        # Next try matching `id` only if value is compatible with the `id` column type
+        if cols is None or "id" in cols:
+            id_prop = cols.get("id") if cols else None
+            ok, coerced = _coerce_value_for_prop(submission_id, id_prop)
+            if ok and coerced is not None:
+                rows = self._rest_select("payment_requests", params={"id": f"eq.{coerced}", "limit": "1"})
+                if rows:
+                    return self._normalize_payment_row(rows[0]), rows[0]
+
+        return None
+
+    def update_payment_request(
+        self,
+        submission_id: str,
+        updates: dict[str, Any],
+        raw_row: dict[str, Any] | None = None,
+    ) -> dict[str, Any] | None:
+        """Update status / access_code / reject_reason on ``payment_requests``."""
+        if not self.configured or not submission_id:
+            return None
+
+        match_params: dict[str, str] = {}
+        if raw_row is not None and raw_row.get("id") is not None:
+            match_params = {"id": f"eq.{raw_row['id']}"}
+        elif raw_row is not None and raw_row.get("submission_id"):
+            match_params = {"submission_id": f"eq.{raw_row['submission_id']}"}
+        else:
+            cols = self._introspect_table_columns("payment_requests")
+            if cols is not None and "submission_id" in cols:
+                match_params = {"submission_id": f"eq.{submission_id}"}
+            else:
+                match_params = {"id": f"eq.{submission_id}"}
+
+        field_specs: list[tuple[tuple[str, ...], Any]] = []
+        if "status" in updates:
+            field_specs.append((("status",), updates["status"]))
+        if "access_code" in updates:
+            field_specs.append((("access_code", "pro_code", "generated_code", "code"), updates["access_code"]))
+        if "reject_reason" in updates:
+            field_specs.append((("reject_reason", "reason", "admin_note", "notes"), updates["reject_reason"]))
+        if "reviewed_at" in updates:
+            field_specs.append((("reviewed_at", "approved_at", "updated_at"), updates["reviewed_at"]))
+
+        updated = self._rest_update("payment_requests", match_params, field_specs, skip_none=True)
+        if updated:
+            return self._normalize_payment_row(updated[0])
+        return None
+
+    # ------------------------------------------------------------------
+    # Table 2: pro_codes
+    # ------------------------------------------------------------------
+
+    def _normalize_pro_code_row(self, row: dict[str, Any]) -> dict[str, Any]:
+        code_val = str(row.get("code") or row.get("pro_code") or row.get("access_code") or "").strip().upper()
+        if "active" in row and row["active"] is not None:
+            is_active = bool(row["active"])
+        elif "is_active" in row and row["is_active"] is not None:
+            is_active = bool(row["is_active"])
+        elif row.get("status"):
+            is_active = str(row["status"]).strip().lower() in ("active", "valid", "unused", "redeemed", "approved")
+        else:
+            is_active = True
+
+        raw_redeem_count = row.get("redeem_count")
+        if raw_redeem_count is None:
+            raw_redeem_count = row.get("uses_count")
+        if raw_redeem_count is None:
+            raw_redeem_count = row.get("redemptions")
+        try:
+            redeem_count = int(raw_redeem_count) if raw_redeem_count is not None else (1 if row.get("redeemed_at") else 0)
+        except (TypeError, ValueError):
+            redeem_count = 0
+
+        raw_days = row.get("duration_days")
+        if raw_days is None:
+            raw_days = row.get("validity_days")
+        try:
+            duration_days = int(raw_days) if raw_days is not None else 90
+        except (TypeError, ValueError):
+            duration_days = 90
+
+        sub_link = row.get("submission_id")
+        if sub_link is None:
+            sub_link = row.get("payment_request_id")
+
+        return {
+            "code": code_val,
+            "plan_type": str(row.get("plan_type") or row.get("plan") or row.get("tier") or "standard").strip().lower(),
+            "email": str(row.get("email") or row.get("user_email") or row.get("assigned_email") or "").strip(),
+            "submission_id": str(sub_link) if sub_link is not None else None,
+            "note": str(row.get("note") or row.get("notes") or row.get("description") or "").strip(),
+            "active": is_active,
+            "duration_days": duration_days,
+            "created_at": str(row.get("created_at") or ""),
+            "expires_at": str(row.get("expires_at") or row.get("expiry_at") or row.get("valid_until") or ""),
+            "redeemed_at": row.get("redeemed_at") or row.get("used_at") or row.get("last_redeemed_at"),
+            "redeem_count": redeem_count,
+        }
+
+    def insert_pro_code(
+        self,
+        code_record: dict[str, Any],
+        payment_raw_row: dict[str, Any] | None = None,
+    ) -> dict[str, Any] | None:
+        """Insert a 90-day ``RFPRO-XXXX-XXXX`` code into ``pro_codes``."""
+        if not self.configured:
+            return None
+
+        cols = self._introspect_table_columns("pro_codes")
+        field_specs: list[tuple[tuple[str, ...], Any]] = [
+            (("code", "pro_code", "access_code"), code_record.get("code")),
+            (("plan_type", "plan", "tier"), code_record.get("plan_type", "standard")),
+            (("email", "user_email", "assigned_email"), code_record.get("email", "")),
+            (("active", "is_active"), bool(code_record.get("active", True))),
+            (("duration_days", "validity_days"), code_record.get("duration_days", 90)),
+            (("created_at",), code_record.get("created_at") or _utc_now_iso()),
+            (("expires_at", "expiry_at", "valid_until"), code_record.get("expires_at")),
+            (("note", "notes", "description"), code_record.get("note", "")),
+            (("redeem_count", "uses_count", "redemptions"), int(code_record.get("redeem_count", 0))),
+        ]
+
+        if cols is not None and "status" in cols:
+            field_specs.append((("status",), "active"))
+
+        # Link to payment_requests row with type-safe value matching
+        raw_payment_id = payment_raw_row.get("id") if isinstance(payment_raw_row, dict) else None
+        sub_id = code_record.get("submission_id")
+        if cols is not None and "payment_request_id" in cols and raw_payment_id is not None:
+            field_specs.append((("payment_request_id",), raw_payment_id))
+        if sub_id is not None:
+            field_specs.append((("submission_id",), sub_id))
+
+        inserted = self._rest_insert("pro_codes", field_specs, skip_none=True)
+        if inserted is None:
+            return None
+        return self._normalize_pro_code_row(inserted)
+
+    def list_pro_codes(self, limit: int = 200) -> list[dict[str, Any]] | None:
+        """Load generated Pro Access Codes from ``pro_codes``, sorted newest-first."""
+        if not self.configured:
+            return None
+        rows = self._rest_select("pro_codes", params={"limit": str(limit)})
+        if rows is None:
+            return None
+        normalized = [self._normalize_pro_code_row(r) for r in rows]
+        normalized.sort(key=lambda item: item.get("created_at") or "", reverse=True)
+        return normalized
+
+    def lookup_pro_code(self, code: str) -> tuple[bool, dict[str, Any] | None]:
+        """Look up a code in ``pro_codes``; returns ``(reached_remote, normalized_record)``."""
+        if not self.configured or not code:
+            return False, None
+        cleaned = code.strip().upper()
+        cols = self._introspect_table_columns("pro_codes")
+        code_col = self._resolve_column_name("pro_codes", ("code", "pro_code", "access_code"), cols=cols) or "code"
+        rows = self._rest_select("pro_codes", params={code_col: f"eq.{cleaned}", "limit": "1"})
+        if rows is None:
+            return False, None
+        if not rows:
+            return True, None
+        return True, self._normalize_pro_code_row(rows[0])
+
+    def get_pro_code(self, code: str) -> dict[str, Any] | None:
+        """Fetch a single Pro Access Code row from ``pro_codes``."""
+        _, rec = self.lookup_pro_code(code)
+        return rec
+
+    def mark_pro_code_redeemed(
+        self,
+        code: str,
+        redeemed_at_iso: str,
+        redeem_count: int,
+    ) -> dict[str, Any] | None:
+        """Record redemption timestamp & count in ``pro_codes`` while keeping code active for 90 days."""
+        if not self.configured or not code:
+            return None
+        cleaned = code.strip().upper()
+        cols = self._introspect_table_columns("pro_codes")
+        code_col = self._resolve_column_name("pro_codes", ("code", "pro_code", "access_code"), cols=cols) or "code"
+        field_specs: list[tuple[tuple[str, ...], Any]] = [
+            (("redeemed_at", "used_at", "last_redeemed_at"), redeemed_at_iso),
+            (("redeem_count", "uses_count", "redemptions"), int(redeem_count)),
+        ]
+        updated = self._rest_update("pro_codes", {code_col: f"eq.{cleaned}"}, field_specs, skip_none=True)
+        if updated:
+            return self._normalize_pro_code_row(updated[0])
+        return None
+
+    # ------------------------------------------------------------------
+    # Table 3: study_concepts (+ rf-artifacts public URLs)
+    # ------------------------------------------------------------------
+
+    def _normalize_study_concept_row(self, row: dict[str, Any]) -> dict[str, Any]:
+        slug = str(row.get("slug") or row.get("topic_slug") or "").strip()
+        concept_raw = (
+            row.get("concept_json")
+            if row.get("concept_json") is not None
+            else row.get("concept")
+            if row.get("concept") is not None
+            else row.get("concept_data")
+            if row.get("concept_data") is not None
+            else row.get("data")
+            if row.get("data") is not None
+            else row.get("payload")
+        )
+        concept = _parse_maybe_json(concept_raw, dict)
+        if not slug and isinstance(concept, dict):
+            slug = str(concept.get("topic_slug") or "").strip()
+
+        chat_raw = row.get("chat_history") if row.get("chat_history") is not None else row.get("messages")
+        chat_history = _parse_maybe_json(chat_raw, list)
+
+        raw_artifacts = (
+            row.get("artifact_urls")
+            if row.get("artifact_urls") is not None
+            else row.get("export_urls")
+            if row.get("export_urls") is not None
+            else row.get("exports")
+            if row.get("exports") is not None
+            else row.get("downloads")
+        )
+        artifact_urls: dict[str, str] = {}
+        parsed_map = _parse_maybe_json(raw_artifacts, dict)
+        for k, v in parsed_map.items():
+            if isinstance(k, str) and isinstance(v, str) and v.strip():
+                artifact_urls[k.strip().lower()] = v.strip()
+
+        for fmt_key, col_names in _FORMAT_URL_COLUMNS.items():
+            for col_name in col_names:
+                val = row.get(col_name)
+                if isinstance(val, str) and val.strip():
+                    artifact_urls[fmt_key] = val.strip()
+                    break
+
+        keywords_raw = row.get("keywords")
+        keywords = _parse_maybe_json(keywords_raw, list) if keywords_raw is not None else concept.get("keywords", [])
+        if not isinstance(keywords, list):
+            keywords = []
+
+        topic_title = str(
+            row.get("topic_title")
+            or row.get("title")
+            or row.get("topic")
+            or concept.get("topic_title")
+            or slug
+        ).strip()
+        domain_category = str(
+            row.get("domain_category")
+            or row.get("domain")
+            or row.get("category")
+            or concept.get("domain_category")
+            or "rf_systems_general"
+        ).strip()
+        difficulty_level = str(
+            row.get("difficulty_level")
+            or row.get("difficulty")
+            or concept.get("difficulty_level")
+            or "graduate"
+        ).strip()
+        engine_type = str(
+            row.get("engine_type")
+            or concept.get("motion_storyboard", {}).get("engine_type")
+            or "generic_rf_wave"
+        ).strip()
+        markdown_text = str(
+            row.get("markdown_text")
+            or row.get("explanation_md")
+            or row.get("content")
+            or row.get("summary")
+            or ""
+        )
+        updated_at = str(row.get("updated_at") or row.get("created_at") or "")
+
+        return {
+            "id": row.get("id"),
+            "slug": slug,
+            "topic_title": topic_title,
+            "domain_category": domain_category,
+            "difficulty_level": difficulty_level,
+            "engine_type": engine_type,
+            "keywords": keywords,
+            "concept": concept if concept else None,
+            "markdown_text": markdown_text,
+            "chat_history": chat_history,
+            "artifact_urls": artifact_urls,
+            "updated_at": updated_at,
+        }
+
+    def _find_study_concept_raw(self, slug: str) -> tuple[dict[str, Any], dict[str, Any]] | None:
+        cols = self._introspect_table_columns("study_concepts")
+        slug_col = self._resolve_column_name("study_concepts", ("slug", "topic_slug"), cols=cols) or "slug"
+        rows = self._rest_select("study_concepts", params={slug_col: f"eq.{slug}", "limit": "1"})
+        if rows:
+            return self._normalize_study_concept_row(rows[0]), rows[0]
+        return None
+
+    def get_study_concept(self, slug: str) -> dict[str, Any] | None:
+        """Fetch a saved concept & its artifact public URLs from ``study_concepts``."""
+        if not self.configured or not slug:
+            return None
+        found = self._find_study_concept_raw(slug)
+        return found[0] if found else None
+
+    def list_study_concepts(self, limit: int = 100) -> list[dict[str, Any]] | None:
+        """List saved study concepts from ``study_concepts``, sorted newest-first."""
+        if not self.configured:
+            return None
+        rows = self._rest_select("study_concepts", params={"limit": str(limit)})
+        if rows is None:
+            return None
+        normalized = [self._normalize_study_concept_row(r) for r in rows]
+        normalized = [item for item in normalized if item.get("slug")]
+        normalized.sort(key=lambda item: item.get("updated_at") or "", reverse=True)
+        return normalized
+
+    def upsert_study_concept(
+        self,
+        slug: str,
+        concept: dict[str, Any],
+        *,
+        markdown_text: str = "",
+        chat_history: list[dict[str, Any]] | None = None,
+        artifact_urls: dict[str, str] | None = None,
+    ) -> dict[str, Any] | None:
+        """Insert or update a concept row in ``study_concepts``, preserving existing artifact URLs."""
+        if not self.configured or not slug:
+            return None
+
+        existing = self._find_study_concept_raw(slug)
+        merged_urls: dict[str, str] = {}
+        if existing is not None:
+            merged_urls.update(existing[0].get("artifact_urls") or {})
+        if artifact_urls:
+            for k, v in artifact_urls.items():
+                if k and v:
+                    merged_urls[str(k).strip().lower()] = str(v).strip()
+
+        now_iso = _utc_now_iso()
+        field_specs: list[tuple[tuple[str, ...], Any]] = [
+            (("slug", "topic_slug"), slug),
+            (("topic_title", "title", "topic"), concept.get("topic_title", slug)),
+            (("domain_category", "domain", "category"), concept.get("domain_category", "rf_systems_general")),
+            (("difficulty_level", "difficulty"), concept.get("difficulty_level", "graduate")),
+            (
+                ("engine_type",),
+                concept.get("motion_storyboard", {}).get("engine_type", "generic_rf_wave"),
+            ),
+            (("keywords",), concept.get("keywords", [])),
+            (("concept_json", "concept", "concept_data", "data", "payload"), concept),
+            (("updated_at",), now_iso),
+        ]
+        if markdown_text:
+            field_specs.append((("markdown_text", "explanation_md", "content", "summary"), markdown_text))
+        if chat_history is not None:
+            field_specs.append((("chat_history", "messages"), chat_history))
+        if merged_urls:
+            field_specs.append((("artifact_urls", "export_urls", "exports", "downloads"), merged_urls))
+            for fmt_key, col_names in _FORMAT_URL_COLUMNS.items():
+                url_val = merged_urls.get(fmt_key)
+                if url_val:
+                    field_specs.append((col_names, url_val))
+
+        if existing is not None:
+            raw_row = existing[1]
+            if raw_row.get("id") is not None:
+                match_params = {"id": f"eq.{raw_row['id']}"}
+            else:
+                cols = self._introspect_table_columns("study_concepts")
+                slug_col = self._resolve_column_name("study_concepts", ("slug", "topic_slug"), cols=cols) or "slug"
+                match_params = {slug_col: f"eq.{slug}"}
+            updated = self._rest_update("study_concepts", match_params, field_specs, skip_none=True)
+            if updated:
+                return self._normalize_study_concept_row(updated[0])
+            return None
+
+        field_specs.append((("created_at",), now_iso))
+        inserted = self._rest_insert("study_concepts", field_specs, skip_none=True)
+        if inserted is not None:
+            return self._normalize_study_concept_row(inserted)
+        return None
+
+    def update_study_concept_artifact_url(
+        self,
+        slug: str,
+        fmt: str,
+        public_url: str,
+        *,
+        concept: dict[str, Any] | None = None,
+    ) -> dict[str, Any] | None:
+        """Persist an exported artifact's public URL (PDF/DOCX/GIF/etc.) into ``study_concepts``."""
+        if not self.configured or not slug or not public_url:
+            return None
+
+        fmt_key = (fmt or "").strip().lower()
+        existing = self._find_study_concept_raw(slug)
+        if existing is None:
+            if concept is not None:
+                return self.upsert_study_concept(slug, concept, artifact_urls={fmt_key: public_url})
+            return None
+
+        merged_urls = dict(existing[0].get("artifact_urls") or {})
+        merged_urls[fmt_key] = public_url
+
+        field_specs: list[tuple[tuple[str, ...], Any]] = [
+            (("artifact_urls", "export_urls", "exports", "downloads"), merged_urls),
+            (("updated_at",), _utc_now_iso()),
+        ]
+        if fmt_key in _FORMAT_URL_COLUMNS:
+            field_specs.append((_FORMAT_URL_COLUMNS[fmt_key], public_url))
+
+        raw_row = existing[1]
+        if raw_row.get("id") is not None:
+            match_params = {"id": f"eq.{raw_row['id']}"}
+        else:
+            cols = self._introspect_table_columns("study_concepts")
+            slug_col = self._resolve_column_name("study_concepts", ("slug", "topic_slug"), cols=cols) or "slug"
+            match_params = {slug_col: f"eq.{slug}"}
+
+        updated = self._rest_update("study_concepts", match_params, field_specs, skip_none=True)
+        if updated:
+            return self._normalize_study_concept_row(updated[0])
+        return None
+
+
+__all__ = [
+    "DEFAULT_BUCKET",
+    "DEFAULT_PROOFS_BUCKET",
+    "StudioStorage",
+    "clear_schema_cache",
+]

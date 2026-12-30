@@ -389,13 +389,131 @@ def _route_ai_chat(
     return res
 
 
+def _read_cloud_meta(bundle_dir: Path) -> dict[str, Any]:
+    meta_path = bundle_dir / "_cloud_meta.json"
+    if not meta_path.is_file():
+        return {"artifact_urls": {}}
+    try:
+        data = json.loads(meta_path.read_text(encoding="utf-8"))
+        if isinstance(data, dict):
+            urls = data.get("artifact_urls")
+            return {"artifact_urls": urls if isinstance(urls, dict) else {}}
+    except Exception:
+        pass
+    return {"artifact_urls": {}}
+
+
+def _write_cloud_meta(bundle_dir: Path, meta: dict[str, Any]) -> None:
+    try:
+        bundle_dir.mkdir(parents=True, exist_ok=True)
+        meta_path = bundle_dir / "_cloud_meta.json"
+        meta_path.write_text(
+            json.dumps(meta, indent=2, ensure_ascii=False) + "\n",
+            encoding="utf-8",
+        )
+    except Exception:
+        pass
+
+
+def _record_cloud_artifact_url(bundle_dir: Path, fmt: str, public_url: str) -> dict[str, str]:
+    meta = _read_cloud_meta(bundle_dir)
+    urls = dict(meta.get("artifact_urls") or {})
+    urls[fmt] = public_url
+    meta["artifact_urls"] = urls
+    _write_cloud_meta(bundle_dir, meta)
+    return urls
+
+
+def _restore_bundle_from_cloud_if_missing(slug: str) -> Path | None:
+    """Rehydrate a concept bundle from Supabase ``study_concepts`` / ``rf-artifacts`` after restarts."""
+    if not slug or not _SLUG_RE.match(slug):
+        return None
+    root_resolved = OUTPUTS_DIR.resolve()
+    candidate = (root_resolved / slug).resolve()
+    if candidate.parent != root_resolved:
+        return None
+    if (candidate / "concept.json").is_file() and (candidate / "motion_interactive.html").is_file():
+        return candidate
+
+    storage = _get_storage()
+    if storage is None or not getattr(storage, "configured", False):
+        return None
+
+    remote_row = storage.get_study_concept(slug) if hasattr(storage, "get_study_concept") else None
+    concept = remote_row.get("concept") if isinstance(remote_row, dict) else None
+    artifact_urls: dict[str, str] = {}
+    chat_history: list[dict[str, Any]] | None = None
+    markdown_text = ""
+
+    if isinstance(remote_row, dict):
+        if isinstance(remote_row.get("artifact_urls"), dict):
+            artifact_urls.update(remote_row["artifact_urls"])
+        if isinstance(remote_row.get("chat_history"), list):
+            chat_history = remote_row["chat_history"]
+        markdown_text = str(remote_row.get("markdown_text") or "")
+
+    if not isinstance(concept, dict) or not concept:
+        loaded = storage.load_json(slug, "concept.json")
+        if isinstance(loaded, dict) and loaded:
+            concept = loaded
+
+    if not isinstance(concept, dict) or not concept:
+        return None
+
+    candidate.mkdir(parents=True, exist_ok=True)
+    if not (candidate / "concept.json").is_file():
+        (candidate / "concept.json").write_text(
+            json.dumps(concept, indent=2, ensure_ascii=False) + "\n",
+            encoding="utf-8",
+        )
+
+    if not (candidate / "chat_history.json").is_file():
+        if chat_history is None:
+            loaded_hist = storage.load_json(slug, "chat_history.json")
+            if isinstance(loaded_hist, list):
+                chat_history = loaded_hist
+        if isinstance(chat_history, list) and chat_history:
+            _save_chat_history(candidate, chat_history)
+
+    if markdown_text and not (candidate / "explanation.md").is_file() and artifact_urls.get("md"):
+        (candidate / "explanation.md").write_text(markdown_text, encoding="utf-8")
+
+    motion_path = candidate / "motion_interactive.html"
+    if not motion_path.is_file():
+        motion_bytes: bytes | None = None
+        if hasattr(storage, "download_artifact_bytes"):
+            motion_bytes = storage.download_artifact_bytes(
+                slug,
+                "motion_interactive.html",
+                public_url=artifact_urls.get("motion"),
+            )
+        if motion_bytes:
+            motion_path.write_bytes(motion_bytes)
+        else:
+            motion_path.write_text(html_generator.generate_interactive_html(concept), encoding="utf-8")
+
+    if artifact_urls:
+        existing_meta = _read_cloud_meta(candidate)
+        merged = dict(existing_meta.get("artifact_urls") or {})
+        merged.update(artifact_urls)
+        existing_meta["artifact_urls"] = merged
+        _write_cloud_meta(candidate, existing_meta)
+
+    return candidate
+
+
 def _resolve_bundle_dir(slug: str) -> Path:
     """Validate slug and return resolved bundle directory inside OUTPUTS_DIR."""
     if not slug or not _SLUG_RE.match(slug):
         raise HTTPException(status_code=404, detail=f"Invalid or unknown topic slug: {slug!r}")
     root_resolved = OUTPUTS_DIR.resolve()
     candidate = (root_resolved / slug).resolve()
-    if candidate.parent != root_resolved or not candidate.is_dir():
+    if candidate.parent != root_resolved:
+        raise HTTPException(status_code=404, detail=f"Topic bundle not found: {slug!r}")
+    if not candidate.is_dir() or not (candidate / "concept.json").is_file():
+        restored = _restore_bundle_from_cloud_if_missing(slug)
+        if restored is not None and restored.is_dir():
+            return restored
         raise HTTPException(status_code=404, detail=f"Topic bundle not found: {slug!r}")
     return candidate
 
@@ -431,13 +549,48 @@ def _save_chat_history(bundle_dir: Path, history: list[dict[str, Any]]) -> None:
     )
 
 
+def _build_downloads_from_urls(slug: str, artifact_urls: dict[str, str]) -> dict[str, dict[str, Any]]:
+    """Build download metadata solely from cloud artifact URLs (e.g. unhydrated study_concepts rows)."""
+    downloads: dict[str, dict[str, Any]] = {}
+    for fmt, (filename, media_type, label) in DOWNLOAD_FORMATS.items():
+        if fmt == "video":
+            vid_url = artifact_urls.get("video") or artifact_urls.get("gif")
+            is_gif_fallback = bool(not artifact_urls.get("video") and artifact_urls.get("gif"))
+            downloads[fmt] = {
+                "format": "video",
+                "label": "60fps Video (GIF)" if is_gif_fallback else "60fps Video",
+                "filename": "motion_clip.gif" if is_gif_fallback else filename,
+                "media_type": "image/gif" if is_gif_fallback else media_type,
+                "url": f"/api/download/{slug}/video",
+                "public_url": vid_url,
+                "size_bytes": 0,
+                "available": bool(vid_url),
+            }
+            continue
+        pub_url = artifact_urls.get(fmt)
+        downloads[fmt] = {
+            "format": fmt,
+            "label": label,
+            "filename": filename,
+            "media_type": media_type,
+            "url": f"/api/download/{slug}/{fmt}",
+            "public_url": pub_url,
+            "size_bytes": 0,
+            "available": bool(pub_url),
+        }
+    return downloads
+
+
 def _collect_downloads(slug: str, bundle_dir: Path) -> dict[str, dict[str, Any]]:
     """Build metadata for all supported download formats in a bundle."""
+    artifact_urls = _read_cloud_meta(bundle_dir).get("artifact_urls") or {}
     downloads: dict[str, dict[str, Any]] = {}
     for fmt, (filename, media_type, label) in DOWNLOAD_FORMATS.items():
         if fmt == "video":
             mp4_path = bundle_dir / "motion_clip.mp4"
             gif_path = bundle_dir / "motion_clip.gif"
+            vid_pub = artifact_urls.get("video")
+            gif_pub = artifact_urls.get("gif")
             if mp4_path.is_file() and mp4_path.stat().st_size > 0:
                 downloads[fmt] = {
                     "format": "video",
@@ -445,6 +598,7 @@ def _collect_downloads(slug: str, bundle_dir: Path) -> dict[str, dict[str, Any]]
                     "filename": "motion_clip.mp4",
                     "media_type": "video/mp4",
                     "url": f"/api/download/{slug}/video",
+                    "public_url": vid_pub,
                     "size_bytes": mp4_path.stat().st_size,
                     "available": True,
                 }
@@ -455,7 +609,20 @@ def _collect_downloads(slug: str, bundle_dir: Path) -> dict[str, dict[str, Any]]
                     "filename": "motion_clip.gif",
                     "media_type": "image/gif",
                     "url": f"/api/download/{slug}/video",
+                    "public_url": vid_pub or gif_pub,
                     "size_bytes": gif_path.stat().st_size,
+                    "available": True,
+                }
+            elif vid_pub or gif_pub:
+                is_gif_fb = bool(not vid_pub and gif_pub)
+                downloads[fmt] = {
+                    "format": "video",
+                    "label": "60fps Video (GIF)" if is_gif_fb else "60fps Video",
+                    "filename": "motion_clip.gif" if is_gif_fb else filename,
+                    "media_type": "image/gif" if is_gif_fb else media_type,
+                    "url": f"/api/download/{slug}/video",
+                    "public_url": vid_pub or gif_pub,
+                    "size_bytes": 0,
                     "available": True,
                 }
             else:
@@ -465,20 +632,24 @@ def _collect_downloads(slug: str, bundle_dir: Path) -> dict[str, dict[str, Any]]
                     "filename": filename,
                     "media_type": media_type,
                     "url": f"/api/download/{slug}/video",
+                    "public_url": None,
                     "size_bytes": 0,
                     "available": False,
                 }
             continue
 
         fpath = bundle_dir / filename
-        available = fpath.is_file() and fpath.stat().st_size > 0
+        local_avail = fpath.is_file() and fpath.stat().st_size > 0
+        pub_url = artifact_urls.get(fmt)
+        available = local_avail or bool(pub_url)
         downloads[fmt] = {
             "format": fmt,
             "label": label,
             "filename": filename,
             "media_type": media_type,
             "url": f"/api/download/{slug}/{fmt}",
-            "size_bytes": fpath.stat().st_size if available else 0,
+            "public_url": pub_url,
+            "size_bytes": fpath.stat().st_size if local_avail else 0,
             "available": available,
         }
     return downloads
@@ -544,15 +715,50 @@ def _build_topic_summary(bundle_dir: Path) -> dict[str, Any] | None:
 
 
 def _list_saved_topics() -> list[dict[str, Any]]:
-    if not OUTPUTS_DIR.is_dir():
-        return []
     entries: list[dict[str, Any]] = []
-    for child in OUTPUTS_DIR.iterdir():
-        if not child.is_dir() or not _SLUG_RE.match(child.name):
-            continue
-        summary = _build_topic_summary(child)
-        if summary is not None:
-            entries.append(summary)
+    seen_slugs: set[str] = set()
+    if OUTPUTS_DIR.is_dir():
+        for child in OUTPUTS_DIR.iterdir():
+            if not child.is_dir() or not _SLUG_RE.match(child.name):
+                continue
+            summary = _build_topic_summary(child)
+            if summary is not None:
+                entries.append(summary)
+                seen_slugs.add(summary["slug"])
+
+    storage = _get_storage()
+    if storage is not None and getattr(storage, "configured", False) and hasattr(storage, "list_study_concepts"):
+        remote_concepts = storage.list_study_concepts(limit=100) or []
+        for item in remote_concepts:
+            slug = str(item.get("slug") or "").strip()
+            if not slug or not _SLUG_RE.match(slug) or slug in seen_slugs:
+                continue
+            updated_iso = str(item.get("updated_at") or "")
+            sort_key = 0
+            if updated_iso:
+                try:
+                    dt = datetime.fromisoformat(updated_iso.replace("Z", "+00:00"))
+                    sort_key = int(dt.timestamp() * 1e9)
+                except Exception:
+                    sort_key = 0
+            entries.append(
+                {
+                    "slug": slug,
+                    "topic_title": item.get("topic_title") or slug,
+                    "domain_category": item.get("domain_category") or "rf_systems_general",
+                    "difficulty_level": item.get("difficulty_level") or "graduate",
+                    "engine_type": item.get("engine_type") or "generic_rf_wave",
+                    "keywords": item.get("keywords") or [],
+                    "updated_at": updated_iso,
+                    "_mtime_ns": sort_key,
+                    "available_downloads": _build_downloads_from_urls(
+                        slug,
+                        item.get("artifact_urls") or {},
+                    ),
+                }
+            )
+            seen_slugs.add(slug)
+
     entries.sort(key=lambda item: item["_mtime_ns"], reverse=True)
     for item in entries:
         item.pop("_mtime_ns", None)
@@ -583,9 +789,12 @@ def _ensure_fast_bundle(topic_text: str, force: bool = False) -> tuple[str, Path
     concept_path = bundle_dir / "concept.json"
     motion_path = bundle_dir / "motion_interactive.html"
 
-    if not force and concept_path.is_file() and motion_path.is_file():
-        concept, _ = _load_concept(bundle_dir)
-        return slug, bundle_dir, concept, True
+    if not force:
+        if not (concept_path.is_file() and motion_path.is_file()):
+            _restore_bundle_from_cloud_if_missing(slug)
+        if concept_path.is_file() and motion_path.is_file():
+            concept, _ = _load_concept(bundle_dir)
+            return slug, bundle_dir, concept, True
 
     concept = explainer.generate_concept(topic_text)
     actual_slug = concept.get("topic_slug") or slug
@@ -600,6 +809,7 @@ def _ensure_fast_bundle(topic_text: str, force: bool = False) -> tuple[str, Path
     html_content = html_generator.generate_interactive_html(concept)
     (bundle_dir / "motion_interactive.html").write_text(html_content, encoding="utf-8")
 
+    _persist_concept_to_cloud(actual_slug, bundle_dir, concept)
     return actual_slug, bundle_dir, concept, False
 
 
@@ -610,16 +820,95 @@ def _ensure_keyframes_locked(concept: dict[str, Any], bundle_dir: Path) -> None:
     plot_renderer.render_keyframes_only(concept, bundle_dir)
 
 
-def _sync_bundle_to_cloud(slug: str, file_path: Path, content_type: str, tier_id: str) -> None:
-    if not plans.has_feature(tier_id, "cloud_storage"):
-        return
+def _persist_concept_to_cloud(slug: str, bundle_dir: Path, concept: dict[str, Any]) -> None:
+    """Save generated concept, motion HTML, and chat history to Supabase ``study_concepts`` & ``rf-artifacts``."""
     storage = _get_storage()
-    if storage is None:
+    if storage is None or not getattr(storage, "configured", False):
         return
     try:
-        storage.sync_file(slug, file_path, content_type=content_type)
+        artifact_urls = dict(_read_cloud_meta(bundle_dir).get("artifact_urls") or {})
+        concept_path = bundle_dir / "concept.json"
+        if concept_path.is_file():
+            storage.sync_file(slug, concept_path, content_type="application/json")
+        motion_path = bundle_dir / "motion_interactive.html"
+        if motion_path.is_file():
+            motion_sync = storage.sync_file(slug, motion_path, content_type="text/html; charset=utf-8")
+            if motion_sync.get("remote_url"):
+                artifact_urls["motion"] = motion_sync["remote_url"]
+                _record_cloud_artifact_url(bundle_dir, "motion", motion_sync["remote_url"])
+        history_path = bundle_dir / "chat_history.json"
+        if history_path.is_file():
+            storage.sync_file(slug, history_path, content_type="application/json")
+
+        if hasattr(storage, "upsert_study_concept"):
+            storage.upsert_study_concept(
+                slug,
+                concept,
+                markdown_text=_get_markdown_text(bundle_dir, concept),
+                chat_history=_load_chat_history(bundle_dir),
+                artifact_urls=artifact_urls or None,
+            )
     except Exception:
         pass
+
+
+def _sync_bundle_to_cloud(
+    slug: str,
+    file_path: Path,
+    content_type: str,
+    tier_id: str = "pro",
+    *,
+    fmt: str | None = None,
+    concept: dict[str, Any] | None = None,
+) -> str | None:
+    del tier_id
+    storage = _get_storage()
+    if storage is None or not getattr(storage, "configured", False):
+        return None
+    try:
+        sync_res = storage.sync_file(slug, file_path, content_type=content_type)
+        public_url = sync_res.get("remote_url") or sync_res.get("public_url")
+        if public_url and fmt:
+            _record_cloud_artifact_url(file_path.parent, fmt, public_url)
+            if hasattr(storage, "update_study_concept_artifact_url"):
+                storage.update_study_concept_artifact_url(
+                    slug,
+                    fmt,
+                    public_url,
+                    concept=concept,
+                )
+        return public_url
+    except Exception:
+        return None
+
+
+def _rehydrate_artifact_from_cloud(
+    slug: str,
+    bundle_dir: Path,
+    fmt: str,
+    filename: str,
+) -> Path | None:
+    """Download an already-exported artifact from ``rf-artifacts`` when missing on local disk."""
+    storage = _get_storage()
+    if storage is None or not getattr(storage, "configured", False):
+        return None
+    artifact_urls = _read_cloud_meta(bundle_dir).get("artifact_urls") or {}
+    public_url = artifact_urls.get(fmt)
+    if not public_url and hasattr(storage, "get_study_concept"):
+        remote_row = storage.get_study_concept(slug)
+        if isinstance(remote_row, dict):
+            remote_urls = remote_row.get("artifact_urls") or {}
+            public_url = remote_urls.get(fmt)
+            if public_url:
+                _record_cloud_artifact_url(bundle_dir, fmt, public_url)
+    if not public_url:
+        return None
+    raw_bytes = storage.download_artifact_bytes(slug, filename, public_url=public_url)
+    if not raw_bytes:
+        return None
+    target_path = bundle_dir / filename
+    target_path.write_bytes(raw_bytes)
+    return target_path
 
 
 def _build_single_artifact_locked(slug: str, normalized_fmt: str, tier_id: str = "pro") -> dict[str, Any]:
@@ -637,6 +926,8 @@ def _build_single_artifact_locked(slug: str, normalized_fmt: str, tier_id: str =
         mp4_path = bundle_dir / "motion_clip.mp4"
         gif_path = bundle_dir / "motion_clip.gif"
         built = False
+        if not (mp4_path.is_file() and mp4_path.stat().st_size > 0):
+            _rehydrate_artifact_from_cloud(slug, bundle_dir, "video", "motion_clip.mp4")
         with _RENDER_LOCK:
             if not (mp4_path.is_file() and mp4_path.stat().st_size > 0):
                 plot_renderer.render_animation_and_keyframes(
@@ -647,7 +938,7 @@ def _build_single_artifact_locked(slug: str, normalized_fmt: str, tier_id: str =
                 built = True
 
         if mp4_path.is_file() and mp4_path.stat().st_size > 0:
-            _sync_bundle_to_cloud(slug, mp4_path, "video/mp4", tier_id)
+            pub_url = _sync_bundle_to_cloud(slug, mp4_path, "video/mp4", tier_id, fmt="video", concept=concept)
             return {
                 "slug": slug,
                 "format": "video",
@@ -657,9 +948,12 @@ def _build_single_artifact_locked(slug: str, normalized_fmt: str, tier_id: str =
                 "media_type": "video/mp4",
                 "size_bytes": mp4_path.stat().st_size,
                 "download_url": f"/api/download/{slug}/video",
+                "public_url": pub_url or _read_cloud_meta(bundle_dir).get("artifact_urls", {}).get("video"),
             }
         if gif_path.is_file() and gif_path.stat().st_size > 0:
-            _sync_bundle_to_cloud(slug, gif_path, "image/gif", tier_id)
+            pub_url = _sync_bundle_to_cloud(slug, gif_path, "image/gif", tier_id, fmt="gif", concept=concept)
+            if pub_url:
+                _sync_bundle_to_cloud(slug, gif_path, "image/gif", tier_id, fmt="video", concept=concept)
             return {
                 "slug": slug,
                 "format": "video",
@@ -669,6 +963,7 @@ def _build_single_artifact_locked(slug: str, normalized_fmt: str, tier_id: str =
                 "media_type": "image/gif",
                 "size_bytes": gif_path.stat().st_size,
                 "download_url": f"/api/download/{slug}/video",
+                "public_url": pub_url or _read_cloud_meta(bundle_dir).get("artifact_urls", {}).get("gif"),
             }
         raise HTTPException(
             status_code=500,
@@ -678,7 +973,20 @@ def _build_single_artifact_locked(slug: str, normalized_fmt: str, tier_id: str =
     filename, media_type, label = DOWNLOAD_FORMATS[normalized_fmt]
     target_path = bundle_dir / filename
 
+    if not (target_path.is_file() and target_path.stat().st_size > 0):
+        _rehydrate_artifact_from_cloud(slug, bundle_dir, normalized_fmt, filename)
+
     if target_path.is_file() and target_path.stat().st_size > 0:
+        existing_pub = _read_cloud_meta(bundle_dir).get("artifact_urls", {}).get(normalized_fmt)
+        if not existing_pub:
+            existing_pub = _sync_bundle_to_cloud(
+                slug,
+                target_path,
+                media_type,
+                tier_id,
+                fmt=normalized_fmt,
+                concept=concept,
+            )
         res: dict[str, Any] = {
             "slug": slug,
             "format": normalized_fmt,
@@ -688,6 +996,7 @@ def _build_single_artifact_locked(slug: str, normalized_fmt: str, tier_id: str =
             "media_type": media_type,
             "size_bytes": target_path.stat().st_size,
             "download_url": f"/api/download/{slug}/{normalized_fmt}",
+            "public_url": existing_pub,
         }
         if normalized_fmt == "md":
             res["markdown_text"] = target_path.read_text(encoding="utf-8")
@@ -724,7 +1033,14 @@ def _build_single_artifact_locked(slug: str, normalized_fmt: str, tier_id: str =
             detail=f"Failed to build artifact '{filename}' for topic {slug!r}.",
         )
 
-    _sync_bundle_to_cloud(slug, target_path, media_type, tier_id)
+    pub_url = _sync_bundle_to_cloud(
+        slug,
+        target_path,
+        media_type,
+        tier_id,
+        fmt=normalized_fmt,
+        concept=concept,
+    )
 
     out: dict[str, Any] = {
         "slug": slug,
@@ -735,6 +1051,7 @@ def _build_single_artifact_locked(slug: str, normalized_fmt: str, tier_id: str =
         "media_type": media_type,
         "size_bytes": target_path.stat().st_size,
         "download_url": f"/api/download/{slug}/{normalized_fmt}",
+        "public_url": pub_url,
     }
     if normalized_fmt == "md":
         out["markdown_text"] = target_path.read_text(encoding="utf-8")
@@ -924,7 +1241,13 @@ def api_status(request: Request) -> dict[str, Any]:
     storage_status = (
         storage.get_status()
         if storage is not None
-        else {"backend": "local", "configured": False, "bucket": "rf-studio-bundles", "local_root": str(OUTPUTS_DIR)}
+        else {
+            "backend": "local",
+            "configured": False,
+            "bucket": "rf-artifacts",
+            "proofs_bucket": "student-proofs",
+            "local_root": str(OUTPUTS_DIR),
+        }
     )
     quota = rate_limiter.peek_usage(_client_key(request), tier, has_byok=has_byok)
     upi_id, upi_configured = billing_store.get_owner_upi_id()
@@ -1247,9 +1570,7 @@ async def _handle_new_concept(
     else:
         assistant_turn = history[-1]
 
-    if plans.has_feature(tier_id, "cloud_storage"):
-        _sync_bundle_to_cloud(slug, bundle_dir / "concept.json", "application/json", tier_id)
-        _sync_bundle_to_cloud(slug, bundle_dir / "chat_history.json", "application/json", tier_id)
+    await asyncio.to_thread(_persist_concept_to_cloud, slug, bundle_dir, concept)
 
     detail = _build_topic_detail(slug, byok_keys=byok_keys)
     return {
@@ -1402,7 +1723,7 @@ async def chat_endpoint(req: ChatRequest, request: Request) -> Any:
 
     history.extend([user_turn, assistant_turn])
     _save_chat_history(bundle_dir, history)
-    _sync_bundle_to_cloud(slug, bundle_dir / "chat_history.json", "application/json", tier)
+    await asyncio.to_thread(_persist_concept_to_cloud, slug, bundle_dir, concept)
 
     return {
         "slug": slug,
@@ -1459,6 +1780,12 @@ def download_artifact(slug: str, fmt: str) -> FileResponse:
     if normalized == "video":
         mp4_path = bundle_dir / "motion_clip.mp4"
         gif_path = bundle_dir / "motion_clip.gif"
+        if not (mp4_path.is_file() and mp4_path.stat().st_size > 0) and not (
+            gif_path.is_file() and gif_path.stat().st_size > 0
+        ):
+            _rehydrate_artifact_from_cloud(slug, bundle_dir, "video", "motion_clip.mp4")
+            if not (mp4_path.is_file() and mp4_path.stat().st_size > 0):
+                _rehydrate_artifact_from_cloud(slug, bundle_dir, "gif", "motion_clip.gif")
         if mp4_path.is_file() and mp4_path.stat().st_size > 0:
             file_path, media_type, filename = mp4_path, "video/mp4", "motion_clip.mp4"
         elif gif_path.is_file() and gif_path.stat().st_size > 0:
@@ -1477,6 +1804,8 @@ def download_artifact(slug: str, fmt: str) -> FileResponse:
 
     filename, media_type, _ = spec
     file_path = bundle_dir / filename
+    if not file_path.is_file() or file_path.stat().st_size == 0:
+        _rehydrate_artifact_from_cloud(slug, bundle_dir, normalized, filename)
     if not file_path.is_file() or file_path.stat().st_size == 0:
         raise HTTPException(
             status_code=404,
