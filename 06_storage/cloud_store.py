@@ -840,6 +840,33 @@ class StudioStorage:
             logger.warning("PostgREST UPDATE %s error: %s", table, exc)
         return None
 
+    def _rest_delete(
+        self,
+        table: str,
+        match_params: dict[str, str],
+    ) -> bool:
+        if not self.configured or not match_params:
+            return False
+        self.last_rest_error = None
+        try:
+            import httpx
+
+            url = f"{self.supabase_url}/rest/v1/{table}"
+            headers = self._auth_headers(
+                accept="application/json",
+                prefer="return=minimal",
+            )
+            with httpx.Client(timeout=20.0) as client:
+                resp = client.delete(url, headers=headers, params=match_params)
+                if 200 <= resp.status_code < 300:
+                    return True
+                self.last_rest_error = f"HTTP {resp.status_code}: {resp.text[:300]}"
+                logger.warning("PostgREST DELETE %s failed: %s", table, self.last_rest_error)
+        except Exception as exc:
+            self.last_rest_error = str(exc)
+            logger.warning("PostgREST DELETE %s error: %s", table, exc)
+        return False
+
     # ------------------------------------------------------------------
     # Table 1: payment_requests
     # ------------------------------------------------------------------
@@ -1446,6 +1473,295 @@ class StudioStorage:
         if updated:
             return self._normalize_study_concept_row(updated[0])
         return None
+
+    # ------------------------------------------------------------------
+    # Table 4: projects
+    # ------------------------------------------------------------------
+
+    def _normalize_project_row(self, row: dict[str, Any]) -> dict[str, Any]:
+        proj_id = str(row.get("project_id") or row.get("id") or "").strip()
+        threads_raw = (
+            row.get("threads")
+            if row.get("threads") is not None
+            else row.get("linked_threads")
+        )
+        scans_raw = (
+            row.get("scans")
+            if row.get("scans") is not None
+            else row.get("linked_scans")
+        )
+        scripts_raw = (
+            row.get("scripts")
+            if row.get("scripts") is not None
+            else row.get("linked_scripts")
+        )
+
+        threads = _parse_maybe_json(threads_raw, list)
+        scans = _parse_maybe_json(scans_raw, list)
+        scripts = _parse_maybe_json(scripts_raw, list)
+
+        return {
+            "id": proj_id,
+            "name": str(row.get("name") or row.get("title") or "Untitled RF Project").strip(),
+            "description": str(row.get("description") or "").strip(),
+            "substrate": str(row.get("substrate") or "Rogers RO4350B").strip(),
+            "target_band": str(row.get("target_band") or "3.5 GHz (5G n78)").strip(),
+            "solver": str(row.get("solver") or "Ansys HFSS").strip(),
+            "instructions": str(
+                row.get("instructions")
+                or row.get("system_instructions")
+                or ""
+            ).strip(),
+            "threads": threads if isinstance(threads, list) else [],
+            "scans": scans if isinstance(scans, list) else [],
+            "scripts": scripts if isinstance(scripts, list) else [],
+            "created_at": str(row.get("created_at") or ""),
+            "updated_at": str(row.get("updated_at") or row.get("created_at") or ""),
+        }
+
+    def _find_project_raw(self, project_id: str) -> tuple[dict[str, Any], dict[str, Any]] | None:
+        if not self.configured or not project_id:
+            return None
+        cols = self._introspect_table_columns("projects")
+
+        if cols is None or "project_id" in cols:
+            rows = self._rest_select("projects", params={"project_id": f"eq.{project_id}", "limit": "1"})
+            if rows:
+                return self._normalize_project_row(rows[0]), rows[0]
+
+        if cols is None or "id" in cols:
+            id_prop = cols.get("id") if cols else None
+            ok, coerced = _coerce_value_for_prop(project_id, id_prop)
+            if ok and coerced is not None:
+                rows = self._rest_select("projects", params={"id": f"eq.{coerced}", "limit": "1"})
+                if rows:
+                    return self._normalize_project_row(rows[0]), rows[0]
+
+        return None
+
+    def list_projects(self, limit: int = 100) -> list[dict[str, Any]] | None:
+        """List workspace projects from ``projects``, sorted newest-first."""
+        if not self.configured:
+            return None
+        rows = self._rest_select("projects", params={"limit": str(limit)})
+        if rows is None:
+            return None
+        normalized = [self._normalize_project_row(r) for r in rows]
+        normalized = [item for item in normalized if item.get("id")]
+        normalized.sort(key=lambda item: item.get("updated_at") or "", reverse=True)
+        return normalized
+
+    def get_project(self, project_id: str) -> dict[str, Any] | None:
+        """Fetch a single workspace project from ``projects`` by ``project_id`` or ``id``."""
+        found = self._find_project_raw(project_id)
+        return found[0] if found else None
+
+    def upsert_project(self, project: dict[str, Any]) -> dict[str, Any] | None:
+        """Insert or update a workspace project row in ``projects``."""
+        if not self.configured or not isinstance(project, dict):
+            return None
+        pid = str(project.get("project_id") or project.get("id") or "").strip()
+        if not pid:
+            return None
+
+        now_iso = _utc_now_iso()
+        existing = self._find_project_raw(pid)
+        field_specs: list[tuple[tuple[str, ...], Any]] = [
+            (("project_id", "id"), pid),
+            (("name", "title"), str(project.get("name") or project.get("title") or "Untitled RF Project").strip()),
+            (("description",), str(project.get("description") or "").strip()),
+            (("substrate",), str(project.get("substrate") or "Rogers RO4350B").strip()),
+            (("target_band",), str(project.get("target_band") or "3.5 GHz (5G n78)").strip()),
+            (("solver",), str(project.get("solver") or "Ansys HFSS").strip()),
+            (
+                ("instructions", "system_instructions"),
+                str(project.get("instructions") or project.get("system_instructions") or "").strip(),
+            ),
+            (("threads", "linked_threads"), list(project.get("threads") or [])),
+            (("scans", "linked_scans"), list(project.get("scans") or [])),
+            (("scripts", "linked_scripts"), list(project.get("scripts") or [])),
+            (("updated_at",), project.get("updated_at") or now_iso),
+        ]
+
+        if existing is not None:
+            raw_row = existing[1]
+            if raw_row.get("id") is not None:
+                match_params = {"id": f"eq.{raw_row['id']}"}
+            else:
+                cols = self._introspect_table_columns("projects")
+                id_col = self._resolve_column_name("projects", ("project_id", "id"), cols=cols) or "project_id"
+                match_params = {id_col: f"eq.{pid}"}
+            updated = self._rest_update("projects", match_params, field_specs, skip_none=True)
+            if updated:
+                return self._normalize_project_row(updated[0])
+            return None
+
+        field_specs.append((("created_at",), project.get("created_at") or now_iso))
+        inserted = self._rest_insert("projects", field_specs, skip_none=True)
+        if inserted is not None:
+            return self._normalize_project_row(inserted)
+        return None
+
+    def delete_project(self, project_id: str) -> bool:
+        """Delete a workspace project row from ``projects``."""
+        if not self.configured or not project_id:
+            return False
+        existing = self._find_project_raw(project_id)
+        if existing is not None:
+            raw_row = existing[1]
+            if raw_row.get("id") is not None:
+                return self._rest_delete("projects", {"id": f"eq.{raw_row['id']}"})
+            if raw_row.get("project_id"):
+                return self._rest_delete("projects", {"project_id": f"eq.{raw_row['project_id']}"})
+        cols = self._introspect_table_columns("projects")
+        id_col = self._resolve_column_name("projects", ("project_id", "id"), cols=cols) or "project_id"
+        return self._rest_delete("projects", {id_col: f"eq.{project_id}"})
+
+    # ------------------------------------------------------------------
+    # Table 5: custom_skills
+    # ------------------------------------------------------------------
+
+    def _normalize_custom_skill_row(self, row: dict[str, Any]) -> dict[str, Any]:
+        skill_id = str(row.get("skill_id") or row.get("id") or "").strip()
+        kw_raw = (
+            row.get("trigger_keywords")
+            if row.get("trigger_keywords") is not None
+            else row.get("keywords")
+        )
+        keywords: list[str] = []
+        if isinstance(kw_raw, list):
+            keywords = [str(k).strip() for k in kw_raw if str(k).strip()]
+        elif isinstance(kw_raw, str) and kw_raw.strip():
+            parsed_kw = _parse_maybe_json(kw_raw, list)
+            if parsed_kw:
+                keywords = [str(k).strip() for k in parsed_kw if str(k).strip()]
+            else:
+                keywords = [part.strip() for part in re.split(r"[,\n]+", kw_raw) if part.strip()]
+
+        if "enabled" in row and row["enabled"] is not None:
+            enabled = bool(row["enabled"])
+        elif "is_active" in row and row["is_active"] is not None:
+            enabled = bool(row["is_active"])
+        else:
+            enabled = True
+
+        return {
+            "id": skill_id,
+            "name": str(row.get("name") or row.get("title") or "Untitled Custom Skill").strip(),
+            "description": str(row.get("description") or "").strip(),
+            "trigger_keywords": keywords,
+            "system_instructions": str(
+                row.get("system_instructions")
+                or row.get("instructions")
+                or ""
+            ).strip(),
+            "enabled": enabled,
+            "category": str(row.get("category") or "custom").strip(),
+            "builtin": False,
+            "tier_required": "free",
+            "downloadable_ext": ".md",
+            "created_at": str(row.get("created_at") or ""),
+            "updated_at": str(row.get("updated_at") or row.get("created_at") or ""),
+        }
+
+    def _find_custom_skill_raw(self, skill_id: str) -> tuple[dict[str, Any], dict[str, Any]] | None:
+        if not self.configured or not skill_id:
+            return None
+        cols = self._introspect_table_columns("custom_skills")
+
+        if cols is None or "skill_id" in cols:
+            rows = self._rest_select("custom_skills", params={"skill_id": f"eq.{skill_id}", "limit": "1"})
+            if rows:
+                return self._normalize_custom_skill_row(rows[0]), rows[0]
+
+        if cols is None or "id" in cols:
+            id_prop = cols.get("id") if cols else None
+            ok, coerced = _coerce_value_for_prop(skill_id, id_prop)
+            if ok and coerced is not None:
+                rows = self._rest_select("custom_skills", params={"id": f"eq.{coerced}", "limit": "1"})
+                if rows:
+                    return self._normalize_custom_skill_row(rows[0]), rows[0]
+
+        return None
+
+    def list_custom_skills(self, limit: int = 100) -> list[dict[str, Any]] | None:
+        """List custom RF skills from ``custom_skills``, sorted newest-first."""
+        if not self.configured:
+            return None
+        rows = self._rest_select("custom_skills", params={"limit": str(limit)})
+        if rows is None:
+            return None
+        normalized = [self._normalize_custom_skill_row(r) for r in rows]
+        normalized = [item for item in normalized if item.get("id")]
+        normalized.sort(key=lambda item: item.get("updated_at") or "", reverse=True)
+        return normalized
+
+    def get_custom_skill(self, skill_id: str) -> dict[str, Any] | None:
+        """Fetch a single custom RF skill from ``custom_skills`` by ``skill_id`` or ``id``."""
+        found = self._find_custom_skill_raw(skill_id)
+        return found[0] if found else None
+
+    def upsert_custom_skill(self, skill: dict[str, Any]) -> dict[str, Any] | None:
+        """Insert or update a custom RF skill row in ``custom_skills``."""
+        if not self.configured or not isinstance(skill, dict):
+            return None
+        sid = str(skill.get("skill_id") or skill.get("id") or "").strip()
+        if not sid:
+            return None
+
+        now_iso = _utc_now_iso()
+        existing = self._find_custom_skill_raw(sid)
+        keywords = skill.get("trigger_keywords")
+        if keywords is None:
+            keywords = skill.get("keywords") or []
+
+        field_specs: list[tuple[tuple[str, ...], Any]] = [
+            (("skill_id", "id"), sid),
+            (("name", "title"), str(skill.get("name") or skill.get("title") or "Untitled Custom Skill").strip()),
+            (("description",), str(skill.get("description") or "").strip()),
+            (("trigger_keywords", "keywords"), list(keywords) if isinstance(keywords, list) else keywords),
+            (
+                ("system_instructions", "instructions"),
+                str(skill.get("system_instructions") or skill.get("instructions") or "").strip(),
+            ),
+            (("enabled", "is_active"), bool(skill.get("enabled", True))),
+            (("category",), str(skill.get("category") or "custom").strip()),
+            (("updated_at",), skill.get("updated_at") or now_iso),
+        ]
+
+        if existing is not None:
+            raw_row = existing[1]
+            if raw_row.get("id") is not None:
+                match_params = {"id": f"eq.{raw_row['id']}"}
+            else:
+                cols = self._introspect_table_columns("custom_skills")
+                id_col = self._resolve_column_name("custom_skills", ("skill_id", "id"), cols=cols) or "skill_id"
+                match_params = {id_col: f"eq.{sid}"}
+            updated = self._rest_update("custom_skills", match_params, field_specs, skip_none=True)
+            if updated:
+                return self._normalize_custom_skill_row(updated[0])
+            return None
+
+        field_specs.append((("created_at",), skill.get("created_at") or now_iso))
+        inserted = self._rest_insert("custom_skills", field_specs, skip_none=True)
+        if inserted is not None:
+            return self._normalize_custom_skill_row(inserted)
+        return None
+
+    def delete_custom_skill(self, skill_id: str) -> bool:
+        """Delete a custom RF skill row from ``custom_skills``."""
+        if not self.configured or not skill_id:
+            return False
+        existing = self._find_custom_skill_raw(skill_id)
+        if existing is not None:
+            raw_row = existing[1]
+            if raw_row.get("id") is not None:
+                return self._rest_delete("custom_skills", {"id": f"eq.{raw_row['id']}"})
+            if raw_row.get("skill_id"):
+                return self._rest_delete("custom_skills", {"skill_id": f"eq.{raw_row['skill_id']}"})
+        cols = self._introspect_table_columns("custom_skills")
+        id_col = self._resolve_column_name("custom_skills", ("skill_id", "id"), cols=cols) or "skill_id"
+        return self._rest_delete("custom_skills", {id_col: f"eq.{skill_id}"})
 
 
 __all__ = [

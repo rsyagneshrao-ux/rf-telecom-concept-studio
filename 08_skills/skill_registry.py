@@ -81,16 +81,29 @@ class SkillRegistry:
             self._register_builtins()
 
     def _register_builtins(self) -> None:
-        """Auto-register built-in RF Pro skills (`hfss_pyaedt` and `deep_research`)."""
+        """Auto-register all 5 built-in RF Pro skills."""
         if __package__:
             from .deep_research_skill import DeepResearchSkill
             from .hfss_pyaedt_skill import HFSSPyAEDTSkill
+            from .rf_pro_skills import (
+                PyAEDTSetupWizardSkill,
+                SmithLMatchStubSkill,
+                TouchstonePostProcessorSkill,
+            )
         else:
             from deep_research_skill import DeepResearchSkill  # type: ignore
             from hfss_pyaedt_skill import HFSSPyAEDTSkill  # type: ignore
+            from rf_pro_skills import (  # type: ignore
+                PyAEDTSetupWizardSkill,
+                SmithLMatchStubSkill,
+                TouchstonePostProcessorSkill,
+            )
 
         self.register(HFSSPyAEDTSkill())
         self.register(DeepResearchSkill())
+        self.register(PyAEDTSetupWizardSkill())
+        self.register(TouchstonePostProcessorSkill())
+        self.register(SmithLMatchStubSkill())
 
     def register(self, skill: BaseRFSkill) -> None:
         """Register (or replace) a skill instance by its `metadata.id`."""

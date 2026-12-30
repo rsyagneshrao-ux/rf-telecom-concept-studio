@@ -80,6 +80,8 @@ def _render_figures(analysis: dict[str, Any], tmp_dir: Path) -> tuple[Path, Path
     s11_matched = np.array(l_match["matched_s11_db_sweep"], dtype=float)
     vswr_raw = np.array(sweeps["vswr"], dtype=float)
     s21_db = sweeps.get("s21_db")
+    s31_db = sweeps.get("s31_db")
+    s41_db = sweeps.get("s41_db")
 
     with _MPL_LOCK:
         # 1. Smith Chart Figure
@@ -137,14 +139,18 @@ def _render_figures(analysis: dict[str, Any], tmp_dir: Path) -> tuple[Path, Path
         ax1.grid(True, linestyle=":", alpha=0.55)
         ax1.legend(loc="lower right", fontsize=7.5, frameon=True)
 
-        # Bottom panel: S21 isolation (2-port) or VSWR (1-port)
-        if s21_db is not None and analysis["n_ports"] == 2:
-            ax2.plot(freqs, np.array(s21_db, dtype=float), color="#7c3aed", linewidth=1.8, label="Mutual Coupling |S21| (dB)")
-            ax2.axhline(-15.0, color="#f59e0b", linewidth=0.9, linestyle=":", label="-15 dB Isolation Ref")
+        # Bottom panel: S21/S31/S41 isolation (multi-port) or VSWR (1-port)
+        if s21_db is not None and analysis["n_ports"] >= 2:
+            ax2.plot(freqs, np.array(s21_db, dtype=float), color="#0284c7", linewidth=1.8, label="|S21| (dB)")
+            if s31_db is not None:
+                ax2.plot(freqs, np.array(s31_db, dtype=float), color="#059669", linewidth=1.6, label="|S31| (dB)")
+            if s41_db is not None:
+                ax2.plot(freqs, np.array(s41_db, dtype=float), color="#7c3aed", linewidth=1.6, label="|S41| (dB)")
+            ax2.axhline(-15.0, color="#d97706", linewidth=0.9, linestyle=":", label="-15 dB Isolation Ref")
             ax2.axvline(kpis["f0_ghz"], color="#64748b", linewidth=0.8, linestyle="-.")
-            ax2.set_ylabel("|S21| (dB)", fontsize=9, fontweight="bold")
+            ax2.set_ylabel("Coupling |Sij| (dB)", fontsize=9, fontweight="bold")
             ax2.grid(True, linestyle=":", alpha=0.55)
-            ax2.legend(loc="lower right", fontsize=7.5, frameon=True)
+            ax2.legend(loc="lower right", ncol=2, fontsize=7.2, frameon=True)
         else:
             vswr_clipped = np.clip(vswr_raw, 1.0, 10.0)
             ax2.plot(freqs, vswr_clipped, color="#ea580c", linewidth=1.8, label="Raw VSWR")
@@ -278,12 +284,30 @@ def build_touchstone_pdf_report(analysis: dict[str, Any], output_path: Path | st
             ],
         ]
         if analysis["n_ports"] == 2 and kpis.get("isolation_at_f0_db") is not None:
+            dg_txt = f" | DG: {kpis['dg_at_f0_db']:.3f} dB" if kpis.get("dg_at_f0_db") is not None else ""
             kpi_rows.append(
                 [
                     "Port Isolation at f0",
                     f"{kpis['isolation_at_f0_db']:.2f} dB (min S21: {kpis['min_s21_db']:.2f} dB)",
-                    "MIMO ECC at f0",
-                    f"{kpis['ecc_at_f0']:.5f}",
+                    "MIMO ECC / DG at f0",
+                    f"{kpis['ecc_at_f0']:.5f}{dg_txt}",
+                ]
+            )
+        elif analysis["n_ports"] == 4 and kpis.get("worst_isolation_at_f0_db") is not None:
+            kpi_rows.append(
+                [
+                    "4-Port Isolations (f0)",
+                    f"S21 {kpis['isolation_at_f0_db']:.1f} / S31 {kpis['isolation_31_at_f0_db']:.1f} / S41 {kpis['isolation_41_at_f0_db']:.1f} dB",
+                    "Worst Iso / Max ECC",
+                    f"{kpis['worst_isolation_at_f0_db']:.2f} dB / {kpis['max_ecc_at_f0']:.5f}",
+                ]
+            )
+            kpi_rows.append(
+                [
+                    "Min Diversity Gain (f0)",
+                    f"{kpis['min_dg_at_f0_db']:.4f} dB",
+                    "ECC (1-2) / DG (1-2)",
+                    f"{kpis['ecc_at_f0']:.5f} / {kpis['dg_at_f0_db']:.4f} dB",
                 ]
             )
 

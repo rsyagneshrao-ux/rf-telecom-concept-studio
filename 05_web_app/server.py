@@ -5,15 +5,17 @@ Key capabilities:
   ``concept.json``, ``motion_interactive.html``, and ``chat_history.json`` by default —
   never building PDF, DOCX, video, GIF, or Anki CSV unless explicitly requested.
 - Multi-Provider Free AI Router & BYOK: Delegates reasoning to ``01_explainer/model_router.py``
-  (Gemini Thinking + Google Search Grounding, Groq fast fallback, OpenRouter fallback, or
-  transparent offline synthesis), honoring optional ``X-Gemini-Key``, ``X-Groq-Key``, and
-  ``X-OpenRouter-Key`` headers without ever logging or persisting user keys.
+  (Gemini Thinking + Google Search Grounding, OpenAI ChatGPT, Groq fast fallback, OpenRouter
+  fallback, or transparent offline synthesis), honoring optional ``X-Gemini-Key``,
+  ``X-OpenAI-Key``, ``X-Groq-Key``, and ``X-OpenRouter-Key`` headers without ever logging or
+  persisting user keys.
 - Simplified 2-Plan Access & Direct UPI Billing: Free (₹0 / forever — 60 fps animations always
   free!) vs. Pro Plan (₹299 / 3 months, or ₹49 / 3 months for Verified Students) with Direct
   UPI QR code payments, Student ID/Fee Receipt verification, private ``/admin`` owner approval
   panel, and 90-day ``RFPRO-XXXX-XXXX`` access codes.
-- Touchstone (.s1p/.s2p) Analyzer & Pro Skills (PyAEDT / Deep Research): Wired cleanly via
-  ``importlib.import_module`` with graceful handling for parallel sibling modules.
+- Touchstone (.s1p/.s2p/.s4p) Analyzer + Python Exporter, Workspace Projects, Custom Skills
+  Hub, and Plugins & Connectors: Wired cleanly via ``importlib.import_module`` and
+  ``workspace_store`` with graceful handling for parallel sibling modules.
 """
 
 from __future__ import annotations
@@ -39,7 +41,7 @@ from fastapi.responses import FileResponse, JSONResponse, Response
 from fastapi.staticfiles import StaticFiles
 from pydantic import BaseModel, Field
 
-from . import billing_store, plans
+from . import billing_store, plans, workspace_store
 from .rate_limiter import rate_limiter
 
 WEB_APP_DIR = Path(__file__).resolve().parent
@@ -190,12 +192,18 @@ class GenerateRequest(BaseModel):
     mode: str = Field(default="fast")
     generate_mp4: bool = False
     force: bool = False
+    provider: str | None = None
+    model: str | None = None
+    project_id: str | None = None
 
 
 class ChatRequest(BaseModel):
     message: str = Field(..., min_length=1, max_length=4000)
     slug: str | None = None
     mode: str = Field(default="fast")
+    provider: str | None = None
+    model: str | None = None
+    project_id: str | None = None
 
 
 class DevTierRequest(BaseModel):
@@ -224,6 +232,62 @@ class SkillRunRequest(BaseModel):
     query: str = Field(..., min_length=2, max_length=2000)
     skill_id: str | None = None
     params: dict[str, Any] | None = None
+    project_id: str | None = None
+    provider: str | None = None
+    model: str | None = None
+
+
+class ProjectCreateRequest(BaseModel):
+    name: str = Field(..., max_length=160)
+    description: str = Field(default="", max_length=2000)
+    substrate: str = Field(default="Rogers RO4350B", max_length=200)
+    target_band: str = Field(default="3.5 GHz (5G n78)", max_length=200)
+    solver: str = Field(default="Ansys HFSS", max_length=200)
+    instructions: str = Field(default="", max_length=8000)
+
+
+class ProjectUpdateRequest(BaseModel):
+    name: str | None = Field(default=None, max_length=160)
+    description: str | None = Field(default=None, max_length=2000)
+    substrate: str | None = Field(default=None, max_length=200)
+    target_band: str | None = Field(default=None, max_length=200)
+    solver: str | None = Field(default=None, max_length=200)
+    instructions: str | None = Field(default=None, max_length=8000)
+    threads: list[dict[str, Any]] | None = None
+    scans: list[dict[str, Any]] | None = None
+    scripts: list[dict[str, Any]] | None = None
+
+
+class ProjectLinkRequest(BaseModel):
+    item_type: str = Field(..., min_length=1, max_length=32)
+    item: dict[str, Any]
+
+
+class CustomSkillCreateRequest(BaseModel):
+    name: str = Field(..., max_length=160)
+    description: str = Field(default="", max_length=1000)
+    trigger_keywords: list[str] | str = Field(default_factory=list)
+    system_instructions: str = Field(..., max_length=12000)
+    enabled: bool = True
+    category: str = Field(default="custom", max_length=64)
+
+
+class CustomSkillUpdateRequest(BaseModel):
+    name: str | None = Field(default=None, max_length=160)
+    description: str | None = Field(default=None, max_length=1000)
+    trigger_keywords: list[str] | str | None = None
+    system_instructions: str | None = Field(default=None, max_length=12000)
+    enabled: bool | None = None
+    category: str | None = Field(default=None, max_length=64)
+
+
+class SkillToggleRequest(BaseModel):
+    enabled: bool
+
+
+class PluginUpdateRequest(BaseModel):
+    enabled: bool | None = None
+    config: dict[str, Any] | None = None
 
 
 def _utc_now_iso() -> str:
@@ -242,6 +306,13 @@ def _normalize_mode(mode: str | None) -> str:
     return "fast"
 
 
+def _normalize_pref(val: str | None) -> str | None:
+    cleaned = (val or "").strip()
+    if not cleaned or cleaned.lower() == "auto":
+        return None
+    return cleaned
+
+
 def _extract_byok_keys(request: Request | None) -> dict[str, str]:
     """Read optional BYOK headers without ever logging or storing them."""
     if request is None:
@@ -249,6 +320,7 @@ def _extract_byok_keys(request: Request | None) -> dict[str, str]:
     out: dict[str, str] = {}
     mapping = (
         ("gemini", "X-Gemini-Key"),
+        ("openai", "X-OpenAI-Key"),
         ("groq", "X-Groq-Key"),
         ("openrouter", "X-OpenRouter-Key"),
     )
@@ -318,24 +390,41 @@ def _get_storage() -> Any | None:
         return None
 
 
-def _get_provider_status(byok_keys: dict[str, str] | None = None) -> dict[str, Any]:
+def _get_provider_status(
+    byok_keys: dict[str, str] | None = None,
+    preferred_provider: str | None = None,
+    preferred_model: str | None = None,
+) -> dict[str, Any]:
+    pref_provider = _normalize_pref(preferred_provider)
+    pref_model = _normalize_pref(preferred_model)
     router = _optional_import("01_explainer.model_router")
     if router is not None and hasattr(router, "get_provider_status"):
         try:
-            return router.get_provider_status(byok_keys=byok_keys or None)
+            return router.get_provider_status(
+                byok_keys=byok_keys or None,
+                preferred_provider=pref_provider,
+                preferred_model=pref_model,
+            )
         except Exception:
             pass
     base = gemini_engine.get_gemini_status()
+    active = "gemini" if base.get("configured") else "offline"
     return {
-        "active_provider": "gemini" if base.get("configured") else "offline",
+        "active_provider": active,
+        "selected_provider": pref_provider or active,
         "configured": bool(base.get("configured")),
         "has_api_key": bool(base.get("has_api_key")),
         "sdk_installed": bool(base.get("sdk_installed")),
-        "model": base.get("model", "gemini-2.5-pro"),
+        "model": pref_model or base.get("model", "gemini-2.5-pro"),
         "providers": {
             "gemini": bool(base.get("configured")),
+            "openai": False,
             "groq": False,
             "openrouter": False,
+        },
+        "available_models": {
+            "gemini": ["gemini-2.5-pro", "gemini-2.5-flash"],
+            "openai": ["gpt-4o", "gpt-4o-mini", "o3-mini"],
         },
         "env_path": base.get("env_path", str(PROJECT_ROOT / ".env")),
         "example_path": base.get("example_path", str(PROJECT_ROOT / ".env.example")),
@@ -364,7 +453,12 @@ def _route_ai_chat(
     history: list[dict[str, Any]],
     is_followup: bool,
     byok_keys: dict[str, str],
+    extra_context: str = "",
+    preferred_provider: str | None = None,
+    preferred_model: str | None = None,
 ) -> dict[str, Any]:
+    pref_provider = _normalize_pref(preferred_provider)
+    pref_model = _normalize_pref(preferred_model)
     router = _optional_import("01_explainer.model_router")
     if router is not None and hasattr(router, "route_chat"):
         res = router.route_chat(
@@ -374,6 +468,9 @@ def _route_ai_chat(
             history=history,
             is_followup=is_followup,
             byok_keys=byok_keys or None,
+            extra_context=extra_context,
+            preferred_provider=pref_provider,
+            preferred_model=pref_model,
         )
         res.setdefault("citations", [])
         return res
@@ -765,7 +862,12 @@ def _list_saved_topics() -> list[dict[str, Any]]:
     return entries
 
 
-def _build_topic_detail(slug: str, byok_keys: dict[str, str] | None = None) -> dict[str, Any]:
+def _build_topic_detail(
+    slug: str,
+    byok_keys: dict[str, str] | None = None,
+    preferred_provider: str | None = None,
+    preferred_model: str | None = None,
+) -> dict[str, Any]:
     bundle_dir = _resolve_bundle_dir(slug)
     concept, mtime_ns = _load_concept(bundle_dir)
     updated_iso = datetime.fromtimestamp(mtime_ns / 1e9, tz=timezone.utc).isoformat()
@@ -777,7 +879,11 @@ def _build_topic_detail(slug: str, byok_keys: dict[str, str] | None = None) -> d
         "keyframes": _collect_keyframes(slug, bundle_dir, concept),
         "chat_history": _load_chat_history(bundle_dir),
         "markdown_text": _get_markdown_text(bundle_dir, concept),
-        "gemini_status": _get_provider_status(byok_keys),
+        "gemini_status": _get_provider_status(
+            byok_keys,
+            preferred_provider=preferred_provider,
+            preferred_model=preferred_model,
+        ),
         "updated_at": updated_iso,
     }
 
@@ -1222,6 +1328,9 @@ def serve_index() -> FileResponse:
 
 @app.get("/favicon.ico", include_in_schema=False)
 def serve_favicon() -> Response:
+    logo_path = STATIC_DIR / "assets" / "logo.png"
+    if logo_path.is_file():
+        return FileResponse(logo_path, media_type="image/png")
     return Response(status_code=204)
 
 
@@ -1231,12 +1340,20 @@ def health_check() -> dict[str, str]:
 
 
 @app.get("/api/status")
-def api_status(request: Request) -> dict[str, Any]:
+def api_status(
+    request: Request,
+    provider: str | None = Query(default=None),
+    model: str | None = Query(default=None),
+) -> dict[str, Any]:
     byok = _extract_byok_keys(request)
     pro_access = _active_pro_access(request)
     tier = _active_tier(request)
     has_byok = bool(byok)
-    provider = _get_provider_status(byok)
+    provider_status = _get_provider_status(
+        byok,
+        preferred_provider=provider,
+        preferred_model=model,
+    )
     storage = _get_storage()
     storage_status = (
         storage.get_status()
@@ -1252,7 +1369,7 @@ def api_status(request: Request) -> dict[str, Any]:
     quota = rate_limiter.peek_usage(_client_key(request), tier, has_byok=has_byok)
     upi_id, upi_configured = billing_store.get_owner_upi_id()
     return {
-        **provider,
+        **provider_status,
         "dev_mode": plans.is_dev_mode(),
         "active_tier": tier,
         "pro_access": pro_access,
@@ -1511,6 +1628,9 @@ async def _handle_new_concept(
     force: bool,
     tier_id: str,
     byok_keys: dict[str, str],
+    preferred_provider: str | None = None,
+    preferred_model: str | None = None,
+    project_id: str | None = None,
 ) -> dict[str, Any]:
     """Shared fast-chat-first pipeline for POST /api/generate and new POST /api/chat threads."""
     requested_exports = _detect_exports(message)
@@ -1538,6 +1658,14 @@ async def _handle_new_concept(
         exported = await asyncio.to_thread(_build_single_artifact_locked, slug, fmt, tier_id)
         generated_downloads.append(exported)
 
+    clean_project_id = (project_id or "").strip() or None
+    extra_context = ""
+    if clean_project_id:
+        try:
+            extra_context = workspace_store.build_project_context_prompt(clean_project_id)
+        except Exception:
+            extra_context = ""
+
     history = _load_chat_history(bundle_dir)
 
     if not cached or not history or requested_exports or mode == "deep_research":
@@ -1549,6 +1677,9 @@ async def _handle_new_concept(
             history=[],
             is_followup=False,
             byok_keys=byok_keys,
+            extra_context=extra_context,
+            preferred_provider=preferred_provider,
+            preferred_model=preferred_model,
         )
         user_turn = _make_turn("user", message, is_initial_concept=True)
         assistant_turn = _make_turn(
@@ -1572,14 +1703,33 @@ async def _handle_new_concept(
 
     await asyncio.to_thread(_persist_concept_to_cloud, slug, bundle_dir, concept)
 
-    detail = _build_topic_detail(slug, byok_keys=byok_keys)
+    if clean_project_id:
+        try:
+            workspace_store.link_project_item(
+                clean_project_id,
+                "thread",
+                {"slug": slug, "title": concept.get("topic_title", slug)},
+            )
+        except Exception:
+            pass
+
+    detail = _build_topic_detail(
+        slug,
+        byok_keys=byok_keys,
+        preferred_provider=preferred_provider,
+        preferred_model=preferred_model,
+    )
     return {
         "slug": slug,
         "cached": cached,
         "topic": detail,
         "assistant_turn": assistant_turn,
         "generated_downloads": generated_downloads,
-        "gemini_status": _get_provider_status(byok_keys),
+        "gemini_status": _get_provider_status(
+            byok_keys,
+            preferred_provider=preferred_provider,
+            preferred_model=preferred_model,
+        ),
         "active_tier": tier_id,
     }
 
@@ -1617,6 +1767,9 @@ async def generate_topic(req: GenerateRequest, request: Request) -> Any:
         force=req.force,
         tier_id=tier,
         byok_keys=byok,
+        preferred_provider=req.provider,
+        preferred_model=req.model,
+        project_id=req.project_id,
     )
     if isinstance(res, dict):
         res["quota"] = quota
@@ -1659,6 +1812,9 @@ async def chat_endpoint(req: ChatRequest, request: Request) -> Any:
             force=False,
             tier_id=tier,
             byok_keys=byok,
+            preferred_provider=req.provider,
+            preferred_model=req.model,
+            project_id=req.project_id,
         )
         if isinstance(res, dict):
             res["quota"] = quota
@@ -1681,6 +1837,14 @@ async def chat_endpoint(req: ChatRequest, request: Request) -> Any:
     for fmt in requested_exports:
         exported = await asyncio.to_thread(_build_single_artifact_locked, slug, fmt, tier)
         generated_downloads.append(exported)
+
+    clean_project_id = (req.project_id or "").strip() or None
+    extra_context = ""
+    if clean_project_id:
+        try:
+            extra_context = workspace_store.build_project_context_prompt(clean_project_id)
+        except Exception:
+            extra_context = ""
 
     user_turn = _make_turn("user", msg, is_initial_concept=False)
 
@@ -1708,6 +1872,9 @@ async def chat_endpoint(req: ChatRequest, request: Request) -> Any:
             history=history,
             is_followup=True,
             byok_keys=byok,
+            extra_context=extra_context,
+            preferred_provider=req.provider,
+            preferred_model=req.model,
         )
         assistant_turn = _make_turn(
             "assistant",
@@ -1725,6 +1892,16 @@ async def chat_endpoint(req: ChatRequest, request: Request) -> Any:
     _save_chat_history(bundle_dir, history)
     await asyncio.to_thread(_persist_concept_to_cloud, slug, bundle_dir, concept)
 
+    if clean_project_id:
+        try:
+            workspace_store.link_project_item(
+                clean_project_id,
+                "thread",
+                {"slug": slug, "title": concept.get("topic_title", slug)},
+            )
+        except Exception:
+            pass
+
     return {
         "slug": slug,
         "user_turn": user_turn,
@@ -1732,7 +1909,11 @@ async def chat_endpoint(req: ChatRequest, request: Request) -> Any:
         "generated_downloads": generated_downloads,
         "downloads": _collect_downloads(slug, bundle_dir),
         "chat_history": history,
-        "gemini_status": _get_provider_status(byok),
+        "gemini_status": _get_provider_status(
+            byok,
+            preferred_provider=req.provider,
+            preferred_model=req.model,
+        ),
         "active_tier": tier,
         "quota": quota,
     }
@@ -1860,7 +2041,7 @@ def serve_keyframe_image(slug: str, name: str) -> FileResponse:
 
 
 # ---------------------------------------------------------------------------
-# Touchstone (.s1p / .s2p) Analyzer & Smith Chart Matching Endpoints
+# Touchstone (.s1p / .s2p / .s4p) Analyzer & Smith Chart Matching Endpoints
 # ---------------------------------------------------------------------------
 @app.get("/api/rf/samples")
 def list_rf_samples(request: Request) -> dict[str, Any]:
@@ -1881,6 +2062,13 @@ def list_rf_samples(request: Request) -> dict[str, Any]:
                 "label": "3.5 GHz 5G MIMO 2-Port (.s2p)",
                 "description": "2-port 5G n78 MIMO array sample",
                 "n_ports": 2,
+            },
+            {
+                "id": "mimo4",
+                "filename": "mimo_4port_3p5ghz.s4p",
+                "label": "3.50 GHz 5G n78 4-Port MIMO Antenna Array (.s4p)",
+                "description": "4-port 5G n78 MIMO antenna array sample with multi-port isolation & ECC",
+                "n_ports": 4,
             },
         ]
     else:
@@ -1923,9 +2111,13 @@ async def analyze_touchstone_endpoint(request: Request) -> Any:
     content_type = (request.headers.get("content-type") or "").lower()
     raw_body = await request.body()
     if not raw_body:
-        raise HTTPException(status_code=400, detail="Empty request body; upload a .s1p/.s2p file or JSON {filename, content}.")
+        raise HTTPException(
+            status_code=400,
+            detail="Empty request body; upload a .s1p/.s2p/.s4p file or JSON {filename, content}.",
+        )
 
     filename = request.query_params.get("filename") or "upload.s1p"
+    project_id = (request.query_params.get("project_id") or "").strip() or None
     text_content: str | None = None
 
     if "application/json" in content_type:
@@ -1937,6 +2129,8 @@ async def analyze_touchstone_endpoint(request: Request) -> Any:
             raise HTTPException(status_code=400, detail="JSON body must include non-empty 'content' field.")
         filename = Path(str(payload.get("filename") or filename)).name
         text_content = str(payload["content"])
+        if payload.get("project_id"):
+            project_id = str(payload["project_id"]).strip() or project_id
     elif "multipart/form-data" in content_type:
         parsed = _parse_multipart_upload(request.headers.get("content-type") or "", raw_body)
         if parsed is None:
@@ -1951,7 +2145,75 @@ async def analyze_touchstone_endpoint(request: Request) -> Any:
         raise HTTPException(status_code=400, detail=f"Touchstone analysis failed: {exc}") from exc
 
     _save_rf_analysis(analysis)
+
+    if project_id:
+        try:
+            kpis = analysis.get("kpis") or {}
+            workspace_store.link_project_item(
+                project_id,
+                "scan",
+                {
+                    "analysis_id": analysis["analysis_id"],
+                    "filename": analysis["filename"],
+                    "n_ports": analysis["n_ports"],
+                    "f0_ghz": kpis.get("f0_ghz"),
+                    "min_s11_db": kpis.get("min_s11_db"),
+                },
+            )
+        except Exception:
+            pass
+
     return analysis
+
+
+@app.post("/api/rf/script/{analysis_id}")
+async def build_rf_postprocessing_script(analysis_id: str, request: Request) -> Any:
+    tier = _active_tier(request)
+    if not plans.has_feature(tier, "touchstone_analyzer"):
+        return _upgrade_response(tier, "touchstone_analyzer")
+
+    analysis = _load_rf_analysis(analysis_id)
+    ta_mod = _require_optional("07_rf_analyzer.touchstone_analyzer", "Touchstone Analyzer")
+    try:
+        script_filename, script_source = await asyncio.to_thread(
+            ta_mod.generate_postprocessing_script,
+            analysis,
+        )
+    except Exception as exc:
+        raise HTTPException(status_code=500, detail=f"Post-processing script generation failed: {exc}") from exc
+
+    safe_filename = Path(str(script_filename)).name
+    return {
+        "analysis_id": analysis_id,
+        "filename": safe_filename,
+        "code": script_source,
+        "size_bytes": len(script_source.encode("utf-8")),
+        "download_url": f"/api/rf/script/{analysis_id}/download",
+    }
+
+
+@app.get("/api/rf/script/{analysis_id}/download")
+async def download_rf_postprocessing_script(analysis_id: str, request: Request) -> Any:
+    tier = _active_tier(request)
+    if not plans.has_feature(tier, "touchstone_analyzer"):
+        return _upgrade_response(tier, "touchstone_analyzer")
+
+    analysis = _load_rf_analysis(analysis_id)
+    ta_mod = _require_optional("07_rf_analyzer.touchstone_analyzer", "Touchstone Analyzer")
+    try:
+        script_filename, script_source = await asyncio.to_thread(
+            ta_mod.generate_postprocessing_script,
+            analysis,
+        )
+    except Exception as exc:
+        raise HTTPException(status_code=500, detail=f"Post-processing script generation failed: {exc}") from exc
+
+    safe_filename = Path(str(script_filename)).name
+    return Response(
+        content=script_source.encode("utf-8"),
+        media_type="text/x-python; charset=utf-8",
+        headers={"Content-Disposition": f'attachment; filename="{safe_filename}"'},
+    )
 
 
 @app.post("/api/rf/report/{analysis_id}/pdf")
@@ -2003,17 +2265,17 @@ def download_rf_pdf_report(analysis_id: str, request: Request) -> Any:
 
 
 # ---------------------------------------------------------------------------
-# Pro RF & Telecom Skills Endpoints (RF Pro tier)
+# Pro RF & Telecom Skills Hub & Custom Skills Endpoints
 # ---------------------------------------------------------------------------
 @app.get("/api/skills")
 def list_pro_skills(request: Request) -> dict[str, Any]:
     tier = _active_tier(request)
     reg = _optional_import("08_skills.skill_registry")
     if reg is None:
-        skills = [
+        raw_skills = [
             {
                 "id": "hfss_pyaedt",
-                "name": "Ansys HFSS & PyAEDT Automation",
+                "name": "HFSS Optimetrics & PSO Optimizer",
                 "category": "em_automation",
                 "tier_required": "pro",
                 "description": "Generates parameterized PyAEDT Hfss Python scripts with Optimetrics and PSO optimization hooks.",
@@ -2021,20 +2283,104 @@ def list_pro_skills(request: Request) -> dict[str, Any]:
             },
             {
                 "id": "deep_research",
-                "name": "Deep RF Research & Substrate Trade-Off",
+                "name": "Deep EMFT & Datasheet Analyzer",
                 "category": "research",
                 "tier_required": "pro",
                 "description": "Multi-step RF trade-off matrices, tolerance sensitivity & VNA lab debugging playbooks.",
                 "downloadable_ext": ".md",
             },
+            {
+                "id": "pyaedt_wizard",
+                "name": "PyAEDT Setup & Troubleshooting Wizard",
+                "category": "em_automation",
+                "tier_required": "pro",
+                "description": "Diagnoses Ansys HFSS port/boundary setups and builds ready-to-run PyAEDT templates.",
+                "downloadable_ext": ".py",
+            },
+            {
+                "id": "touchstone_postproc",
+                "name": "Touchstone .s2p/.s4p Post-Processor",
+                "category": "measurement",
+                "tier_required": "pro",
+                "description": "Generates Python post-processing scripts for multi-port S-parameters, ECC, and Diversity Gain.",
+                "downloadable_ext": ".py",
+            },
+            {
+                "id": "smith_lmatch_stub",
+                "name": "Smith Chart L-Match & Stub Automator",
+                "category": "matching",
+                "tier_required": "pro",
+                "description": "Synthesizes lumped L-section and microstrip single-stub matching networks with Python plots.",
+                "downloadable_ext": ".py",
+            },
         ]
     else:
-        skills = reg.list_skills()
+        raw_skills = reg.list_skills()
+
+    toggles = workspace_store.get_skill_toggles()
+    skills = [
+        {
+            **s,
+            "enabled": toggles.get(s["id"], True),
+            "builtin": True,
+        }
+        for s in raw_skills
+    ]
+    custom_skills = [
+        {**cs, "builtin": False}
+        for cs in workspace_store.list_custom_skills()
+    ]
     return {
         "skills": skills,
+        "custom_skills": custom_skills,
+        "toggles": toggles,
         "tier_required": "pro",
         "unlocked": plans.has_feature(tier, "pro_skills"),
     }
+
+
+@app.post("/api/skills/custom")
+def create_custom_skill_endpoint(req: CustomSkillCreateRequest) -> dict[str, Any]:
+    try:
+        return workspace_store.create_custom_skill(
+            name=req.name,
+            description=req.description,
+            trigger_keywords=req.trigger_keywords,
+            system_instructions=req.system_instructions,
+            enabled=req.enabled,
+            category=req.category,
+        )
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
+
+
+@app.put("/api/skills/custom/{skill_id}")
+@app.patch("/api/skills/custom/{skill_id}")
+def update_custom_skill_endpoint(skill_id: str, req: CustomSkillUpdateRequest) -> dict[str, Any]:
+    updates = req.model_dump(exclude_none=True)
+    try:
+        return workspace_store.update_custom_skill(skill_id, updates)
+    except LookupError as exc:
+        raise HTTPException(status_code=404, detail=str(exc)) from exc
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
+
+
+@app.delete("/api/skills/custom/{skill_id}")
+def delete_custom_skill_endpoint(skill_id: str) -> dict[str, Any]:
+    try:
+        workspace_store.delete_custom_skill(skill_id)
+    except LookupError as exc:
+        raise HTTPException(status_code=404, detail=str(exc)) from exc
+    return {"deleted": True, "skill_id": skill_id}
+
+
+@app.post("/api/skills/{skill_id}/toggle")
+def toggle_skill_endpoint(skill_id: str, req: SkillToggleRequest) -> dict[str, Any]:
+    try:
+        return workspace_store.set_skill_enabled(skill_id, req.enabled)
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
 
 
 @app.post("/api/skills/run")
@@ -2047,15 +2393,37 @@ async def run_pro_skill(req: SkillRunRequest, request: Request) -> Any:
             "Ansys HFSS PyAEDT Automation and Deep RF Research skills require the Pro Plan (₹299 / 3 months — or ₹49 / 3 months for Verified Students).",
         )
 
-    reg = _require_optional("08_skills.skill_registry", "RF Pro Skill Registry")
-    skill_id = (req.skill_id or "").strip() or reg.match_skill(req.query)
+    byok = _extract_byok_keys(request)
+    pref_provider = _normalize_pref(req.provider)
+    pref_model = _normalize_pref(req.model)
+    requested_skill_id = (req.skill_id or "").strip()
+    custom_skill = workspace_store.get_custom_skill(requested_skill_id) if requested_skill_id else None
 
-    try:
-        result = await asyncio.to_thread(reg.run_skill, skill_id, req.query, req.params)
-    except KeyError as exc:
-        raise HTTPException(status_code=404, detail=str(exc)) from exc
-    except Exception as exc:
-        raise HTTPException(status_code=500, detail=f"Skill execution failed: {exc}") from exc
+    if custom_skill is not None:
+        skill_id = custom_skill["id"]
+        try:
+            result = await asyncio.to_thread(
+                workspace_store.execute_custom_skill,
+                custom_skill,
+                req.query,
+                byok_keys=byok or None,
+                preferred_provider=pref_provider,
+                preferred_model=pref_model,
+            )
+        except ValueError as exc:
+            raise HTTPException(status_code=400, detail=str(exc)) from exc
+        except Exception as exc:
+            raise HTTPException(status_code=500, detail=f"Custom skill execution failed: {exc}") from exc
+    else:
+        reg = _require_optional("08_skills.skill_registry", "RF Pro Skill Registry")
+        skill_id = requested_skill_id or reg.match_skill(req.query)
+
+        try:
+            result = await asyncio.to_thread(reg.run_skill, skill_id, req.query, req.params)
+        except KeyError as exc:
+            raise HTTPException(status_code=404, detail=str(exc)) from exc
+        except Exception as exc:
+            raise HTTPException(status_code=500, detail=f"Skill execution failed: {exc}") from exc
 
     run_id = uuid.uuid4().hex[:12]
     run_dir = SKILL_RUNS_DIR / run_id
@@ -2081,10 +2449,28 @@ async def run_pro_skill(req: SkillRunRequest, request: Request) -> Any:
     _SKILL_RUNS[run_id] = record
     (run_dir / "meta.json").write_text(json.dumps(record, indent=2), encoding="utf-8")
 
+    download_url = f"/api/skills/download/{run_id}" if saved_artifact_path else None
+    clean_project_id = (req.project_id or "").strip() or None
+    if clean_project_id:
+        try:
+            workspace_store.link_project_item(
+                clean_project_id,
+                "script",
+                {
+                    "run_id": run_id,
+                    "skill_id": record["skill_id"],
+                    "title": result.get("title", ""),
+                    "artifact_filename": record["artifact_filename"],
+                    "download_url": download_url,
+                },
+            )
+        except Exception:
+            pass
+
     return {
         "run_id": run_id,
         **result,
-        "download_url": f"/api/skills/download/{run_id}" if saved_artifact_path else None,
+        "download_url": download_url,
     }
 
 
@@ -2116,3 +2502,118 @@ def download_pro_skill_artifact(run_id: str, request: Request) -> Any:
         filename=rec.get("artifact_filename") or fpath.name,
         content_disposition_type="attachment",
     )
+
+
+# ---------------------------------------------------------------------------
+# Workspace Projects Endpoints
+# ---------------------------------------------------------------------------
+@app.get("/api/projects")
+def list_workspace_projects() -> dict[str, Any]:
+    return workspace_store.list_projects()
+
+
+@app.post("/api/projects")
+def create_workspace_project(req: ProjectCreateRequest) -> dict[str, Any]:
+    try:
+        return workspace_store.create_project(
+            name=req.name,
+            description=req.description,
+            substrate=req.substrate,
+            target_band=req.target_band,
+            solver=req.solver,
+            instructions=req.instructions,
+        )
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
+
+
+@app.get("/api/projects/{project_id}")
+def get_workspace_project(project_id: str) -> dict[str, Any]:
+    project = workspace_store.get_project(project_id)
+    if project is None:
+        raise HTTPException(status_code=404, detail=f"Project {project_id!r} not found.")
+    return project
+
+
+@app.put("/api/projects/{project_id}")
+@app.patch("/api/projects/{project_id}")
+def update_workspace_project(project_id: str, req: ProjectUpdateRequest) -> dict[str, Any]:
+    updates = req.model_dump(exclude_none=True)
+    try:
+        return workspace_store.update_project(project_id, updates)
+    except LookupError as exc:
+        raise HTTPException(status_code=404, detail=str(exc)) from exc
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
+
+
+@app.delete("/api/projects/{project_id}")
+def delete_workspace_project(project_id: str) -> dict[str, Any]:
+    try:
+        workspace_store.delete_project(project_id)
+    except LookupError as exc:
+        raise HTTPException(status_code=404, detail=str(exc)) from exc
+    return {"deleted": True, "project_id": project_id}
+
+
+@app.post("/api/projects/{project_id}/link")
+def link_workspace_project_item(project_id: str, req: ProjectLinkRequest) -> dict[str, Any]:
+    try:
+        return workspace_store.link_project_item(project_id, req.item_type, req.item)
+    except LookupError as exc:
+        raise HTTPException(status_code=404, detail=str(exc)) from exc
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
+
+
+@app.get("/api/projects/{project_id}/export-zip")
+def export_workspace_project_zip(project_id: str) -> Response:
+    try:
+        zip_name, zip_bytes = workspace_store.build_project_export_zip(project_id)
+    except LookupError as exc:
+        raise HTTPException(status_code=404, detail=str(exc)) from exc
+    safe_zip_name = Path(str(zip_name)).name
+    return Response(
+        content=zip_bytes,
+        media_type="application/zip",
+        headers={"Content-Disposition": f'attachment; filename="{safe_zip_name}"'},
+    )
+
+
+# ---------------------------------------------------------------------------
+# Plugins & Connectors Endpoints
+# ---------------------------------------------------------------------------
+@app.get("/api/plugins")
+def list_workspace_plugins() -> dict[str, Any]:
+    return {"plugins": workspace_store.list_plugins()}
+
+
+@app.get("/api/plugins/hfss-bridge/script")
+def download_hfss_bridge_script() -> Response:
+    fname, code = workspace_store.generate_pyaedt_bridge_script()
+    safe_fname = Path(str(fname)).name
+    return Response(
+        content=code.encode("utf-8"),
+        media_type="text/x-python; charset=utf-8",
+        headers={"Content-Disposition": f'attachment; filename="{safe_fname}"'},
+    )
+
+
+@app.post("/api/plugins/custom-webhook/test")
+def test_custom_webhook_plugin() -> dict[str, Any]:
+    return workspace_store.validate_webhook_connector()
+
+
+@app.put("/api/plugins/{plugin_id}")
+@app.post("/api/plugins/{plugin_id}")
+def update_workspace_plugin(plugin_id: str, req: PluginUpdateRequest) -> dict[str, Any]:
+    try:
+        return workspace_store.update_plugin(
+            plugin_id,
+            enabled=req.enabled,
+            config=req.config,
+        )
+    except LookupError as exc:
+        raise HTTPException(status_code=404, detail=str(exc)) from exc
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc

@@ -1,4 +1,4 @@
-"""Touchstone RF KPI analyzer and analytical L-section impedance matching solver."""
+"""Touchstone RF KPI analyzer (1-, 2-, and 4-port MIMO) and analytical L-section matching solver."""
 
 from __future__ import annotations
 
@@ -79,6 +79,23 @@ def _compute_ecc(s11: complex, s21: complex, s12: complex, s22: complex) -> floa
     if denom <= 1e-12:
         return 1.0
     return max(0.0, min(1.0, num / denom))
+
+
+def _compute_ecc_nport(s_mat: list[list[complex]], i: int, j: int) -> float:
+    """General N-port S-parameter Envelope Correlation Coefficient (ECC) between ports i and j."""
+    n = len(s_mat)
+    num = abs(sum(s_mat[k][i].conjugate() * s_mat[k][j] for k in range(n))) ** 2
+    d_i = 1.0 - sum(abs(s_mat[k][i]) ** 2 for k in range(n))
+    d_j = 1.0 - sum(abs(s_mat[k][j]) ** 2 for k in range(n))
+    denom = d_i * d_j
+    if denom <= 1e-12:
+        return 1.0
+    return max(0.0, min(1.0, num / denom))
+
+
+def _compute_dg_db(ecc: float) -> float:
+    """Compute Diversity Gain (dB) from S-parameter ECC."""
+    return 10.0 * math.sqrt(max(0.0, 1.0 - ecc * ecc))
 
 
 def _reactance_to_component(x_ohm: float, omega0: float) -> dict[str, Any]:
@@ -366,16 +383,18 @@ def _solve_l_match(
 
 
 def analyze_touchstone(text: str, filename: str = "upload.s1p") -> dict[str, Any]:
-    """Analyze a Touchstone v1.0 file and synthesize an exact L-section matching network.
+    """Analyze a Touchstone v1.0 (.s1p/.s2p/.s4p) file and synthesize an exact L-section network.
 
-    Return dictionary conforms verbatim to ``studio_contract.json``.
+    Return dictionary conforms to ``studio_contract.json`` while adding 4-port MIMO KPIs
+    (S31/S41 isolation, N-port ECC, Diversity Gain, and pairwise ``mimo_pairs``).
     """
     parsed = parse_touchstone(text, filename=filename)
     freqs_ghz: list[float] = parsed["freqs_ghz"]
     s11: list[complex] = parsed["s11"]
     s21: list[complex] | None = parsed["s21"]
-    s12: list[complex] | None = parsed["s12"]
-    s22: list[complex] | None = parsed["s22"]
+    s31: list[complex] | None = parsed["s31"]
+    s41: list[complex] | None = parsed["s41"]
+    s_matrix: list[list[list[complex]]] = parsed["s_matrix"]
     z0: float = parsed["z0_ohm"]
     n_ports: int = parsed["n_ports"]
 
@@ -392,16 +411,87 @@ def analyze_touchstone(text: str, filename: str = "upload.s1p") -> dict[str, Any
 
     bw_10db_mhz, bw_10db_pct = _compute_bw_10db(freqs_ghz, s11_db, idx_f0)
 
-    if n_ports == 2 and s21 is not None and s12 is not None and s22 is not None:
-        s21_db_list: list[float] | None = [round(_mag_to_db(abs(val)), 3) for val in s21]
-        min_s21_db: float | None = round(min(s21_db_list), 3)
-        isolation_at_f0_db: float | None = round(-_mag_to_db(abs(s21[idx_f0])), 3)
-        ecc_at_f0: float | None = round(_compute_ecc(s11[idx_f0], s21[idx_f0], s12[idx_f0], s22[idx_f0]), 5)
-    else:
-        s21_db_list = None
-        min_s21_db = None
-        isolation_at_f0_db = None
-        ecc_at_f0 = None
+    # Multi-port MIMO metrics (2-port and 4-port)
+    s21_db_list: list[float] | None = None
+    s31_db_list: list[float] | None = None
+    s41_db_list: list[float] | None = None
+    ecc_12_sweep: list[float] | None = None
+    dg_12_db_sweep: list[float] | None = None
+    ecc_13_sweep: list[float] | None = None
+    ecc_14_sweep: list[float] | None = None
+
+    min_s21_db: float | None = None
+    min_s31_db: float | None = None
+    min_s41_db: float | None = None
+    isolation_at_f0_db: float | None = None
+    isolation_31_at_f0_db: float | None = None
+    isolation_41_at_f0_db: float | None = None
+    worst_isolation_at_f0_db: float | None = None
+    ecc_at_f0: float | None = None
+    dg_at_f0_db: float | None = None
+    max_ecc_at_f0: float | None = None
+    min_dg_at_f0_db: float | None = None
+    mimo_pairs: list[dict[str, Any]] = []
+
+    if n_ports >= 2 and s21 is not None:
+        s21_db_list = [round(_mag_to_db(abs(val)), 3) for val in s21]
+        min_s21_db = round(min(s21_db_list), 3)
+        isolation_at_f0_db = round(-_mag_to_db(abs(s21[idx_f0])), 3)
+
+        ecc_12_raw = [_compute_ecc_nport(mat, 0, 1) for mat in s_matrix]
+        ecc_12_sweep = [round(e, 5) for e in ecc_12_raw]
+        dg_12_db_sweep = [round(_compute_dg_db(e), 4) for e in ecc_12_raw]
+
+        ecc_at_f0 = round(ecc_12_raw[idx_f0], 5)
+        dg_at_f0_db = round(_compute_dg_db(ecc_12_raw[idx_f0]), 4)
+
+        mimo_pairs.append(
+            {
+                "pair": "1-2",
+                "isolation_db": isolation_at_f0_db,
+                "ecc": ecc_at_f0,
+                "dg_db": dg_at_f0_db,
+            }
+        )
+
+        if n_ports == 4 and s31 is not None and s41 is not None:
+            s31_db_list = [round(_mag_to_db(abs(val)), 3) for val in s31]
+            s41_db_list = [round(_mag_to_db(abs(val)), 3) for val in s41]
+            min_s31_db = round(min(s31_db_list), 3)
+            min_s41_db = round(min(s41_db_list), 3)
+            isolation_31_at_f0_db = round(-_mag_to_db(abs(s31[idx_f0])), 3)
+            isolation_41_at_f0_db = round(-_mag_to_db(abs(s41[idx_f0])), 3)
+
+            ecc_13_raw = [_compute_ecc_nport(mat, 0, 2) for mat in s_matrix]
+            ecc_14_raw = [_compute_ecc_nport(mat, 0, 3) for mat in s_matrix]
+            ecc_13_sweep = [round(e, 5) for e in ecc_13_raw]
+            ecc_14_sweep = [round(e, 5) for e in ecc_14_raw]
+
+            ecc_13_f0 = round(ecc_13_raw[idx_f0], 5)
+            dg_13_f0 = round(_compute_dg_db(ecc_13_raw[idx_f0]), 4)
+            ecc_14_f0 = round(ecc_14_raw[idx_f0], 5)
+            dg_14_f0 = round(_compute_dg_db(ecc_14_raw[idx_f0]), 4)
+
+            mimo_pairs.append(
+                {
+                    "pair": "1-3",
+                    "isolation_db": isolation_31_at_f0_db,
+                    "ecc": ecc_13_f0,
+                    "dg_db": dg_13_f0,
+                }
+            )
+            mimo_pairs.append(
+                {
+                    "pair": "1-4",
+                    "isolation_db": isolation_41_at_f0_db,
+                    "ecc": ecc_14_f0,
+                    "dg_db": dg_14_f0,
+                }
+            )
+
+        worst_isolation_at_f0_db = round(min(p["isolation_db"] for p in mimo_pairs), 3)
+        max_ecc_at_f0 = round(max(p["ecc"] for p in mimo_pairs), 5)
+        min_dg_at_f0_db = round(min(p["dg_db"] for p in mimo_pairs), 4)
 
     l_match = _solve_l_match(
         z_load=z_f0,
@@ -444,9 +534,10 @@ def analyze_touchstone(text: str, filename: str = "upload.s1p") -> dict[str, Any
 
     sign_x = "+" if z_f0.imag >= 0 else "-"
     react_desc = "inductive" if z_f0.imag > 1.0 else ("capacitive" if z_f0.imag < -1.0 else "nearly purely resistive")
+    cmp_sym = "<" if z_f0.real < z0 else ">"
     advice.append(
         f"Measured load impedance at f0 is Z_in = {z_f0.real:.2f} {sign_x} j{abs(z_f0.imag):.2f} Ω "
-        f"({react_desc}, R_L {'<' if z_f0.real < z0 else '>'} {z0:.0f} Ω)."
+        f"({react_desc}, R_L {cmp_sym} {z0:.0f} Ω)."
     )
 
     if l_match["l_nh"] > 0.0 and l_match["c_pf"] > 0.0:
@@ -462,12 +553,30 @@ def analyze_touchstone(text: str, filename: str = "upload.s1p") -> dict[str, Any
             f"lambda/20 of the antenna feed point to minimize parasitic phase shift."
         )
 
-    if n_ports == 2 and isolation_at_f0_db is not None and ecc_at_f0 is not None:
+    if n_ports == 2 and isolation_at_f0_db is not None and ecc_at_f0 is not None and dg_at_f0_db is not None:
         iso_status = "strong (> 15 dB)" if isolation_at_f0_db >= 15.0 else "marginal (< 15 dB — consider neutralization line or DGS)"
         ecc_status = "excellent (< 0.05)" if ecc_at_f0 < 0.05 else ("acceptable (< 0.5)" if ecc_at_f0 < 0.5 else "high (>= 0.5)")
         advice.append(
-            f"2-Port MIMO Isolation at {f0_ghz:.3f} GHz is {isolation_at_f0_db:.2f} dB ({iso_status}) "
-            f"with S-parameter ECC = {ecc_at_f0:.4f} ({ecc_status})."
+            f"2-Port MIMO Isolation at {f0_ghz:.3f} GHz is {isolation_at_f0_db:.2f} dB ({iso_status}), "
+            f"S-parameter ECC = {ecc_at_f0:.4f} ({ecc_status}), and Diversity Gain DG = {dg_at_f0_db:.3f} dB."
+        )
+    elif (
+        n_ports == 4
+        and worst_isolation_at_f0_db is not None
+        and max_ecc_at_f0 is not None
+        and min_dg_at_f0_db is not None
+    ):
+        iso_status = "strong (>= 18 dB)" if worst_isolation_at_f0_db >= 18.0 else (
+            "acceptable (>= 15 dB)" if worst_isolation_at_f0_db >= 15.0 else "tight (< 15 dB — consider DGS or decoupling stub)"
+        )
+        ecc_status = "excellent (< 0.05)" if max_ecc_at_f0 < 0.05 else (
+            "acceptable (< 0.5)" if max_ecc_at_f0 < 0.5 else "high (>= 0.5)"
+        )
+        advice.append(
+            f"4-Port MIMO Isolations at {f0_ghz:.3f} GHz: S21 = {isolation_at_f0_db:.2f} dB, "
+            f"S31 = {isolation_31_at_f0_db:.2f} dB, S41 = {isolation_41_at_f0_db:.2f} dB "
+            f"(worst {worst_isolation_at_f0_db:.2f} dB, {iso_status}); "
+            f"max ECC = {max_ecc_at_f0:.5f} ({ecc_status}), min Diversity Gain = {min_dg_at_f0_db:.3f} dB."
         )
 
     # Summary Markdown
@@ -479,10 +588,18 @@ def analyze_touchstone(text: str, filename: str = "upload.s1p") -> dict[str, Any
         f"- **$-10\\text{{ dB}}$ Bandwidth:** `{bw_10db_mhz:.1f} MHz` (`{bw_10db_pct:.2f}%`)",
         f"- **Input Impedance $Z_{{\\text{{in}}}}(f_0)$:** `{z_f0.real:.2f} {sign_x} j{abs(z_f0.imag):.2f} Ω` ($Z_0 = {z0:.0f}\\,\\Omega$)",
     ]
-    if n_ports == 2 and isolation_at_f0_db is not None and ecc_at_f0 is not None:
+    if n_ports == 2 and isolation_at_f0_db is not None and ecc_at_f0 is not None and dg_at_f0_db is not None:
         md_lines.append(
-            f"- **2-Port Isolation / ECC:** `{isolation_at_f0_db:.2f} dB` / `ECC = {ecc_at_f0:.4f}`"
+            f"- **2-Port Isolation / ECC / DG:** `{isolation_at_f0_db:.2f} dB` / `ECC = {ecc_at_f0:.5f}` / `DG = {dg_at_f0_db:.3f} dB`"
         )
+    elif n_ports == 4 and worst_isolation_at_f0_db is not None and max_ecc_at_f0 is not None and min_dg_at_f0_db is not None:
+        md_lines.append(
+            f"- **4-Port Isolations at $f_0$:** `S21: {isolation_at_f0_db:.2f} dB`, `S31: {isolation_31_at_f0_db:.2f} dB`, `S41: {isolation_41_at_f0_db:.2f} dB` (worst `{worst_isolation_at_f0_db:.2f} dB`)"
+        )
+        md_lines.append(
+            f"- **4-Port MIMO ECC / Diversity Gain:** `max ECC = {max_ecc_at_f0:.5f}` / `min DG = {min_dg_at_f0_db:.3f} dB`"
+        )
+
     md_lines.extend(
         [
             "",
@@ -504,8 +621,17 @@ def analyze_touchstone(text: str, filename: str = "upload.s1p") -> dict[str, Any
         "gamma_real": round(gamma_f0.real, 5),
         "gamma_imag": round(gamma_f0.imag, 5),
         "min_s21_db": min_s21_db,
+        "min_s31_db": min_s31_db,
+        "min_s41_db": min_s41_db,
         "isolation_at_f0_db": isolation_at_f0_db,
+        "isolation_31_at_f0_db": isolation_31_at_f0_db,
+        "isolation_41_at_f0_db": isolation_41_at_f0_db,
+        "worst_isolation_at_f0_db": worst_isolation_at_f0_db,
         "ecc_at_f0": ecc_at_f0,
+        "dg_at_f0_db": dg_at_f0_db,
+        "max_ecc_at_f0": max_ecc_at_f0,
+        "min_dg_at_f0_db": min_dg_at_f0_db,
+        "mimo_pairs": mimo_pairs,
     }
 
     return {
@@ -520,6 +646,12 @@ def analyze_touchstone(text: str, filename: str = "upload.s1p") -> dict[str, Any
             "s11_db": [round(v, 3) for v in s11_db],
             "vswr": [round(v, 3) for v in vswr],
             "s21_db": s21_db_list,
+            "s31_db": s31_db_list,
+            "s41_db": s41_db_list,
+            "ecc_12": ecc_12_sweep,
+            "dg_12_db": dg_12_db_sweep,
+            "ecc_13": ecc_13_sweep,
+            "ecc_14": ecc_14_sweep,
             "smith_raw": smith_raw,
         },
         "matching_advice": advice,

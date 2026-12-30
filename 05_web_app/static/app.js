@@ -1,4 +1,4 @@
-/* RF & Telecom Concept Studio — Fast Chat, Touchstone Smith Analyzer, Pro PyAEDT Skills & BYOK (Zero-CDN) */
+/* RF & Telecom Concept Studio — Dual AI Brain, 4-Port Touchstone Analyzer, Workspaces & Obsidian Gold UI (Zero-CDN) */
 
 (() => {
   "use strict";
@@ -7,6 +7,88 @@
   const SIDEBAR_STORAGE_KEY = "rf_studio_sidebar_collapsed";
   const BYOK_STORAGE_KEY = "rf_studio_byok_keys";
   const CANVAS_WIDTH_STORAGE_KEY = "rf_studio_canvas_width_pct";
+  const PRO_CODE_STORAGE_KEY = "rf_studio_pro_code";
+  const PROVIDER_STORAGE_KEY = "rf_studio_ai_provider";
+  const MODEL_STORAGE_KEY = "rf_studio_ai_model";
+  const ACTIVE_PROJECT_STORAGE_KEY = "rf_studio_active_project";
+
+  const PROVIDER_MODELS = {
+    gemini: ["gemini-2.5-pro", "gemini-2.5-flash"],
+    openai: ["gpt-4o", "gpt-4o-mini", "o3-mini"],
+  };
+
+  const DEFAULT_PROJECT_TEMPLATES = [
+    {
+      id: "tpl_5g_mimo_3_5ghz",
+      name: "5G MIMO 3.5 GHz",
+      description:
+        "Sub-6 GHz n78 2x2 / 4x4 MIMO microstrip patch array with DGS dumbbell decoupling for high inter-port isolation and low ECC.",
+      substrate: "Rogers RO4350B (εr=3.66, tanδ=0.0037, h=0.762 mm)",
+      target_band: "3.3–3.8 GHz (5G NR n78, f0=3.5 GHz)",
+      solver: "Ansys HFSS",
+      instructions:
+        "Design for 3.5 GHz (5G NR n78) with |S11| <= -10 dB across 3.4–3.6 GHz, mutual coupling |S21| <= -20 dB, and ECC < 0.05. Always account for RO4350B dispersion, 50 Ω inset-feed matching, and lambda/4 radiation box clearance.",
+    },
+    {
+      id: "tpl_xband_waveguide",
+      name: "X-Band Waveguide",
+      description:
+        "WR-90 rectangular waveguide TE10 mode design, coax-to-waveguide launches, and aperture/horn transitions across 8.2–12.4 GHz.",
+      substrate: "Air-Filled WR-90 Copper/Aluminum (a=22.86 mm, b=10.16 mm)",
+      target_band: "8.2–12.4 GHz (X-Band WR-90, fc10=6.557 GHz)",
+      solver: "Ansys HFSS",
+      instructions:
+        "Maintain unimodal TE10 propagation (fc10 = 6.557 GHz, fc20 = 13.114 GHz) in WR-90 geometry. Use wave ports with explicit E-field integration lines, de-embed reference planes to discontinuities, and track guide wavelength and wall loss.",
+    },
+    {
+      id: "tpl_hfss_pyaedt_automation",
+      name: "HFSS PyAEDT Automation",
+      description:
+        "Scriptable Ansys HFSS DrivenModal workflows with parameterized geometry, Optimetrics sweeps, and automated Touchstone (.s2p/.s4p) export via PyAEDT.",
+      substrate: "Rogers RT/duroid 5880 (εr=2.20, tanδ=0.0009, h=1.575 mm)",
+      target_band: "2.4 GHz / 10 GHz / 28 GHz Parametric",
+      solver: "Ansys HFSS (PyAEDT)",
+      instructions:
+        "Generate clean, PEP8, ast-valid PyAEDT (ansys.aedt.core.Hfss) scripts with named project variables, MaxDeltaS <= 0.01 adaptive convergence, interpolating frequency sweeps, and reproducible Touchstone S-parameter export.",
+    },
+  ];
+
+  const SKILL_DEFAULT_PROMPTS = {
+    hfss_pyaedt:
+      "Generate a 3.5 GHz 5G n78 inset-fed microstrip patch PyAEDT HFSS script on Rogers RO4350B with Optimetrics sweep",
+    deep_research:
+      "Compare Rogers RO4350B vs RT/duroid 5880 vs FR-4 substrate trade-offs for 3.5 GHz 5G MIMO patch antennas",
+    pyaedt_wizard:
+      "Validate PyAEDT Ansys HFSS 2024.2 environment, license connectivity, wave ports, and radiation boundary checklist",
+    touchstone_postproc:
+      "Generate a Python Touchstone .s2p/.s4p batch post-processor plotting S11, S21/S31/S41, VSWR, ECC, and Diversity Gain",
+    smith_lmatch_stub:
+      "Synthesize L-section lumped matching network and single open microstrip stub at 2.45 GHz for load 28 + j19 ohms",
+  };
+
+  const DS_COLOR_TOKENS = [
+    { token: "--bg", label: "Canvas Background" },
+    { token: "--surface", label: "Surface Primary" },
+    { token: "--surface-elev", label: "Surface Elevated" },
+    { token: "--border", label: "Subtle Border" },
+    { token: "--text", label: "Primary Ink" },
+    { token: "--text-muted", label: "Muted Ink" },
+    { token: "--accent", label: "Brand Gold Accent" },
+    { token: "--accent-strong", label: "Gold Highlight" },
+    { token: "--accent-hover", label: "Gold Hover" },
+    { token: "--rf-s11", label: "RF Trace S11" },
+    { token: "--rf-s21", label: "RF Trace S21" },
+    { token: "--rf-s31", label: "RF Trace S31" },
+    { token: "--rf-s41", label: "RF Trace S41" },
+  ];
+
+  const DS_RF_TOKENS = [
+    { token: "--rf-s11", label: "|S11| Return Loss" },
+    { token: "--rf-s21", label: "|S21| Port 1–2" },
+    { token: "--rf-s31", label: "|S31| Port 1–3" },
+    { token: "--rf-s41", label: "|S41| Port 1–4" },
+    { token: "--rf-matched", label: "L-Matched |S11|" },
+  ];
 
   const SUGGESTION_CARDS = [
     {
@@ -51,7 +133,6 @@
     free: "Free",
     pro: "Pro",
   };
-  const PRO_CODE_STORAGE_KEY = "rf_studio_pro_code";
 
   const state = {
     theme: "dark",
@@ -65,11 +146,27 @@
     upiConfigured: false,
     tiers: {},
     quota: null,
-    byokKeys: { gemini: "", groq: "", openrouter: "" },
+    byokKeys: { gemini: "", openai: "", groq: "", openrouter: "" },
     geminiStatus: { configured: false, active_provider: "offline", model: "gemini-2.5-pro" },
+    aiProvider: "gemini",
+    aiModel: "gemini-2.5-pro",
+    availableModels: {
+      gemini: PROVIDER_MODELS.gemini.slice(),
+      openai: PROVIDER_MODELS.openai.slice(),
+    },
     noticeDismissed: false,
     mobileBannerDismissed: false,
     aiMode: "fast",
+    activeWorkspace: "chat",
+    activeProjectId: "",
+    projects: [],
+    projectTemplates: DEFAULT_PROJECT_TEMPLATES.slice(),
+    projectStorageBackend: "local",
+    inspectedProjectId: "",
+    skillsData: { skills: [], custom_skills: [], toggles: {}, unlocked: true },
+    plugins: [],
+    collapsedPlugins: new Set(),
+    webhookValidation: null,
     topics: [],
     activeSlug: null,
     activeDetail: null,
@@ -97,6 +194,9 @@
     sidebarBackdrop: document.getElementById("sidebarBackdrop"),
     mobileMenuBtn: document.getElementById("mobileMenuBtn"),
     newConceptBtn: document.getElementById("newConceptBtn"),
+    sidebarNav: document.getElementById("sidebarNav"),
+    navProjectsCount: document.getElementById("navProjectsCount"),
+    navSkillsCount: document.getElementById("navSkillsCount"),
     recentCount: document.getElementById("recentCount"),
     recentList: document.getElementById("recentList"),
     plansBtn: document.getElementById("plansBtn"),
@@ -106,6 +206,7 @@
     themeToggleBtn: document.getElementById("themeToggleBtn"),
     themeIcon: document.getElementById("themeIcon"),
     themeLabel: document.getElementById("themeLabel"),
+    chatPane: document.getElementById("chatPane"),
     modeBadge: document.getElementById("modeBadge"),
     quotaBadge: document.getElementById("quotaBadge"),
     devTierSwitcher: document.getElementById("devTierSwitcher"),
@@ -141,8 +242,36 @@
     followupTurns: document.getElementById("followupTurns"),
     generatingTurn: document.getElementById("generatingTurn"),
     genCardTitle: document.getElementById("genCardTitle"),
+    wsProjects: document.getElementById("wsProjects"),
+    wsSkills: document.getElementById("wsSkills"),
+    wsPlugins: document.getElementById("wsPlugins"),
+    wsDesign: document.getElementById("wsDesign"),
+    projectsBackendBadge: document.getElementById("projectsBackendBadge"),
+    newProjectBtn: document.getElementById("newProjectBtn"),
+    activeProjectBanner: document.getElementById("activeProjectBanner"),
+    projectTemplatesRow: document.getElementById("projectTemplatesRow"),
+    projectsGrid: document.getElementById("projectsGrid"),
+    projectDetailDrawer: document.getElementById("projectDetailDrawer"),
+    skillsTierBadge: document.getElementById("skillsTierBadge"),
+    addCustomSkillBtn: document.getElementById("addCustomSkillBtn"),
+    builtinSkillsCount: document.getElementById("builtinSkillsCount"),
+    builtinSkillsGrid: document.getElementById("builtinSkillsGrid"),
+    customSkillsCount: document.getElementById("customSkillsCount"),
+    customSkillsGrid: document.getElementById("customSkillsGrid"),
+    refreshPluginsBtn: document.getElementById("refreshPluginsBtn"),
+    pluginsGrid: document.getElementById("pluginsGrid"),
+    dsThemePill: document.getElementById("dsThemePill"),
+    dsThemeToggleBtn: document.getElementById("dsThemeToggleBtn"),
+    dsSwatchGrid: document.getElementById("dsSwatchGrid"),
+    dsRfPaletteGrid: document.getElementById("dsRfPaletteGrid"),
+    dsChartPreviewCanvas: document.getElementById("dsChartPreviewCanvas"),
+    dsDemoPrimaryBtn: document.getElementById("dsDemoPrimaryBtn"),
+    dsDemoSecondaryBtn: document.getElementById("dsDemoSecondaryBtn"),
+    promptDock: document.getElementById("promptDock"),
     progressTray: document.getElementById("progressTray"),
     errorBanner: document.getElementById("errorBanner"),
+    modelSelectDropdown: document.getElementById("modelSelectDropdown"),
+    activeProjectChip: document.getElementById("activeProjectChip"),
     promptForm: document.getElementById("promptForm"),
     promptInput: document.getElementById("promptInput"),
     sendBtn: document.getElementById("sendBtn"),
@@ -150,6 +279,7 @@
     attachTouchstoneBtn: document.getElementById("attachTouchstoneBtn"),
     loadSamplePatchBtn: document.getElementById("loadSamplePatchBtn"),
     loadSampleMimoBtn: document.getElementById("loadSampleMimoBtn"),
+    loadSampleMimo4Btn: document.getElementById("loadSampleMimo4Btn"),
     workspace: document.getElementById("workspace"),
     canvasResizer: document.getElementById("canvasResizer"),
     canvasPanel: document.getElementById("canvasPanel"),
@@ -169,6 +299,7 @@
     motionEmptyState: document.getElementById("motionEmptyState"),
     smithFilenameBadge: document.getElementById("smithFilenameBadge"),
     showLMatchToggle: document.getElementById("showLMatchToggle"),
+    exportTouchstonePyBtn: document.getElementById("exportTouchstonePyBtn"),
     exportTouchstonePdfBtn: document.getElementById("exportTouchstonePdfBtn"),
     smithEmptyState: document.getElementById("smithEmptyState"),
     smithDataContainer: document.getElementById("smithDataContainer"),
@@ -217,9 +348,35 @@
     closeByokModalBtn: document.getElementById("closeByokModalBtn"),
     byokForm: document.getElementById("byokForm"),
     byokGeminiInput: document.getElementById("byokGeminiInput"),
+    byokOpenAIInput: document.getElementById("byokOpenAIInput"),
     byokGroqInput: document.getElementById("byokGroqInput"),
     byokOpenRouterInput: document.getElementById("byokOpenRouterInput"),
     clearByokBtn: document.getElementById("clearByokBtn"),
+    projectModal: document.getElementById("projectModal"),
+    projectModalTitle: document.getElementById("projectModalTitle"),
+    closeProjectModalBtn: document.getElementById("closeProjectModalBtn"),
+    cancelProjectModalBtn: document.getElementById("cancelProjectModalBtn"),
+    projectForm: document.getElementById("projectForm"),
+    projectIdInput: document.getElementById("projectIdInput"),
+    projectNameInput: document.getElementById("projectNameInput"),
+    projectDescInput: document.getElementById("projectDescInput"),
+    projectSubstrateInput: document.getElementById("projectSubstrateInput"),
+    projectBandInput: document.getElementById("projectBandInput"),
+    projectSolverInput: document.getElementById("projectSolverInput"),
+    projectInstructionsInput: document.getElementById("projectInstructionsInput"),
+    saveProjectBtn: document.getElementById("saveProjectBtn"),
+    skillBuilderModal: document.getElementById("skillBuilderModal"),
+    skillBuilderTitle: document.getElementById("skillBuilderTitle"),
+    closeSkillModalBtn: document.getElementById("closeSkillModalBtn"),
+    cancelSkillModalBtn: document.getElementById("cancelSkillModalBtn"),
+    skillBuilderForm: document.getElementById("skillBuilderForm"),
+    skillEditIdInput: document.getElementById("skillEditIdInput"),
+    skillNameInput: document.getElementById("skillNameInput"),
+    skillDescInput: document.getElementById("skillDescInput"),
+    skillKeywordsInput: document.getElementById("skillKeywordsInput"),
+    skillInstructionsInput: document.getElementById("skillInstructionsInput"),
+    skillEnabledInput: document.getElementById("skillEnabledInput"),
+    saveSkillBtn: document.getElementById("saveSkillBtn"),
     toastBanner: document.getElementById("toastBanner"),
   };
 
@@ -242,6 +399,38 @@
     const prefixHttp = "http:" + "//";
     const prefixHttps = "https:" + "//";
     return trimmed.startsWith(prefixHttps) || trimmed.startsWith(prefixHttp);
+  }
+
+  function getCssToken(varName, fallback) {
+    try {
+      const val = window.getComputedStyle(document.documentElement).getPropertyValue(varName).trim();
+      return val || fallback;
+    } catch (_err) {
+      return fallback;
+    }
+  }
+
+  function colorToHex(rawColor) {
+    const clean = (rawColor || "").trim();
+    if (!clean) return "#000000";
+    if (/^#[0-9a-f]{6}$/i.test(clean)) return clean.toUpperCase();
+    if (/^#[0-9a-f]{3}$/i.test(clean)) {
+      return (
+        "#" +
+        clean[1] +
+        clean[1] +
+        clean[2] +
+        clean[2] +
+        clean[3] +
+        clean[3]
+      ).toUpperCase();
+    }
+    const rgbMatch = clean.match(/rgba?\(\s*(\d+)\s*,\s*(\d+)\s*,\s*(\d+)/i);
+    if (rgbMatch) {
+      const toHex = (n) => Math.max(0, Math.min(255, Number(n))).toString(16).padStart(2, "0");
+      return `#${toHex(rgbMatch[1])}${toHex(rgbMatch[2])}${toHex(rgbMatch[3])}`.toUpperCase();
+    }
+    return clean;
   }
 
   function formatDomain(domain) {
@@ -387,8 +576,71 @@
   }
 
   // ---------------------------------------------------------------------------
-  // BYOK Storage (localStorage only) + Header-Aware Fetch Helper
+  // Dual AI Provider / Model Selection & BYOK Storage
   // ---------------------------------------------------------------------------
+  function getModelsForProvider(provider) {
+    const p = provider === "openai" ? "openai" : "gemini";
+    const list = state.availableModels && state.availableModels[p];
+    if (Array.isArray(list) && list.length > 0) return list;
+    return PROVIDER_MODELS[p] || PROVIDER_MODELS.gemini;
+  }
+
+  function syncModelSelectorUi() {
+    const prov = state.aiProvider === "openai" ? "openai" : "gemini";
+    const models = getModelsForProvider(prov);
+    if (!models.includes(state.aiModel)) {
+      state.aiModel = prov === "openai" ? "gpt-4o-mini" : models[0];
+    }
+
+    document.querySelectorAll(".model-provider-pill").forEach((pill) => {
+      const isMatch = pill.getAttribute("data-provider") === prov;
+      pill.classList.toggle("active", isMatch);
+      pill.setAttribute("aria-pressed", isMatch ? "true" : "false");
+    });
+
+    if (el.modelSelectDropdown) {
+      el.modelSelectDropdown.innerHTML = models
+        .map((m) => `<option value="${escapeHtml(m)}">${escapeHtml(m)}</option>`)
+        .join("");
+      el.modelSelectDropdown.value = state.aiModel;
+    }
+  }
+
+  function loadModelSelection() {
+    try {
+      const savedProv = window.localStorage.getItem(PROVIDER_STORAGE_KEY);
+      const savedModel = window.localStorage.getItem(MODEL_STORAGE_KEY);
+      state.aiProvider = savedProv === "openai" ? "openai" : "gemini";
+      const models = getModelsForProvider(state.aiProvider);
+      if (savedModel && models.includes(savedModel)) {
+        state.aiModel = savedModel;
+      } else {
+        state.aiModel = state.aiProvider === "openai" ? "gpt-4o-mini" : models[0];
+      }
+    } catch (_err) {
+      state.aiProvider = "gemini";
+      state.aiModel = "gemini-2.5-pro";
+    }
+    syncModelSelectorUi();
+  }
+
+  function saveModelSelection(provider, model) {
+    state.aiProvider = provider === "openai" ? "openai" : "gemini";
+    const models = getModelsForProvider(state.aiProvider);
+    state.aiModel = model && models.includes(model)
+      ? model
+      : state.aiProvider === "openai"
+      ? "gpt-4o-mini"
+      : models[0];
+    try {
+      window.localStorage.setItem(PROVIDER_STORAGE_KEY, state.aiProvider);
+      window.localStorage.setItem(MODEL_STORAGE_KEY, state.aiModel);
+    } catch (_err) {
+      // Ignore
+    }
+    syncModelSelectorUi();
+  }
+
   function loadByokKeys() {
     try {
       const raw = window.localStorage.getItem(BYOK_STORAGE_KEY);
@@ -396,12 +648,13 @@
         const parsed = JSON.parse(raw);
         state.byokKeys = {
           gemini: (parsed.gemini || "").trim(),
+          openai: (parsed.openai || "").trim(),
           groq: (parsed.groq || "").trim(),
           openrouter: (parsed.openrouter || "").trim(),
         };
       }
     } catch (_err) {
-      state.byokKeys = { gemini: "", groq: "", openrouter: "" };
+      state.byokKeys = { gemini: "", openai: "", groq: "", openrouter: "" };
     }
     syncByokUi();
   }
@@ -409,6 +662,7 @@
   function saveByokKeys(keys) {
     state.byokKeys = {
       gemini: (keys.gemini || "").trim(),
+      openai: (keys.openai || "").trim(),
       groq: (keys.groq || "").trim(),
       openrouter: (keys.openrouter || "").trim(),
     };
@@ -421,12 +675,18 @@
   }
 
   function hasAnyByok() {
-    return Boolean(state.byokKeys.gemini || state.byokKeys.groq || state.byokKeys.openrouter);
+    return Boolean(
+      state.byokKeys.gemini ||
+      state.byokKeys.openai ||
+      state.byokKeys.groq ||
+      state.byokKeys.openrouter
+    );
   }
 
   function syncByokUi() {
     el.byokStatusDot.classList.toggle("hidden", !hasAnyByok());
     el.byokGeminiInput.value = state.byokKeys.gemini;
+    if (el.byokOpenAIInput) el.byokOpenAIInput.value = state.byokKeys.openai;
     el.byokGroqInput.value = state.byokKeys.groq;
     el.byokOpenRouterInput.value = state.byokKeys.openrouter;
   }
@@ -452,9 +712,31 @@
     }
   }
 
+  function loadActiveProjectId() {
+    try {
+      state.activeProjectId = (window.localStorage.getItem(ACTIVE_PROJECT_STORAGE_KEY) || "").trim();
+    } catch (_err) {
+      state.activeProjectId = "";
+    }
+  }
+
+  function persistActiveProjectId(pid) {
+    state.activeProjectId = (pid || "").trim();
+    try {
+      if (state.activeProjectId) {
+        window.localStorage.setItem(ACTIVE_PROJECT_STORAGE_KEY, state.activeProjectId);
+      } else {
+        window.localStorage.removeItem(ACTIVE_PROJECT_STORAGE_KEY);
+      }
+    } catch (_err) {
+      // Ignore
+    }
+  }
+
   function buildRequestHeaders(extraHeaders) {
     const hdrs = Object.assign({}, extraHeaders || {});
     if (state.byokKeys.gemini) hdrs["X-Gemini-Key"] = state.byokKeys.gemini;
+    if (state.byokKeys.openai) hdrs["X-OpenAI-Key"] = state.byokKeys.openai;
     if (state.byokKeys.groq) hdrs["X-Groq-Key"] = state.byokKeys.groq;
     if (state.byokKeys.openrouter) hdrs["X-OpenRouter-Key"] = state.byokKeys.openrouter;
     if (state.proCode) hdrs["X-Pro-Code"] = state.proCode;
@@ -643,7 +925,17 @@
   // ---------------------------------------------------------------------------
   function applyStatusPayload(status) {
     if (!status) return;
-    state.geminiStatus = status;
+    state.geminiStatus = Object.assign({}, state.geminiStatus, status);
+
+    if (status.available_models && typeof status.available_models === "object") {
+      if (Array.isArray(status.available_models.gemini) && status.available_models.gemini.length) {
+        state.availableModels.gemini = status.available_models.gemini.slice();
+      }
+      if (Array.isArray(status.available_models.openai) && status.available_models.openai.length) {
+        state.availableModels.openai = status.available_models.openai.slice();
+      }
+      syncModelSelectorUi();
+    }
 
     if (typeof status.dev_mode === "boolean") {
       state.devMode = status.dev_mode;
@@ -679,17 +971,28 @@
       }
     }
 
-    const activeProv = status.active_provider || (status.configured ? "gemini" : "offline");
-    if (status.configured || activeProv !== "offline") {
-      const provName = activeProv.charAt(0).toUpperCase() + activeProv.slice(1);
-      el.modeBadge.textContent = `${provName} · ${status.model || "AI"}`;
-      el.modeBadge.classList.add("live-gemini");
-      el.apiFallbackBanner.classList.add("hidden");
-    } else {
-      el.modeBadge.textContent = "Offline RF Mode";
-      el.modeBadge.classList.remove("live-gemini");
-      if (!state.noticeDismissed) {
-        el.apiFallbackBanner.classList.remove("hidden");
+    if ("active_provider" in status || "configured" in status) {
+      const activeProv = status.active_provider || (status.configured ? "gemini" : "offline");
+      el.modeBadge.classList.remove("live-gemini", "live-openai", "live-gold");
+      if (status.configured || activeProv !== "offline") {
+        const displayModel = status.model || state.aiModel || "AI";
+        if (activeProv === "openai") {
+          el.modeBadge.textContent = `ChatGPT · ${displayModel}`;
+          el.modeBadge.classList.add("live-openai");
+        } else if (activeProv === "gemini") {
+          el.modeBadge.textContent = `Gemini · ${displayModel}`;
+          el.modeBadge.classList.add("live-gemini");
+        } else {
+          const provName = activeProv.charAt(0).toUpperCase() + activeProv.slice(1);
+          el.modeBadge.textContent = `${provName} · ${displayModel}`;
+          el.modeBadge.classList.add("live-gold");
+        }
+        el.apiFallbackBanner.classList.add("hidden");
+      } else {
+        el.modeBadge.textContent = "Offline RF";
+        if (!state.noticeDismissed) {
+          el.apiFallbackBanner.classList.remove("hidden");
+        }
       }
     }
   }
@@ -782,7 +1085,7 @@
         "Fast Chat & limited daily Deep Research queries",
         "60 fps interactive HTML5 Canvas animations (always free!)",
         "Built-in RF & Telecom concept presets",
-        "BYOK (Bring Your Own Gemini / Groq / OpenRouter Key)",
+        "BYOK (Bring Your Own Gemini / OpenAI / Groq / OpenRouter Key)",
       ],
     };
     const proTier = catalog.pro || {
@@ -793,8 +1096,8 @@
       billing_period: "3 months",
       highlights: [
         "Unlimited Deep Research with grounded web citations",
-        "Touchstone .s1p / .s2p Analyzer & Live Smith Chart L-Match",
-        "Ansys HFSS & PyAEDT Automation Skill + downloadable .py scripts",
+        "Touchstone .s1p / .s2p / .s4p Analyzer, MIMO ECC/DG & Live Smith Chart L-Match",
+        "Ansys HFSS & PyAEDT Automation Skills + downloadable .py scripts",
         "Deep RF Research & Substrate Trade-Off Skill",
         "Unlimited on-demand PDF, DOCX, 60 fps Video, and Anki CSV exports",
       ],
@@ -866,7 +1169,6 @@
     `;
     el.plansGrid.appendChild(proCard);
 
-    // Wire Standard / Student toggle
     proCard.querySelectorAll("[data-pro-opt]").forEach((btn) => {
       btn.addEventListener("click", () => {
         state.proPlanOption = btn.getAttribute("data-pro-opt") || "standard";
@@ -874,13 +1176,11 @@
       });
     });
 
-    // Wire Pay via UPI button
     const payBtn = proCard.querySelector("#payViaUpiBtn");
     if (payBtn) {
       payBtn.addEventListener("click", () => openUpiPaymentFlow(state.proPlanOption));
     }
 
-    // Wire Switch to Free
     const freeBtn = freeCard.querySelector("[data-switch-tier='free']");
     if (freeBtn) {
       freeBtn.addEventListener("click", () => {
@@ -929,7 +1229,7 @@
   }
 
   // ---------------------------------------------------------------------------
-  // Theme Handling + Iframe & Equation Sync
+  // Theme Handling + Iframe, Equation, Smith & Design System Sync
   // ---------------------------------------------------------------------------
   function syncIframeTheme() {
     try {
@@ -974,6 +1274,9 @@
     if (state.rfAnalysis) {
       drawSmithAndSweep();
     }
+    if (state.activeWorkspace === "design") {
+      window.requestAnimationFrame(renderDesignSystem);
+    }
   }
 
   function initTheme() {
@@ -984,6 +1287,59 @@
       saved = null;
     }
     applyTheme(saved === "light" ? "light" : "dark");
+  }
+
+  // ---------------------------------------------------------------------------
+  // Workspace Navigation (Chat / Projects / Skills / Plugins / Design System)
+  // ---------------------------------------------------------------------------
+  function switchWorkspace(wsName) {
+    const valid = ["chat", "projects", "skills", "plugins", "design"];
+    const target = valid.includes(wsName) ? wsName : "chat";
+    state.activeWorkspace = target;
+
+    if (el.sidebarNav) {
+      el.sidebarNav.querySelectorAll(".nav-item").forEach((btn) => {
+        const isActive = btn.getAttribute("data-workspace") === target;
+        btn.classList.toggle("active", isActive);
+        if (isActive) btn.setAttribute("aria-current", "page");
+        else btn.removeAttribute("aria-current");
+      });
+    }
+
+    const isChat = target === "chat";
+    if (el.chatPane) el.chatPane.classList.toggle("workspace-mode", !isChat);
+    if (el.promptDock) el.promptDock.classList.toggle("hidden", !isChat);
+
+    el.wsProjects.classList.toggle("hidden", target !== "projects");
+    el.wsSkills.classList.toggle("hidden", target !== "skills");
+    el.wsPlugins.classList.toggle("hidden", target !== "plugins");
+    el.wsDesign.classList.toggle("hidden", target !== "design");
+
+    if (isChat) {
+      const hasThread = Boolean(state.activeDetail || !el.assistantTurn.classList.contains("hidden"));
+      el.welcomeScreen.classList.toggle("hidden", hasThread);
+      el.chatThread.classList.toggle("hidden", !hasThread);
+    } else {
+      el.welcomeScreen.classList.add("hidden");
+      el.chatThread.classList.add("hidden");
+      if (state.canvasOpen) {
+        setCanvasOpen(false);
+      }
+    }
+
+    closeMobileSidebar();
+    el.chatScroll.scrollTop = 0;
+
+    if (target === "projects") {
+      fetchProjects();
+    } else if (target === "skills") {
+      fetchSkills();
+    } else if (target === "plugins") {
+      fetchPlugins();
+      if (state.projects.length === 0) fetchProjects();
+    } else if (target === "design") {
+      window.requestAnimationFrame(renderDesignSystem);
+    }
   }
 
   // ---------------------------------------------------------------------------
@@ -1060,8 +1416,8 @@
     } else if (tabName === "smith") {
       el.canvasTitle.textContent = "Smith Chart & S-Parameter Analyzer";
       el.canvasSubtitle.textContent = state.rfAnalysis
-        ? `${state.rfAnalysis.filename} · Z0 = ${state.rfAnalysis.z0_ohm} Ω`
-        : "Touchstone .s1p / .s2p L-Match & Return Loss";
+        ? `${state.rfAnalysis.filename} · ${state.rfAnalysis.n_ports}-Port · Z0 = ${state.rfAnalysis.z0_ohm} Ω`
+        : "Touchstone .s1p / .s2p / .s4p L-Match & MIMO ECC/DG";
       window.setTimeout(() => {
         if (state.rfAnalysis) drawSmithAndSweep();
       }, 20);
@@ -1311,6 +1667,8 @@
     const pillLabel =
       aiMode === "gemini_thinking"
         ? `Gemini Thinking · ${modelName || "gemini"}`
+        : aiMode === "openai_chatgpt"
+        ? `ChatGPT · ${modelName || "gpt-4o"}`
         : aiMode === "groq_fast"
         ? `Groq Fast · ${modelName || "llama"}`
         : aiMode === "openrouter_reasoning"
@@ -1348,21 +1706,23 @@
   }
 
   // ---------------------------------------------------------------------------
-  // Interactive 60 fps HiDPI Canvas Smith Chart & S-Parameter Sweep
+  // Interactive 60 fps HiDPI Canvas Smith Chart & Multi-Port S-Parameter Sweep
   // ---------------------------------------------------------------------------
   function smithPalette() {
     const dark = state.theme === "dark";
     return {
-      bg: dark ? "#0f141c" : "#ffffff",
-      grid: dark ? "#243044" : "#dbe3ee",
-      gridBold: dark ? "#3b4d6b" : "#94a3b8",
-      text: dark ? "#e2e8f0" : "#0f2942",
-      muted: dark ? "#94a3b8" : "#475569",
-      raw: dark ? "#38bdf8" : "#0284c7",
-      matched: dark ? "#2dd4bf" : "#0d9488",
-      s21: dark ? "#c084fc" : "#7c3aed",
-      amber: dark ? "#fbbf24" : "#d97706",
-      crimson: dark ? "#f87171" : "#dc2626",
+      bg: getCssToken("--bg", dark ? "#09090B" : "#FAF9F6"),
+      grid: getCssToken("--border", dark ? "#262830" : "#DCD5C7"),
+      gridBold: getCssToken("--border-strong", dark ? "#363946" : "#C5BAA6"),
+      text: getCssToken("--text", dark ? "#F4F4F6" : "#141417"),
+      muted: getCssToken("--text-muted", dark ? "#9CA3AF" : "#52525B"),
+      raw: getCssToken("--rf-s11", dark ? "#F5C518" : "#B8860B"),
+      matched: getCssToken("--rf-matched", dark ? "#34D399" : "#059669"),
+      s21: getCssToken("--rf-s21", dark ? "#22D3EE" : "#0284C7"),
+      s31: getCssToken("--rf-s31", dark ? "#34D399" : "#059669"),
+      s41: getCssToken("--rf-s41", dark ? "#A78BFA" : "#7C3AED"),
+      amber: getCssToken("--amber", dark ? "#F5C518" : "#B8860B"),
+      crimson: getCssToken("--danger", dark ? "#F87171" : "#DC2626"),
     };
   }
 
@@ -1372,7 +1732,7 @@
     const rect = wrap.getBoundingClientRect();
     const dpr = Math.min(window.devicePixelRatio || 1, 2.5);
     const w = Math.max(240, Math.floor(rect.width));
-    const h = Math.max(220, Math.floor(rect.height));
+    const h = Math.max(200, Math.floor(rect.height));
     if (canvas.width !== Math.floor(w * dpr) || canvas.height !== Math.floor(h * dpr)) {
       canvas.width = Math.floor(w * dpr);
       canvas.height = Math.floor(h * dpr);
@@ -1398,13 +1758,11 @@
 
     const toXY = (re, im) => [cx + re * rad, cy - im * rad];
 
-    // Clip constant-r and constant-x arcs to unit Smith disk
     ctx.save();
     ctx.beginPath();
     ctx.arc(cx, cy, rad, 0, 2 * Math.PI);
     ctx.clip();
 
-    // Constant resistance circles r
     [0.2, 0.5, 1.0, 2.0, 5.0].forEach((rVal) => {
       const cRe = rVal / (1 + rVal);
       const rRad = rad / (1 + rVal);
@@ -1415,7 +1773,6 @@
       ctx.stroke();
     });
 
-    // Constant reactance arcs x
     [0.2, 0.5, 1.0, 2.0].forEach((xVal) => {
       [xVal, -xVal].forEach((x) => {
         const xRad = rad / Math.abs(x);
@@ -1429,7 +1786,6 @@
       });
     });
 
-    // g=1 normalized conductance circle (dashed)
     ctx.save();
     ctx.strokeStyle = pal.muted;
     ctx.lineWidth = 1;
@@ -1439,7 +1795,6 @@
     ctx.stroke();
     ctx.restore();
 
-    // Real axis
     ctx.strokeStyle = pal.gridBold;
     ctx.lineWidth = 1.1;
     ctx.beginPath();
@@ -1448,14 +1803,12 @@
     ctx.stroke();
     ctx.restore();
 
-    // Outer unit circle
     ctx.strokeStyle = pal.text;
     ctx.lineWidth = 1.6;
     ctx.beginPath();
     ctx.arc(cx, cy, rad, 0, 2 * Math.PI);
     ctx.stroke();
 
-    // Center 50-ohm cross
     ctx.fillStyle = pal.muted;
     ctx.beginPath();
     ctx.arc(cx, cy, 3, 0, 2 * Math.PI);
@@ -1464,7 +1817,7 @@
     const smithPts = (analysis.sweeps && analysis.sweeps.smith_raw) || [];
     if (smithPts.length > 0) {
       ctx.strokeStyle = pal.raw;
-      ctx.lineWidth = 2.4;
+      ctx.lineWidth = 2.5;
       ctx.beginPath();
       smithPts.forEach((pt, idx) => {
         const [px, py] = toXY(pt.re, pt.im);
@@ -1473,7 +1826,6 @@
       });
       ctx.stroke();
 
-      // Start freq marker
       const [sx, sy] = toXY(smithPts[0].re, smithPts[0].im);
       ctx.fillStyle = pal.raw;
       ctx.beginPath();
@@ -1481,7 +1833,6 @@
       ctx.fill();
     }
 
-    // f0 resonance marker
     const kpis = analysis.kpis || {};
     if (typeof kpis.gamma_real === "number" && typeof kpis.gamma_imag === "number") {
       const [fx, fy] = toXY(kpis.gamma_real, kpis.gamma_imag);
@@ -1494,7 +1845,6 @@
       ctx.stroke();
     }
 
-    // Animated L-Match trajectory
     const lmatch = analysis.l_match || {};
     const traj = lmatch.smith_trajectory || [];
     if (el.showLMatchToggle.checked && traj.length > 1) {
@@ -1525,7 +1875,6 @@
       }
       ctx.stroke();
 
-      // Animated tracer dot
       const [dotX, dotY] = toXY(headRe, headIm);
       ctx.fillStyle = pal.matched;
       ctx.beginPath();
@@ -1533,7 +1882,6 @@
       ctx.fill();
     }
 
-    // Hover marker
     if (state.rfHoverIdx >= 0 && state.rfHoverIdx < smithPts.length) {
       const hp = smithPts[state.rfHoverIdx];
       const [hx, hy] = toXY(hp.re, hp.im);
@@ -1544,7 +1892,6 @@
       ctx.stroke();
     }
 
-    // Labels
     ctx.fillStyle = pal.muted;
     ctx.font = "600 11px sans-serif";
     ctx.textAlign = "left";
@@ -1566,20 +1913,22 @@
     const sweeps = analysis.sweeps || {};
     const freqs = sweeps.freqs_ghz || [];
     const s11 = sweeps.s11_db || [];
-    const s21 = sweeps.s21_db || null;
+    const s21 = Array.isArray(sweeps.s21_db) ? sweeps.s21_db : null;
+    const s31 = Array.isArray(sweeps.s31_db) ? sweeps.s31_db : null;
+    const s41 = Array.isArray(sweeps.s41_db) ? sweeps.s41_db : null;
     const matched = (analysis.l_match && analysis.l_match.matched_s11_db_sweep) || null;
     if (freqs.length < 2) return;
 
     const padL = 46;
     const padR = 16;
-    const padT = 22;
+    const padT = 28;
     const padB = 34;
     const pw = Math.max(80, w - padL - padR);
     const ph = Math.max(80, h - padT - padB);
 
     const fMin = freqs[0];
     const fMax = freqs[freqs.length - 1];
-    const yMin = -40;
+    const yMin = -45;
     const yMax = 0;
 
     const fToX = (f) => padL + ((f - fMin) / Math.max(1e-6, fMax - fMin)) * pw;
@@ -1588,7 +1937,6 @@
       return padT + ((yMax - clamped) / (yMax - yMin)) * ph;
     };
 
-    // Grid
     ctx.strokeStyle = pal.grid;
     ctx.lineWidth = 1;
     [0, -10, -20, -30, -40].forEach((db) => {
@@ -1603,7 +1951,6 @@
       ctx.fillText(`${db}`, padL - 6, y + 4);
     });
 
-    // -10 dB target line
     ctx.save();
     ctx.strokeStyle = pal.amber;
     ctx.setLineDash([5, 4]);
@@ -1615,10 +1962,12 @@
     ctx.stroke();
     ctx.restore();
 
-    const plotCurve = (vals, color, lineW) => {
+    const plotCurve = (vals, color, lineW, dash) => {
       if (!vals || vals.length !== freqs.length) return;
+      ctx.save();
       ctx.strokeStyle = color;
       ctx.lineWidth = lineW;
+      if (dash) ctx.setLineDash(dash);
       ctx.beginPath();
       freqs.forEach((f, i) => {
         const px = fToX(f);
@@ -1627,17 +1976,17 @@
         else ctx.lineTo(px, py);
       });
       ctx.stroke();
+      ctx.restore();
     };
 
-    plotCurve(s11, pal.raw, 2.3);
+    plotCurve(s11, pal.raw, 2.4, null);
     if (el.showLMatchToggle.checked && matched) {
-      plotCurve(matched, pal.matched, 2.3);
+      plotCurve(matched, pal.matched, 2.2, [6, 3]);
     }
-    if (s21) {
-      plotCurve(s21, pal.s21, 1.8);
-    }
+    if (s21) plotCurve(s21, pal.s21, 1.9, null);
+    if (s31) plotCurve(s31, pal.s31, 1.9, null);
+    if (s41) plotCurve(s41, pal.s41, 1.9, null);
 
-    // Hover cursor
     if (state.rfHoverIdx >= 0 && state.rfHoverIdx < freqs.length) {
       const hx = fToX(freqs[state.rfHoverIdx]);
       ctx.strokeStyle = pal.crimson;
@@ -1648,7 +1997,6 @@
       ctx.stroke();
     }
 
-    // X-axis ticks
     ctx.fillStyle = pal.muted;
     ctx.font = "11px monospace";
     ctx.textAlign = "left";
@@ -1656,18 +2004,25 @@
     ctx.textAlign = "right";
     ctx.fillText(`${fMax.toFixed(2)} GHz`, padL + pw, h - 10);
 
-    // Legend
-    ctx.textAlign = "left";
-    ctx.fillStyle = pal.raw;
-    ctx.fillText("Raw |S11|", padL + 6, padT + 14);
+    // Dynamic Multi-Port Legend
+    const legendItems = [{ label: "S11", color: pal.raw }];
     if (el.showLMatchToggle.checked && matched) {
-      ctx.fillStyle = pal.matched;
-      ctx.fillText("Matched |S11|", padL + 78, padT + 14);
+      legendItems.push({ label: "Matched", color: pal.matched });
     }
-    if (s21) {
-      ctx.fillStyle = pal.s21;
-      ctx.fillText("|S21|", padL + 178, padT + 14);
-    }
+    if (s21) legendItems.push({ label: "S21", color: pal.s21 });
+    if (s31) legendItems.push({ label: "S31", color: pal.s31 });
+    if (s41) legendItems.push({ label: "S41", color: pal.s41 });
+
+    ctx.font = "600 10.5px monospace";
+    ctx.textAlign = "left";
+    let lx = padL + 4;
+    const ly = 15;
+    legendItems.forEach((item) => {
+      ctx.fillStyle = item.color;
+      ctx.fillRect(lx, ly - 7, 10, 3);
+      ctx.fillText(item.label, lx + 14, ly);
+      lx += 14 + ctx.measureText(item.label).width + 12;
+    });
   }
 
   function drawSmithAndSweep() {
@@ -1713,10 +2068,29 @@
       { label: "-10 dB BW", value: `${Number(k.bw_10db_mhz || 0).toFixed(1)} MHz (${Number(k.bw_10db_pct || 0).toFixed(1)}%)` },
       { label: "Z_in(f0)", value: `${Number(k.z_in_real_ohm || 0).toFixed(1)} ${k.z_in_imag_ohm >= 0 ? "+" : "-"} j${Math.abs(Number(k.z_in_imag_ohm || 0)).toFixed(1)} Ω` },
     ];
+
     if (analysis.n_ports === 2) {
-      tiles.push({ label: "Isolation @ f0", value: `${Number(k.isolation_at_f0_db || 0).toFixed(2)} dB` });
+      tiles.push({ label: "Isolation |S21| @ f0", value: `${Number(k.isolation_at_f0_db || 0).toFixed(2)} dB` });
       tiles.push({ label: "ECC @ f0", value: `${Number(k.ecc_at_f0 || 0).toFixed(4)}` });
+      if (typeof k.dg_at_f0_db === "number") {
+        tiles.push({ label: "Diversity Gain (DG)", value: `${Number(k.dg_at_f0_db).toFixed(3)} dB` });
+      }
+    } else if (analysis.n_ports >= 4) {
+      const worstIso =
+        typeof k.worst_isolation_at_f0_db === "number"
+          ? k.worst_isolation_at_f0_db
+          : k.isolation_at_f0_db;
+      tiles.push({ label: "Worst Isolation @ f0", value: `${Number(worstIso || 0).toFixed(2)} dB` });
+      tiles.push({
+        label: "S21 / S31 / S41 Iso",
+        value: `${Number(k.isolation_at_f0_db || 0).toFixed(1)} / ${Number(k.isolation_31_at_f0_db || 0).toFixed(1)} / ${Number(k.isolation_41_at_f0_db || 0).toFixed(1)} dB`,
+      });
+      const maxEcc = typeof k.max_ecc_at_f0 === "number" ? k.max_ecc_at_f0 : k.ecc_at_f0;
+      const minDg = typeof k.min_dg_at_f0_db === "number" ? k.min_dg_at_f0_db : k.dg_at_f0_db;
+      tiles.push({ label: "Max ECC @ f0", value: `${Number(maxEcc || 0).toFixed(4)}` });
+      tiles.push({ label: "Diversity Gain (DG)", value: `${Number(minDg || 0).toFixed(3)} dB` });
     }
+
     el.smithKpiGrid.innerHTML = tiles
       .map((t) => `<div class="kpi-tile"><div class="kpi-label">${escapeHtml(t.label)}</div><div class="kpi-val">${escapeHtml(t.value)}</div></div>`)
       .join("");
@@ -1750,7 +2124,19 @@
     const p = pts[idx];
     const sign = p.z_im >= 0 ? "+" : "-";
     el.smithHoverReadout.textContent = `${p.f_ghz.toFixed(3)} GHz | Zin=${p.z_re.toFixed(1)}${sign}j${Math.abs(p.z_im).toFixed(1)} Ω | VSWR=${p.vswr.toFixed(2)}`;
-    el.sweepHoverReadout.textContent = `${p.f_ghz.toFixed(3)} GHz | Raw |S11|=${p.s11_db.toFixed(2)} dB`;
+
+    const sw = analysis.sweeps || {};
+    let sweepTxt = `${p.f_ghz.toFixed(3)} GHz | S11=${p.s11_db.toFixed(2)} dB`;
+    if (Array.isArray(sw.s21_db) && typeof sw.s21_db[idx] === "number") {
+      sweepTxt += ` | S21=${sw.s21_db[idx].toFixed(1)}`;
+    }
+    if (Array.isArray(sw.s31_db) && typeof sw.s31_db[idx] === "number") {
+      sweepTxt += ` | S31=${sw.s31_db[idx].toFixed(1)}`;
+    }
+    if (Array.isArray(sw.s41_db) && typeof sw.s41_db[idx] === "number") {
+      sweepTxt += ` | S41=${sw.s41_db[idx].toFixed(1)}`;
+    }
+    el.sweepHoverReadout.textContent = sweepTxt;
     drawSmithAndSweep();
   }
 
@@ -1761,7 +2147,11 @@
       const resp = await apiFetch("/api/rf/analyze", {
         method: "POST",
         headers: { "Content-Type": "application/json" },
-        body: JSON.stringify({ filename, content }),
+        body: JSON.stringify({
+          filename,
+          content,
+          project_id: state.activeProjectId || null,
+        }),
       });
       const data = await resp.json().catch(() => ({}));
       if (resp.status === 402 && data.upgrade_required) {
@@ -1769,8 +2159,12 @@
         return;
       }
       if (!resp.ok) throw new Error(data.detail || `Analysis failed (${resp.status})`);
+      if (state.activeWorkspace !== "chat") {
+        switchWorkspace("chat");
+      }
       renderTouchstoneAnalysis(data);
-      showToast(`Touchstone ${filename} analyzed & L-match solved.`, "success");
+      if (state.activeProjectId) fetchProjects();
+      showToast(`Touchstone ${filename} (${data.n_ports}-Port) analyzed & L-match solved.`, "success");
     } catch (err) {
       showToast(err.message || "Touchstone analysis failed.", "error");
     }
@@ -1808,7 +2202,7 @@
     el.skillParamsGrid.innerHTML = Object.entries(params)
       .map(
         ([k, v]) =>
-          `<div class="kpi-tile"><div class="kpi-label">${escapeHtml(k)}</div><div class="kpi-val">${escapeHtml(String(v))}</div></div>`
+          `<div class="kpi-tile"><div class="kpi-label">${escapeHtml(k)}</div><div class="kpi-val">${escapeHtml(Array.isArray(v) ? v.join(", ") : String(v))}</div></div>`
       )
       .join("");
 
@@ -1818,7 +2212,10 @@
     setCanvasOpen(true, "skill");
   }
 
-  async function submitProSkill(query) {
+  async function submitProSkill(query, explicitSkillId) {
+    if (state.activeWorkspace !== "chat") {
+      switchWorkspace("chat");
+    }
     startProgressIndicator(query, Boolean(state.activeSlug));
     el.promptInput.value = "";
     updateSendButtonState();
@@ -1838,7 +2235,13 @@
       const resp = await apiFetch("/api/skills/run", {
         method: "POST",
         headers: { "Content-Type": "application/json" },
-        body: JSON.stringify({ query }),
+        body: JSON.stringify({
+          query,
+          skill_id: explicitSkillId || null,
+          provider: state.aiProvider,
+          model: state.aiModel,
+          project_id: state.activeProjectId || null,
+        }),
       });
       const payload = await resp.json().catch(() => ({}));
       if (resp.status === 402 && payload.upgrade_required) {
@@ -1858,7 +2261,7 @@
         thinking_summary: payload.thinking_summary || "",
         ai_mode: "pro_skill",
         model: payload.skill_id || "rf_pro",
-        citations: [],
+        citations: payload.citations || [],
         generated_downloads: payload.download_url
           ? [{ label: payload.artifact_filename || "Script", filename: payload.artifact_filename, download_url: payload.download_url, size_bytes: (payload.artifact_content || "").length }]
           : [],
@@ -1872,7 +2275,9 @@
         wireThinkingDrawerLabels(el.initialThinkingSlot);
         el.initialDeepMarkdown.innerHTML = renderMarkdownToHtml(turn.text);
         el.initialDeepMarkdown.classList.remove("hidden");
-        el.initialCitationsSlot.classList.add("hidden");
+        const citesHtml = renderCitationsHtml(turn.citations);
+        el.initialCitationsSlot.innerHTML = citesHtml;
+        el.initialCitationsSlot.classList.toggle("hidden", !citesHtml);
         el.initialDownloadCards.innerHTML = renderDownloadCardsHtml(turn.generated_downloads);
         el.initialDownloadCards.classList.toggle("hidden", turn.generated_downloads.length === 0);
         el.secIntuition.innerHTML = "";
@@ -1886,12 +2291,1144 @@
       }
 
       renderSkillResult(payload);
+      if (state.activeProjectId) fetchProjects();
       showToast("Pro Skill ready in right Canvas.", "success");
     } catch (err) {
       stopProgressIndicator();
       el.followupTurns.querySelectorAll(".pending-user-turn").forEach((n) => n.remove());
       showError(err.message || "Pro Skill execution failed.");
     }
+  }
+
+  // ---------------------------------------------------------------------------
+  // Workspace 1: RF & HFSS Projects
+  // ---------------------------------------------------------------------------
+  function getActiveProjectObj() {
+    if (!state.activeProjectId) return null;
+    return state.projects.find((p) => p.id === state.activeProjectId) || null;
+  }
+
+  function renderActiveProjectIndicators() {
+    const active = getActiveProjectObj();
+
+    if (el.activeProjectChip) {
+      if (active) {
+        el.activeProjectChip.innerHTML = `Project: ${escapeHtml(active.name)} <button type="button" id="clearActiveProjectChipBtn" style="border:none;background:transparent;color:inherit;cursor:pointer;font-weight:700;padding:0 0 0 4px;" aria-label="Clear active project">&times;</button>`;
+        el.activeProjectChip.classList.remove("hidden");
+        const clearBtn = document.getElementById("clearActiveProjectChipBtn");
+        if (clearBtn) {
+          clearBtn.addEventListener("click", () => {
+            setActiveProject("");
+          });
+        }
+      } else {
+        el.activeProjectChip.classList.add("hidden");
+        el.activeProjectChip.innerHTML = "";
+      }
+    }
+
+    if (el.activeProjectBanner) {
+      if (active) {
+        el.activeProjectBanner.innerHTML = `
+          <div>
+            <strong>Active Chat Context:</strong> ${escapeHtml(active.name)}
+            <span class="ws-badge ws-badge-gold" style="margin-left:6px;">${escapeHtml(active.target_band)}</span>
+            <span class="ws-badge" style="margin-left:4px;">${escapeHtml(active.substrate)}</span>
+          </div>
+          <div class="ws-actions">
+            <button type="button" class="mini-btn" id="bannerGoChatBtn">Open Studio Chat</button>
+            <button type="button" class="mini-btn" id="bannerClearProjectBtn">Clear Context</button>
+          </div>
+        `;
+        const goBtn = document.getElementById("bannerGoChatBtn");
+        const clrBtn = document.getElementById("bannerClearProjectBtn");
+        if (goBtn) goBtn.addEventListener("click", () => switchWorkspace("chat"));
+        if (clrBtn) clrBtn.addEventListener("click", () => setActiveProject(""));
+      } else {
+        el.activeProjectBanner.innerHTML =
+          "<span><strong>Active Chat Context:</strong> None selected &mdash; click <strong>Use in Chat</strong> on any project to inject its substrate, band &amp; custom RF instructions into Gemini / ChatGPT.</span>";
+      }
+    }
+  }
+
+  function setActiveProject(projectId) {
+    persistActiveProjectId(projectId);
+    renderActiveProjectIndicators();
+    renderProjectsWorkspace();
+    const active = getActiveProjectObj();
+    if (active) {
+      showToast(`Active project set to "${active.name}" for Studio Chat.`, "success");
+    } else {
+      showToast("Cleared active project context.", "info");
+    }
+  }
+
+  function openProjectModal(data, isEdit) {
+    const src = data || {};
+    el.projectModalTitle.textContent = isEdit ? "Edit RF Project" : "New RF Project";
+    el.projectIdInput.value = isEdit && src.id ? src.id : "";
+    el.projectNameInput.value = src.name || "";
+    el.projectDescInput.value = src.description || "";
+    el.projectSubstrateInput.value = src.substrate || "Rogers RO4350B";
+    el.projectBandInput.value = src.target_band || "3.5 GHz (5G n78)";
+    el.projectSolverInput.value = src.solver || "Ansys HFSS";
+    el.projectInstructionsInput.value = src.instructions || "";
+    el.projectModal.classList.remove("hidden");
+    el.projectNameInput.focus();
+  }
+
+  function closeProjectModal() {
+    el.projectModal.classList.add("hidden");
+  }
+
+  function renderProjectDetailDrawer(project) {
+    if (!el.projectDetailDrawer) return;
+    if (!project) {
+      el.projectDetailDrawer.classList.add("hidden");
+      el.projectDetailDrawer.innerHTML = "";
+      return;
+    }
+
+    const threads = Array.isArray(project.threads) ? project.threads : [];
+    const scans = Array.isArray(project.scans) ? project.scans : [];
+    const scripts = Array.isArray(project.scripts) ? project.scripts : [];
+
+    const threadsHtml = threads.length
+      ? threads
+          .map(
+            (t) => `
+            <div class="project-linked-item">
+              <div>
+                <strong>${escapeHtml(t.title || t.slug || "Study Thread")}</strong>
+                <span class="ws-badge" style="margin-left:6px;">${escapeHtml(t.slug || t.id || "")}</span>
+              </div>
+              <button type="button" class="mini-btn" data-open-thread="${escapeHtml(t.slug || "")}">Open in Chat &rarr;</button>
+            </div>`
+          )
+          .join("")
+      : '<div class="ws-card-desc">No chat threads linked yet. Activate this project and start a Studio Chat conversation.</div>';
+
+    const scansHtml = scans.length
+      ? scans
+          .map(
+            (s) => `
+            <div class="project-linked-item">
+              <div>
+                <strong>${escapeHtml(s.filename || s.analysis_id || "Touchstone Scan")}</strong>
+                <span class="ws-badge ws-badge-gold" style="margin-left:6px;">${escapeHtml(s.n_ports || 1)}-Port</span>
+                ${
+                  typeof s.f0_ghz === "number"
+                    ? `<span class="ws-badge" style="margin-left:4px;">f0=${Number(s.f0_ghz).toFixed(3)} GHz</span>`
+                    : ""
+                }
+                ${
+                  typeof s.min_s11_db === "number"
+                    ? `<span class="ws-badge" style="margin-left:4px;">|S11|=${Number(s.min_s11_db).toFixed(1)} dB</span>`
+                    : ""
+                }
+              </div>
+              <span class="ws-card-meta"><code>${escapeHtml(s.analysis_id || s.id || "")}</code></span>
+            </div>`
+          )
+          .join("")
+      : '<div class="ws-card-desc">No Touchstone .s1p/.s2p/.s4p scans linked yet.</div>';
+
+    const scriptsHtml = scripts.length
+      ? scripts
+          .map((sc) => {
+            const runId = sc.run_id || sc.id || "";
+            const dlUrl = sc.download_url || (runId ? `/api/skills/download/${encodeURIComponent(runId)}` : "");
+            const fname = sc.artifact_filename || sc.filename || "rf_script.py";
+            return `
+              <div class="project-linked-item">
+                <div>
+                  <strong>${escapeHtml(sc.title || fname)}</strong>
+                  <span class="ws-badge" style="margin-left:6px;"><code>${escapeHtml(fname)}</code></span>
+                </div>
+                ${
+                  dlUrl
+                    ? `<button type="button" class="mini-btn" data-download-script="${escapeHtml(dlUrl)}" data-script-name="${escapeHtml(fname)}">Download .py</button>`
+                    : ""
+                }
+              </div>`;
+          })
+          .join("")
+      : '<div class="ws-card-desc">No PyAEDT or post-processing scripts linked yet.</div>';
+
+    el.projectDetailDrawer.innerHTML = `
+      <div class="ws-card-head">
+        <div>
+          <h3>${escapeHtml(project.name)}</h3>
+          <p class="ws-card-desc">${escapeHtml(project.description || "RF engineering workspace project.")}</p>
+        </div>
+        <div class="ws-actions">
+          <button type="button" class="canvas-chip primary-chip" id="drawerUseProjectBtn">Use in Chat</button>
+          <button type="button" class="mini-btn" id="drawerEditProjectBtn">Edit Spec</button>
+          <button type="button" class="mini-btn" id="drawerZipProjectBtn">Export ZIP</button>
+          <button type="button" class="mini-btn" id="drawerCloseProjectBtn">Close</button>
+        </div>
+      </div>
+
+      <div class="project-spec-grid">
+        <div class="kpi-tile"><div class="kpi-label">Substrate</div><div class="kpi-val" style="font-size:0.86rem;">${escapeHtml(project.substrate)}</div></div>
+        <div class="kpi-tile"><div class="kpi-label">Target Band</div><div class="kpi-val" style="font-size:0.86rem;">${escapeHtml(project.target_band)}</div></div>
+        <div class="kpi-tile"><div class="kpi-label">EM Solver</div><div class="kpi-val" style="font-size:0.86rem;">${escapeHtml(project.solver)}</div></div>
+        <div class="kpi-tile"><div class="kpi-label">Project ID</div><div class="kpi-val" style="font-size:0.86rem;">${escapeHtml(project.id)}</div></div>
+      </div>
+
+      <div class="card-block">
+        <h4>Custom RF Engineering Instructions</h4>
+        <p class="prose">${escapeHtml(project.instructions || "No custom RF instructions specified.")}</p>
+      </div>
+
+      <div class="card-block">
+        <h4>Linked Study Threads (${threads.length})</h4>
+        <div class="project-linked-list">${threadsHtml}</div>
+      </div>
+
+      <div class="card-block">
+        <h4>Linked Touchstone .s1p / .s2p / .s4p Scans (${scans.length})</h4>
+        <div class="project-linked-list">${scansHtml}</div>
+      </div>
+
+      <div class="card-block">
+        <h4>Linked PyAEDT &amp; Python Scripts (${scripts.length})</h4>
+        <div class="project-linked-list">${scriptsHtml}</div>
+      </div>
+    `;
+    el.projectDetailDrawer.classList.remove("hidden");
+
+    const useBtn = document.getElementById("drawerUseProjectBtn");
+    const editBtn = document.getElementById("drawerEditProjectBtn");
+    const zipBtn = document.getElementById("drawerZipProjectBtn");
+    const closeBtn = document.getElementById("drawerCloseProjectBtn");
+
+    if (useBtn) useBtn.addEventListener("click", () => {
+      setActiveProject(project.id);
+      switchWorkspace("chat");
+    });
+    if (editBtn) editBtn.addEventListener("click", () => openProjectModal(project, true));
+    if (zipBtn) zipBtn.addEventListener("click", () => exportProjectZip(project.id, project.name));
+    if (closeBtn) closeBtn.addEventListener("click", () => {
+      state.inspectedProjectId = "";
+      renderProjectDetailDrawer(null);
+    });
+
+    el.projectDetailDrawer.querySelectorAll("[data-open-thread]").forEach((btn) => {
+      btn.addEventListener("click", () => {
+        const slug = btn.getAttribute("data-open-thread");
+        if (slug) {
+          switchWorkspace("chat");
+          loadSavedTopic(slug);
+        }
+      });
+    });
+
+    el.projectDetailDrawer.querySelectorAll("[data-download-script]").forEach((btn) => {
+      btn.addEventListener("click", () => {
+        const url = btn.getAttribute("data-download-script");
+        const fname = btn.getAttribute("data-script-name") || "script.py";
+        if (url) triggerBrowserDownload(url, fname);
+      });
+    });
+  }
+
+  function exportProjectZip(projectId, projectName) {
+    const safeName = (projectName || projectId || "rf_project").toLowerCase().replace(/[^a-z0-9]+/g, "_");
+    triggerBrowserDownload(`/api/projects/${encodeURIComponent(projectId)}/export-zip`, `${safeName}.zip`);
+    showToast(`Downloading ${safeName}.zip bundle...`, "success");
+  }
+
+  function renderProjectsWorkspace() {
+    if (el.navProjectsCount) {
+      el.navProjectsCount.textContent = String(state.projects.length);
+    }
+    if (el.projectsBackendBadge) {
+      const isCloud = state.projectStorageBackend === "supabase";
+      el.projectsBackendBadge.textContent = isCloud ? "Supabase Cloud" : "Local Store";
+      el.projectsBackendBadge.className = `ws-badge ${isCloud ? "ws-badge-ok" : "ws-badge-muted"}`;
+    }
+
+    renderActiveProjectIndicators();
+
+    if (el.projectTemplatesRow) {
+      const templates = state.projectTemplates.length ? state.projectTemplates : DEFAULT_PROJECT_TEMPLATES;
+      el.projectTemplatesRow.innerHTML =
+        '<span class="ws-badge ws-badge-gold">Starter Templates</span>' +
+        templates
+          .map(
+            (tpl) =>
+              `<button type="button" class="sample-chip" data-project-template="${escapeHtml(tpl.id)}">+ ${escapeHtml(tpl.name)}</button>`
+          )
+          .join("");
+      el.projectTemplatesRow.querySelectorAll("[data-project-template]").forEach((btn) => {
+        btn.addEventListener("click", () => {
+          const tid = btn.getAttribute("data-project-template");
+          const tpl = templates.find((t) => t.id === tid);
+          if (tpl) openProjectModal(tpl, false);
+        });
+      });
+    }
+
+    if (!el.projectsGrid) return;
+    if (state.projects.length === 0) {
+      el.projectsGrid.innerHTML = `
+        <div class="ws-empty" style="grid-column:1/-1;">
+          <strong>No RF projects created yet.</strong><br>
+          Pick a starter template above (<em>5G MIMO 3.5 GHz</em>, <em>X-Band Waveguide</em>, or <em>HFSS PyAEDT Automation</em>) or click <strong>+ New Project</strong> to begin.
+        </div>`;
+      renderProjectDetailDrawer(null);
+      return;
+    }
+
+    el.projectsGrid.innerHTML = "";
+    state.projects.forEach((proj) => {
+      const isActive = proj.id === state.activeProjectId;
+      const tCount = (proj.threads || []).length;
+      const sCount = (proj.scans || []).length;
+      const pCount = (proj.scripts || []).length;
+
+      const card = document.createElement("article");
+      card.className = `ws-card ${isActive ? "active" : ""}`;
+      card.innerHTML = `
+        <div style="display:flex;flex-direction:column;gap:10px;">
+          <div class="ws-card-head">
+            <h3>${escapeHtml(proj.name)}</h3>
+            ${isActive ? '<span class="ws-badge ws-badge-gold">Active in Chat</span>' : ""}
+          </div>
+          <p class="ws-card-desc">${escapeHtml(proj.description || "RF & HFSS workspace project.")}</p>
+          <div class="ws-card-meta">
+            <span class="ws-badge ws-badge-gold">${escapeHtml(proj.substrate)}</span>
+            <span class="ws-badge">${escapeHtml(proj.target_band)}</span>
+            <span class="ws-badge">${escapeHtml(proj.solver)}</span>
+          </div>
+          <div class="ws-card-meta">
+            <span>${tCount} Thread${tCount === 1 ? "" : "s"}</span>
+            <span>&middot;</span>
+            <span>${sCount} Scan${sCount === 1 ? "" : "s"}</span>
+            <span>&middot;</span>
+            <span>${pCount} Script${pCount === 1 ? "" : "s"}</span>
+          </div>
+        </div>
+        <div class="ws-card-actions">
+          <div style="display:flex;flex-wrap:wrap;gap:6px;">
+            <button type="button" class="canvas-chip ${isActive ? "" : "primary-chip"}" data-proj-use="${escapeHtml(proj.id)}">
+              ${isActive ? "Active" : "Use in Chat"}
+            </button>
+            <button type="button" class="mini-btn" data-proj-inspect="${escapeHtml(proj.id)}">Inspect / Edit</button>
+            <button type="button" class="mini-btn" data-proj-zip="${escapeHtml(proj.id)}">Export ZIP</button>
+          </div>
+          <button type="button" class="mini-btn" data-proj-del="${escapeHtml(proj.id)}" style="color:var(--danger);">Delete</button>
+        </div>
+      `;
+
+      card.querySelector("[data-proj-use]").addEventListener("click", () => {
+        setActiveProject(proj.id);
+      });
+      card.querySelector("[data-proj-inspect]").addEventListener("click", () => {
+        inspectProjectById(proj.id);
+      });
+      card.querySelector("[data-proj-zip]").addEventListener("click", () => {
+        exportProjectZip(proj.id, proj.name);
+      });
+      card.querySelector("[data-proj-del]").addEventListener("click", () => {
+        deleteProjectById(proj.id, proj.name);
+      });
+      el.projectsGrid.appendChild(card);
+    });
+
+    if (state.inspectedProjectId) {
+      const found = state.projects.find((p) => p.id === state.inspectedProjectId);
+      renderProjectDetailDrawer(found || null);
+    }
+  }
+
+  async function inspectProjectById(projectId) {
+    state.inspectedProjectId = projectId;
+    try {
+      const resp = await apiFetch(`/api/projects/${encodeURIComponent(projectId)}`);
+      if (resp.ok) {
+        const fresh = await resp.json();
+        renderProjectDetailDrawer(fresh);
+        el.projectDetailDrawer.scrollIntoView({ behavior: "smooth", block: "nearest" });
+        return;
+      }
+    } catch (_err) {
+      // Fallback to cached project
+    }
+    const local = state.projects.find((p) => p.id === projectId);
+    renderProjectDetailDrawer(local || null);
+  }
+
+  async function deleteProjectById(projectId, projectName) {
+    if (!window.confirm(`Delete project "${projectName || projectId}"?`)) return;
+    try {
+      const resp = await apiFetch(`/api/projects/${encodeURIComponent(projectId)}`, {
+        method: "DELETE",
+      });
+      const data = await resp.json().catch(() => ({}));
+      if (!resp.ok) throw new Error(data.detail || "Failed to delete project");
+      if (state.activeProjectId === projectId) persistActiveProjectId("");
+      if (state.inspectedProjectId === projectId) state.inspectedProjectId = "";
+      await fetchProjects();
+      showToast(`Deleted project "${projectName}".`, "info");
+    } catch (err) {
+      showToast(err.message || "Could not delete project.", "error");
+    }
+  }
+
+  async function fetchProjects() {
+    try {
+      const resp = await apiFetch("/api/projects");
+      if (!resp.ok) return;
+      const data = await resp.json();
+      state.projects = Array.isArray(data.projects) ? data.projects : [];
+      if (Array.isArray(data.templates) && data.templates.length > 0) {
+        state.projectTemplates = data.templates;
+      }
+      state.projectStorageBackend = data.storage_backend || "local";
+
+      if (state.activeProjectId && !state.projects.some((p) => p.id === state.activeProjectId)) {
+        persistActiveProjectId("");
+      }
+      renderProjectsWorkspace();
+      if (state.activeWorkspace === "plugins") {
+        renderPluginsWorkspace();
+      }
+    } catch (_err) {
+      renderProjectsWorkspace();
+    }
+  }
+
+  // ---------------------------------------------------------------------------
+  // Workspace 2: Skills Hub (Built-In + Custom Skills)
+  // ---------------------------------------------------------------------------
+  function openSkillBuilderModal(skill) {
+    const isEdit = Boolean(skill && skill.id);
+    el.skillBuilderTitle.textContent = isEdit ? "Edit Custom RF Skill" : "Create Custom RF Skill";
+    el.skillEditIdInput.value = isEdit ? skill.id : "";
+    el.skillNameInput.value = (skill && skill.name) || "";
+    el.skillDescInput.value = (skill && skill.description) || "";
+    el.skillKeywordsInput.value = Array.isArray(skill && skill.trigger_keywords)
+      ? skill.trigger_keywords.join(", ")
+      : (skill && skill.trigger_keywords) || "";
+    el.skillInstructionsInput.value = (skill && skill.system_instructions) || "";
+    el.skillEnabledInput.checked = skill ? skill.enabled !== false : true;
+    el.skillBuilderModal.classList.remove("hidden");
+    el.skillNameInput.focus();
+  }
+
+  function closeSkillBuilderModal() {
+    el.skillBuilderModal.classList.add("hidden");
+  }
+
+  function setAiModeUi(mode) {
+    state.aiMode = mode;
+    document.querySelectorAll(".mode-pill").forEach((p) => {
+      p.classList.toggle("active", p.getAttribute("data-mode") === mode);
+    });
+    if (mode === "pro_skills") {
+      el.promptInput.placeholder = "Describe PyAEDT HFSS geometry (e.g. '2.4 GHz patch on Rogers 5880') or RF trade-off...";
+    } else if (mode === "deep_research") {
+      el.promptInput.placeholder = "Ask an RF engineering question for Deep Research + web citations...";
+    } else {
+      el.promptInput.placeholder = "Ask any RF concept, attach .s1p/.s2p/.s4p, or switch to Pro Skills...";
+    }
+  }
+
+  function runSkillInStudio(skill) {
+    const activeProj = getActiveProjectObj();
+    let prompt = SKILL_DEFAULT_PROMPTS[skill.id];
+    if (!prompt) {
+      prompt = skill.description
+        ? `Run "${skill.name}": ${skill.description}`
+        : `Execute custom RF engineering skill "${skill.name}"`;
+    }
+    if (activeProj) {
+      prompt += ` (Project: ${activeProj.name}, ${activeProj.substrate}, ${activeProj.target_band})`;
+    }
+    setAiModeUi("pro_skills");
+    switchWorkspace("chat");
+    submitProSkill(prompt, skill.id);
+  }
+
+  async function toggleSkillEnabled(skillId, enabled) {
+    try {
+      const resp = await apiFetch(`/api/skills/${encodeURIComponent(skillId)}/toggle`, {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ enabled: Boolean(enabled) }),
+      });
+      const data = await resp.json().catch(() => ({}));
+      if (!resp.ok) throw new Error(data.detail || "Could not toggle skill");
+      await fetchSkills();
+      showToast(`Skill ${enabled ? "enabled" : "disabled"}.`, "info");
+    } catch (err) {
+      showToast(err.message || "Failed to update skill toggle.", "error");
+    }
+  }
+
+  async function deleteCustomSkillById(skillId, skillName) {
+    if (!window.confirm(`Delete custom skill "${skillName || skillId}"?`)) return;
+    try {
+      const resp = await apiFetch(`/api/skills/custom/${encodeURIComponent(skillId)}`, {
+        method: "DELETE",
+      });
+      const data = await resp.json().catch(() => ({}));
+      if (!resp.ok) throw new Error(data.detail || "Failed to delete skill");
+      await fetchSkills();
+      showToast(`Deleted custom skill "${skillName}".`, "info");
+    } catch (err) {
+      showToast(err.message || "Could not delete custom skill.", "error");
+    }
+  }
+
+  function renderSkillsWorkspace() {
+    const builtins = Array.isArray(state.skillsData.skills) ? state.skillsData.skills : [];
+    const customs = Array.isArray(state.skillsData.custom_skills) ? state.skillsData.custom_skills : [];
+    const totalCount = builtins.length + customs.length;
+
+    if (el.navSkillsCount) el.navSkillsCount.textContent = String(totalCount || 5);
+    if (el.builtinSkillsCount) el.builtinSkillsCount.textContent = String(builtins.length);
+    if (el.customSkillsCount) el.customSkillsCount.textContent = String(customs.length);
+    if (el.skillsTierBadge) {
+      el.skillsTierBadge.textContent = state.skillsData.unlocked ? "Pro Skills Unlocked" : "Pro Plan Required";
+      el.skillsTierBadge.className = `ws-badge ${state.skillsData.unlocked ? "ws-badge-gold" : "ws-badge-muted"}`;
+    }
+
+    if (el.builtinSkillsGrid) {
+      el.builtinSkillsGrid.innerHTML = "";
+      builtins.forEach((sk) => {
+        const isEnabled = sk.enabled !== false;
+        const card = document.createElement("article");
+        card.className = `skill-card ${isEnabled ? "enabled" : "disabled"}`;
+        card.innerHTML = `
+          <div style="display:flex;flex-direction:column;gap:10px;">
+            <div class="ws-card-head">
+              <div>
+                <h4>${escapeHtml(sk.name)}</h4>
+                <div class="ws-card-meta" style="margin-top:4px;">
+                  <span class="ws-badge ws-badge-gold">${escapeHtml(formatDomain(sk.category || "rf_skill"))}</span>
+                  <span class="ws-badge">${escapeHtml(sk.downloadable_ext || ".py")}</span>
+                </div>
+              </div>
+              <label class="skill-toggle-switch" title="Enable or disable ${escapeHtml(sk.name)}">
+                <input type="checkbox" ${isEnabled ? "checked" : ""} aria-label="Toggle ${escapeHtml(sk.name)}">
+                <span></span>
+              </label>
+            </div>
+            <p class="ws-card-desc">${escapeHtml(sk.description || "")}</p>
+          </div>
+          <div class="ws-card-actions">
+            <span class="ws-card-meta"><code>${escapeHtml(sk.id)}</code></span>
+            <button type="button" class="canvas-chip primary-chip" data-run-skill="${escapeHtml(sk.id)}" ${isEnabled ? "" : "disabled"}>
+              Run in Studio
+            </button>
+          </div>
+        `;
+        const cb = card.querySelector('input[type="checkbox"]');
+        cb.addEventListener("change", () => toggleSkillEnabled(sk.id, cb.checked));
+        card.querySelector("[data-run-skill]").addEventListener("click", () => runSkillInStudio(sk));
+        el.builtinSkillsGrid.appendChild(card);
+      });
+    }
+
+    if (el.customSkillsGrid) {
+      el.customSkillsGrid.innerHTML = "";
+      if (customs.length === 0) {
+        el.customSkillsGrid.innerHTML = `
+          <div class="ws-empty" style="grid-column:1/-1;">
+            <strong>No custom skills yet.</strong><br>
+            Click <strong>+ Add Skill</strong> above to package your own RF design rules, HFSS boundary checks, or filter synthesis templates.
+          </div>`;
+        return;
+      }
+
+      customs.forEach((sk) => {
+        const isEnabled = sk.enabled !== false;
+        const kws = Array.isArray(sk.trigger_keywords) ? sk.trigger_keywords : [];
+        const kwHtml = kws.map((k) => `<span class="skill-kw-chip">#${escapeHtml(k)}</span>`).join("");
+
+        const card = document.createElement("article");
+        card.className = `skill-card ${isEnabled ? "enabled" : "disabled"}`;
+        card.innerHTML = `
+          <div style="display:flex;flex-direction:column;gap:10px;">
+            <div class="ws-card-head">
+              <div>
+                <h4>${escapeHtml(sk.name)}</h4>
+                <div class="ws-card-meta" style="margin-top:4px;">
+                  <span class="ws-badge ws-badge-ok">Custom Skill</span>
+                </div>
+              </div>
+              <label class="skill-toggle-switch" title="Enable or disable ${escapeHtml(sk.name)}">
+                <input type="checkbox" ${isEnabled ? "checked" : ""} aria-label="Toggle ${escapeHtml(sk.name)}">
+                <span></span>
+              </label>
+            </div>
+            <p class="ws-card-desc">${escapeHtml(sk.description || "Custom RF engineering instructions.")}</p>
+            ${kwHtml ? `<div class="skill-keywords">${kwHtml}</div>` : ""}
+          </div>
+          <div class="ws-card-actions">
+            <div style="display:flex;gap:6px;flex-wrap:wrap;">
+              <button type="button" class="canvas-chip primary-chip" data-run-custom="${escapeHtml(sk.id)}" ${isEnabled ? "" : "disabled"}>Run</button>
+              <button type="button" class="mini-btn" data-edit-custom="${escapeHtml(sk.id)}">Edit</button>
+            </div>
+            <button type="button" class="mini-btn" data-del-custom="${escapeHtml(sk.id)}" style="color:var(--danger);">Delete</button>
+          </div>
+        `;
+        const cb = card.querySelector('input[type="checkbox"]');
+        cb.addEventListener("change", () => toggleSkillEnabled(sk.id, cb.checked));
+        card.querySelector("[data-run-custom]").addEventListener("click", () => runSkillInStudio(sk));
+        card.querySelector("[data-edit-custom]").addEventListener("click", () => openSkillBuilderModal(sk));
+        card.querySelector("[data-del-custom]").addEventListener("click", () => deleteCustomSkillById(sk.id, sk.name));
+        el.customSkillsGrid.appendChild(card);
+      });
+    }
+  }
+
+  async function fetchSkills() {
+    try {
+      const resp = await apiFetch("/api/skills");
+      if (!resp.ok) return;
+      const data = await resp.json();
+      state.skillsData = {
+        skills: Array.isArray(data.skills) ? data.skills : [],
+        custom_skills: Array.isArray(data.custom_skills) ? data.custom_skills : [],
+        toggles: data.toggles || {},
+        unlocked: Boolean(data.unlocked),
+      };
+      renderSkillsWorkspace();
+    } catch (_err) {
+      renderSkillsWorkspace();
+    }
+  }
+
+  // ---------------------------------------------------------------------------
+  // Workspace 3: Plugins & Connectors
+  // ---------------------------------------------------------------------------
+  async function updatePluginState(pluginId, bodyObj, successMsg) {
+    try {
+      const resp = await apiFetch(`/api/plugins/${encodeURIComponent(pluginId)}`, {
+        method: "PUT",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify(bodyObj),
+      });
+      const data = await resp.json().catch(() => ({}));
+      if (!resp.ok) throw new Error(data.detail || "Failed to update plugin");
+      await fetchPlugins();
+      if (successMsg) showToast(successMsg, "success");
+      return data;
+    } catch (err) {
+      showToast(err.message || "Plugin update failed.", "error");
+      return null;
+    }
+  }
+
+  async function validateWebhookConnector() {
+    try {
+      const resp = await apiFetch("/api/plugins/custom-webhook/test", { method: "POST" });
+      const data = await resp.json().catch(() => ({}));
+      if (!resp.ok) throw new Error(data.detail || "Validation failed");
+      state.webhookValidation = data;
+      renderPluginsWorkspace();
+      showToast(data.message || (data.valid ? "Webhook valid." : "Webhook invalid."), data.valid ? "success" : "error");
+    } catch (err) {
+      showToast(err.message || "Could not validate webhook.", "error");
+    }
+  }
+
+  function renderPluginDrawerHtml(plugin) {
+    const cfg = plugin.config || {};
+    if (plugin.id === "hfss_pyaedt_bridge") {
+      return `
+        <div class="plugin-drawer">
+          <div class="plugin-drawer-grid">
+            <label class="field-label">
+              <span>AEDT Version</span>
+              <input type="text" class="field-input" id="plugHfssVer" value="${escapeHtml(cfg.aedt_version || "2024.2")}">
+            </label>
+            <label class="field-label">
+              <span>Solver CPU Cores</span>
+              <input type="number" min="1" max="256" class="field-input" id="plugHfssCores" value="${escapeHtml(cfg.num_cores || 4)}">
+            </label>
+          </div>
+          <label class="toggle-chip" style="align-self:flex-start;">
+            <input type="checkbox" id="plugHfssHeadless" ${cfg.non_graphical ? "checked" : ""}>
+            <span>Run Non-Graphical (Headless)</span>
+          </label>
+          <div class="plugin-drawer-actions">
+            <button type="button" class="mini-btn" id="plugHfssSaveBtn">Save Config</button>
+            <button type="button" class="canvas-chip primary-chip" id="plugHfssDownloadBtn">Download Local Runner (.py)</button>
+          </div>
+        </div>
+      `;
+    }
+
+    if (plugin.id === "touchstone_vna_importer") {
+      const fmts = Array.isArray(cfg.supported_formats) ? cfg.supported_formats : [".s1p", ".s2p", ".s4p"];
+      return `
+        <div class="plugin-drawer">
+          <div class="plugin-drawer-grid">
+            <label class="field-label">
+              <span>Default Reference Impedance Z<sub>0</sub> (&Omega;)</span>
+              <input type="number" min="1" step="0.5" class="field-input" id="plugTouchZ0" value="${escapeHtml(cfg.default_z0_ohm || 50)}">
+            </label>
+            <div class="field-label">
+              <span>Supported Touchstone Formats</span>
+              <div class="ws-card-meta" style="padding-top:6px;">
+                ${fmts.map((f) => `<span class="ws-badge ws-badge-gold">${escapeHtml(f)}</span>`).join("")}
+              </div>
+            </div>
+          </div>
+          <div class="plugin-drawer-actions">
+            <button type="button" class="mini-btn" id="plugTouchSaveBtn">Save Z0</button>
+            <button type="button" class="canvas-chip primary-chip" id="plugTouchOpenSmithBtn">Open Smith Chart</button>
+            <button type="button" class="sample-chip" data-plug-sample="patch">Patch .s1p</button>
+            <button type="button" class="sample-chip" data-plug-sample="mimo">MIMO .s2p</button>
+            <button type="button" class="sample-chip" data-plug-sample="mimo4">4-Port .s4p</button>
+          </div>
+        </div>
+      `;
+    }
+
+    if (plugin.id === "github_oss_exporter") {
+      const lic = cfg.default_license || "MIT";
+      const licOpts = ["MIT", "Apache-2.0", "BSD-3-Clause", "GPL-3.0"]
+        .map((l) => `<option value="${l}" ${lic === l ? "selected" : ""}>${l}</option>`)
+        .join("");
+      const projOpts = state.projects.length
+        ? state.projects
+            .map((p) => `<option value="${escapeHtml(p.id)}">${escapeHtml(p.name)}</option>`)
+            .join("")
+        : '<option value="">Create a project in Projects tab first</option>';
+      return `
+        <div class="plugin-drawer">
+          <div class="plugin-drawer-grid">
+            <label class="field-label">
+              <span>Default OSS License</span>
+              <select id="plugOssLicense" class="field-input">${licOpts}</select>
+            </label>
+            <label class="field-label">
+              <span>Quick Export Project ZIP</span>
+              <select id="plugOssProjectSelect" class="field-input">${projOpts}</select>
+            </label>
+          </div>
+          <label class="toggle-chip" style="align-self:flex-start;">
+            <input type="checkbox" id="plugOssReadme" ${cfg.include_readme !== false ? "checked" : ""}>
+            <span>Include auto-generated README.md</span>
+          </label>
+          <div class="plugin-drawer-actions">
+            <button type="button" class="mini-btn" id="plugOssSaveBtn">Save Config</button>
+            <button type="button" class="canvas-chip primary-chip" id="plugOssExportBtn" ${state.projects.length ? "" : "disabled"}>Export ZIP</button>
+          </div>
+        </div>
+      `;
+    }
+
+    if (plugin.id === "supabase_cloud_sync") {
+      const buckets = Array.isArray(cfg.buckets) ? cfg.buckets : ["rf-artifacts", "student-proofs"];
+      const tables = Array.isArray(cfg.tables)
+        ? cfg.tables
+        : ["payment_requests", "pro_codes", "study_concepts", "projects", "custom_skills"];
+      const configured = Boolean(cfg.configured);
+      return `
+        <div class="plugin-drawer">
+          <div class="ws-card-meta">
+            <span class="ws-badge ${configured ? "ws-badge-ok" : "ws-badge-muted"}">
+              ${configured ? "Supabase Cloud Live" : "Local JSON Fallback (set SUPABASE_URL & SUPABASE_KEY)"}
+            </span>
+          </div>
+          <div class="field-label">
+            <span>Storage Buckets</span>
+            <div class="ws-card-meta">
+              ${buckets.map((b) => `<span class="ws-badge ws-badge-gold">${escapeHtml(b)}</span>`).join("")}
+            </div>
+          </div>
+          <div class="field-label">
+            <span>Synced Postgres Tables</span>
+            <div class="ws-card-meta">
+              ${tables.map((t) => `<span class="skill-kw-chip">${escapeHtml(t)}</span>`).join("")}
+            </div>
+          </div>
+        </div>
+      `;
+    }
+
+    if (plugin.id === "custom_webhook_mcp") {
+      const proto = cfg.protocol === "mcp" ? "mcp" : "rest";
+      const valRes = state.webhookValidation;
+      const valHtml = valRes
+        ? `<div class="checkout-status" style="margin:0;padding:8px 11px;font-size:0.78rem;">${escapeHtml(valRes.message || "")}</div>`
+        : "";
+      return `
+        <div class="plugin-drawer">
+          <div class="plugin-drawer-grid">
+            <label class="field-label">
+              <span>Endpoint URL (full scheme + host)</span>
+              <input type="text" class="field-input" id="plugHookUrl" value="${escapeHtml(cfg.endpoint_url || "")}" placeholder="api.example.com/mcp">
+            </label>
+            <label class="field-label">
+              <span>Protocol</span>
+              <select id="plugHookProto" class="field-input">
+                <option value="rest" ${proto === "rest" ? "selected" : ""}>REST Webhook</option>
+                <option value="mcp" ${proto === "mcp" ? "selected" : ""}>MCP Tool Server</option>
+              </select>
+            </label>
+          </div>
+          <label class="field-label">
+            <span>Bearer Token ${cfg.has_auth_token ? '<span class="ws-badge ws-badge-ok" style="margin-left:6px;">Saved</span>' : ""}</span>
+            <input type="password" class="field-input" id="plugHookToken" placeholder="${cfg.has_auth_token ? "Leave blank to keep saved token" : "Optional bearer auth token"}" autocomplete="off">
+          </label>
+          ${valHtml}
+          <div class="plugin-drawer-actions">
+            <button type="button" class="canvas-chip primary-chip" id="plugHookSaveBtn">Save</button>
+            <button type="button" class="mini-btn" id="plugHookValidateBtn">Validate Connection</button>
+          </div>
+        </div>
+      `;
+    }
+
+    return "";
+  }
+
+  function wirePluginDrawerEvents(card, plugin) {
+    if (plugin.id === "hfss_pyaedt_bridge") {
+      const saveBtn = card.querySelector("#plugHfssSaveBtn");
+      const dlBtn = card.querySelector("#plugHfssDownloadBtn");
+      if (saveBtn) {
+        saveBtn.addEventListener("click", () => {
+          const ver = card.querySelector("#plugHfssVer").value.trim() || "2024.2";
+          const cores = Number(card.querySelector("#plugHfssCores").value) || 4;
+          const headless = Boolean(card.querySelector("#plugHfssHeadless").checked);
+          updatePluginState(
+            plugin.id,
+            { config: { aedt_version: ver, num_cores: cores, non_graphical: headless } },
+            "Saved Ansys HFSS / PyAEDT bridge configuration."
+          );
+        });
+      }
+      if (dlBtn) {
+        dlBtn.addEventListener("click", () => {
+          triggerBrowserDownload("/api/plugins/hfss-bridge/script", "hfss_pyaedt_local_bridge.py");
+          showToast("Downloading hfss_pyaedt_local_bridge.py...", "success");
+        });
+      }
+    } else if (plugin.id === "touchstone_vna_importer") {
+      const saveBtn = card.querySelector("#plugTouchSaveBtn");
+      const openBtn = card.querySelector("#plugTouchOpenSmithBtn");
+      if (saveBtn) {
+        saveBtn.addEventListener("click", () => {
+          const z0 = Number(card.querySelector("#plugTouchZ0").value) || 50;
+          updatePluginState(
+            plugin.id,
+            { config: { default_z0_ohm: z0 } },
+            `Saved Touchstone default Z0 = ${z0} Ω.`
+          );
+        });
+      }
+      if (openBtn) {
+        openBtn.addEventListener("click", () => {
+          switchWorkspace("chat");
+          setCanvasOpen(true, "smith");
+        });
+      }
+      card.querySelectorAll("[data-plug-sample]").forEach((btn) => {
+        btn.addEventListener("click", () => {
+          loadTouchstoneSample(btn.getAttribute("data-plug-sample"));
+        });
+      });
+    } else if (plugin.id === "github_oss_exporter") {
+      const saveBtn = card.querySelector("#plugOssSaveBtn");
+      const expBtn = card.querySelector("#plugOssExportBtn");
+      if (saveBtn) {
+        saveBtn.addEventListener("click", () => {
+          const lic = card.querySelector("#plugOssLicense").value || "MIT";
+          const incReadme = Boolean(card.querySelector("#plugOssReadme").checked);
+          updatePluginState(
+            plugin.id,
+            { config: { default_license: lic, include_readme: incReadme } },
+            "Saved GitHub Open-Source Exporter settings."
+          );
+        });
+      }
+      if (expBtn) {
+        expBtn.addEventListener("click", () => {
+          const sel = card.querySelector("#plugOssProjectSelect");
+          const pid = sel && sel.value;
+          if (!pid) return;
+          const proj = state.projects.find((p) => p.id === pid);
+          exportProjectZip(pid, proj ? proj.name : pid);
+        });
+      }
+    } else if (plugin.id === "custom_webhook_mcp") {
+      const saveBtn = card.querySelector("#plugHookSaveBtn");
+      const valBtn = card.querySelector("#plugHookValidateBtn");
+      const collectConfig = () => {
+        const endpoint_url = card.querySelector("#plugHookUrl").value.trim();
+        const protocol = card.querySelector("#plugHookProto").value || "rest";
+        const token = card.querySelector("#plugHookToken").value.trim();
+        const cfg = { endpoint_url, protocol };
+        if (token) cfg.auth_token = token;
+        return cfg;
+      };
+      if (saveBtn) {
+        saveBtn.addEventListener("click", async () => {
+          state.webhookValidation = null;
+          await updatePluginState(plugin.id, { config: collectConfig() }, "Saved Custom Webhook / MCP settings.");
+        });
+      }
+      if (valBtn) {
+        valBtn.addEventListener("click", async () => {
+          const saved = await updatePluginState(plugin.id, { config: collectConfig() }, "");
+          if (saved) await validateWebhookConnector();
+        });
+      }
+    }
+  }
+
+  function renderPluginsWorkspace() {
+    if (!el.pluginsGrid) return;
+    if (state.plugins.length === 0) {
+      el.pluginsGrid.innerHTML = '<div class="ws-empty" style="grid-column:1/-1;">Loading plugins &amp; connectors...</div>';
+      return;
+    }
+
+    el.pluginsGrid.innerHTML = "";
+    state.plugins.forEach((plugin) => {
+      const isConnected = plugin.status === "connected";
+      const isCollapsed = state.collapsedPlugins.has(plugin.id);
+      const statusLabel = isConnected ? "Connected" : plugin.enabled ? "Standby" : "Disabled";
+
+      const card = document.createElement("article");
+      card.className = `plugin-card ${isConnected ? "connected" : ""}`;
+      card.innerHTML = `
+        <div class="ws-card-head">
+          <div style="display:flex;flex-direction:column;gap:5px;">
+            <div style="display:flex;align-items:center;gap:8px;flex-wrap:wrap;">
+              <span class="plugin-status-dot ${isConnected ? "connected" : "standby"}" aria-hidden="true"></span>
+              <h4>${escapeHtml(plugin.name)}</h4>
+            </div>
+            <div class="ws-card-meta">
+              <span class="ws-badge ${isConnected ? "ws-badge-ok" : "ws-badge-muted"}">${escapeHtml(statusLabel)}</span>
+              <span class="ws-badge">${escapeHtml(formatDomain(plugin.category))}</span>
+            </div>
+          </div>
+          <label class="skill-toggle-switch" title="Enable or disable ${escapeHtml(plugin.name)}">
+            <input type="checkbox" ${plugin.enabled ? "checked" : ""} aria-label="Toggle ${escapeHtml(plugin.name)}">
+            <span></span>
+          </label>
+        </div>
+        <p class="ws-card-desc">${escapeHtml(plugin.description || "")}</p>
+        <div style="display:flex;justify-content:flex-end;">
+          <button type="button" class="mini-btn" data-toggle-drawer="${escapeHtml(plugin.id)}">
+            ${isCollapsed ? "Show Setup" : "Hide Setup"}
+          </button>
+        </div>
+        ${isCollapsed ? "" : renderPluginDrawerHtml(plugin)}
+      `;
+
+      const cb = card.querySelector('.ws-card-head input[type="checkbox"]');
+      cb.addEventListener("change", () => {
+        updatePluginState(
+          plugin.id,
+          { enabled: cb.checked },
+          `${plugin.name} ${cb.checked ? "enabled" : "disabled"}.`
+        );
+      });
+
+      card.querySelector("[data-toggle-drawer]").addEventListener("click", () => {
+        if (state.collapsedPlugins.has(plugin.id)) {
+          state.collapsedPlugins.delete(plugin.id);
+        } else {
+          state.collapsedPlugins.add(plugin.id);
+        }
+        renderPluginsWorkspace();
+      });
+
+      if (!isCollapsed) {
+        wirePluginDrawerEvents(card, plugin);
+      }
+      el.pluginsGrid.appendChild(card);
+    });
+  }
+
+  async function fetchPlugins() {
+    try {
+      const resp = await apiFetch("/api/plugins");
+      if (!resp.ok) return;
+      const data = await resp.json();
+      state.plugins = Array.isArray(data.plugins) ? data.plugins : [];
+      renderPluginsWorkspace();
+    } catch (_err) {
+      renderPluginsWorkspace();
+    }
+  }
+
+  // ---------------------------------------------------------------------------
+  // Workspace 4: Design System Showcase & Live Multi-Port S-Parameter Preview
+  // ---------------------------------------------------------------------------
+  function drawDesignSystemChartPreview() {
+    const canvas = el.dsChartPreviewCanvas;
+    if (!canvas) return;
+    const rect = canvas.getBoundingClientRect();
+    if (rect.width < 40) return;
+
+    const dpr = Math.min(window.devicePixelRatio || 1, 2.5);
+    const w = Math.max(280, Math.floor(rect.width));
+    const h = Math.max(180, Math.floor(rect.height || 220));
+    if (canvas.width !== Math.floor(w * dpr) || canvas.height !== Math.floor(h * dpr)) {
+      canvas.width = Math.floor(w * dpr);
+      canvas.height = Math.floor(h * dpr);
+    }
+    const ctx = canvas.getContext("2d");
+    ctx.setTransform(dpr, 0, 0, dpr, 0, 0);
+
+    const pal = smithPalette();
+    ctx.fillStyle = pal.bg;
+    ctx.fillRect(0, 0, w, h);
+
+    const padL = 48;
+    const padR = 18;
+    const padT = 28;
+    const padB = 30;
+    const pw = Math.max(100, w - padL - padR);
+    const ph = Math.max(80, h - padT - padB);
+
+    const fMin = 3.0;
+    const fMax = 4.0;
+    const yMin = -40;
+    const yMax = 0;
+
+    const fToX = (f) => padL + ((f - fMin) / (fMax - fMin)) * pw;
+    const dbToY = (db) => padT + ((yMax - Math.max(yMin, Math.min(yMax, db))) / (yMax - yMin)) * ph;
+
+    ctx.strokeStyle = pal.grid;
+    ctx.lineWidth = 1;
+    [0, -10, -20, -30, -40].forEach((db) => {
+      const y = dbToY(db);
+      ctx.beginPath();
+      ctx.moveTo(padL, y);
+      ctx.lineTo(padL + pw, y);
+      ctx.stroke();
+      ctx.fillStyle = pal.muted;
+      ctx.font = "11px monospace";
+      ctx.textAlign = "right";
+      ctx.fillText(`${db} dB`, padL - 6, y + 4);
+    });
+
+    ctx.save();
+    ctx.strokeStyle = pal.amber;
+    ctx.setLineDash([5, 4]);
+    ctx.lineWidth = 1.1;
+    const y10 = dbToY(-10);
+    ctx.beginPath();
+    ctx.moveTo(padL, y10);
+    ctx.lineTo(padL + pw, y10);
+    ctx.stroke();
+    ctx.restore();
+
+    const N = 120;
+    const freqs = [];
+    const s11 = [];
+    const s21 = [];
+    const s31 = [];
+    const s41 = [];
+    for (let i = 0; i <= N; i += 1) {
+      const f = fMin + (i / N) * (fMax - fMin);
+      const df = f - 3.5;
+      freqs.push(f);
+      s11.push(-2.2 - 22.8 * Math.exp(-(df * df) / (2 * 0.085 * 0.085)));
+      s21.push(-22.5 + 3.8 * Math.exp(-(df * df) / (2 * 0.14 * 0.14)) - 1.1 * Math.sin(df * 7));
+      s31.push(-26.0 + 3.2 * Math.exp(-((df - 0.04) * (df - 0.04)) / (2 * 0.16 * 0.16)));
+      s41.push(-30.5 + 3.5 * Math.exp(-((df + 0.05) * (df + 0.05)) / (2 * 0.18 * 0.18)));
+    }
+
+    const drawTrace = (vals, color, lw) => {
+      ctx.strokeStyle = color;
+      ctx.lineWidth = lw;
+      ctx.beginPath();
+      freqs.forEach((f, idx) => {
+        const px = fToX(f);
+        const py = dbToY(vals[idx]);
+        if (idx === 0) ctx.moveTo(px, py);
+        else ctx.lineTo(px, py);
+      });
+      ctx.stroke();
+    };
+
+    drawTrace(s11, pal.raw, 2.6);
+    drawTrace(s21, pal.s21, 2.0);
+    drawTrace(s31, pal.s31, 2.0);
+    drawTrace(s41, pal.s41, 2.0);
+
+    ctx.fillStyle = pal.muted;
+    ctx.font = "11px monospace";
+    ctx.textAlign = "left";
+    ctx.fillText("3.00 GHz", padL, h - 8);
+    ctx.textAlign = "center";
+    ctx.fillText("3.50 GHz (5G n78)", padL + pw * 0.5, h - 8);
+    ctx.textAlign = "right";
+    ctx.fillText("4.00 GHz", padL + pw, h - 8);
+
+    const legend = [
+      { label: "S11 (Gold)", color: pal.raw },
+      { label: "S21 (Cyan)", color: pal.s21 },
+      { label: "S31 (Emerald)", color: pal.s31 },
+      { label: "S41 (Violet)", color: pal.s41 },
+    ];
+    ctx.font = "600 11px monospace";
+    ctx.textAlign = "left";
+    let lx = padL + 6;
+    legend.forEach((item) => {
+      ctx.fillStyle = item.color;
+      ctx.fillRect(lx, 9, 12, 3.5);
+      ctx.fillText(item.label, lx + 16, 15);
+      lx += 16 + ctx.measureText(item.label).width + 14;
+    });
+  }
+
+  function renderDesignSystem() {
+    const isDark = state.theme === "dark";
+    if (el.dsThemePill) {
+      el.dsThemePill.textContent = isDark ? "Obsidian Dark" : "Warm Ivory Light";
+    }
+    if (el.dsThemeToggleBtn) {
+      el.dsThemeToggleBtn.textContent = isDark
+        ? "Switch to Warm Ivory (Light)"
+        : "Switch to Obsidian (Dark)";
+    }
+
+    if (el.dsSwatchGrid) {
+      el.dsSwatchGrid.innerHTML = DS_COLOR_TOKENS.map((item) => {
+        const raw = getCssToken(item.token, "");
+        const hex = colorToHex(raw);
+        return `
+          <div class="ds-swatch-card">
+            <div class="ds-swatch-chip" style="background:var(${escapeHtml(item.token)});"></div>
+            <div class="ds-swatch-meta">
+              <strong>${escapeHtml(item.label)}</strong>
+              <code>${escapeHtml(item.token)}</code>
+              <span>${escapeHtml(hex)}</span>
+            </div>
+          </div>`;
+      }).join("");
+    }
+
+    if (el.dsRfPaletteGrid) {
+      el.dsRfPaletteGrid.innerHTML = DS_RF_TOKENS.map((item) => {
+        const hex = colorToHex(getCssToken(item.token, ""));
+        return `
+          <div class="kpi-tile" style="display:flex;align-items:center;gap:10px;">
+            <span style="width:14px;height:14px;border-radius:50%;flex-shrink:0;background:var(${escapeHtml(item.token)});"></span>
+            <div>
+              <div class="kpi-label">${escapeHtml(item.label)}</div>
+              <div class="kpi-val" style="font-size:0.82rem;">${escapeHtml(hex)}</div>
+            </div>
+          </div>`;
+      }).join("");
+    }
+
+    drawDesignSystemChartPreview();
   }
 
   // ---------------------------------------------------------------------------
@@ -1997,11 +3534,14 @@
       const btn = document.createElement("button");
       btn.type = "button";
       btn.className = "recent-item";
-      if (topic.slug === state.activeSlug) btn.classList.add("active");
+      if (topic.slug === state.activeSlug && state.activeWorkspace === "chat") {
+        btn.classList.add("active");
+      }
       btn.title = topic.topic_title;
       btn.innerHTML = `${chatItemSvg()}<span class="recent-item-title">${escapeHtml(topic.topic_title)}</span>`;
       btn.addEventListener("click", () => {
         closeMobileSidebar();
+        switchWorkspace("chat");
         loadSavedTopic(topic.slug);
       });
       el.recentList.appendChild(btn);
@@ -2427,6 +3967,7 @@
     state.cueFilter = "all";
     showError("");
 
+    switchWorkspace("chat");
     setCanvasOpen(false);
     el.chatThread.classList.add("hidden");
     el.assistantTurn.classList.add("hidden");
@@ -2447,6 +3988,10 @@
     state.flippedCards = new Set();
     state.cueFilter = "all";
     showError("");
+
+    if (state.activeWorkspace !== "chat") {
+      switchWorkspace("chat");
+    }
 
     if (detail.gemini_status) applyStatusPayload(detail.gemini_status);
 
@@ -2524,11 +4069,12 @@
   }
 
   // ---------------------------------------------------------------------------
-  // API Calls (Fast Chat First + Multi-Turn Follow-Ups)
+  // API Calls (Fast Chat First + Multi-Turn Follow-Ups + Dual AI Routing)
   // ---------------------------------------------------------------------------
   async function fetchStatus() {
     try {
-      const resp = await apiFetch("/api/status");
+      const qs = `?provider=${encodeURIComponent(state.aiProvider)}&model=${encodeURIComponent(state.aiModel)}`;
+      const resp = await apiFetch(`/api/status${qs}`);
       if (resp.ok) {
         const status = await resp.json();
         applyStatusPayload(status);
@@ -2607,6 +4153,9 @@
           message: msg,
           slug: isFollowup ? state.activeSlug : null,
           mode: state.aiMode,
+          provider: state.aiProvider,
+          model: state.aiModel,
+          project_id: state.activeProjectId || null,
         }),
       });
       const payload = await resp.json().catch(() => ({}));
@@ -2643,6 +4192,10 @@
         el.chatScroll.scrollTop = el.chatScroll.scrollHeight;
       }
 
+      if (state.activeProjectId) {
+        fetchProjects();
+      }
+
       if (Array.isArray(payload.generated_downloads) && payload.generated_downloads.length > 0) {
         const labels = payload.generated_downloads.map((d) => d.label).join(", ");
         showToast(`Built ${labels} — ready to download in chat.`, "success");
@@ -2677,9 +4230,34 @@
       showWelcomeScreen();
     });
 
+    if (el.sidebarNav) {
+      el.sidebarNav.querySelectorAll(".nav-item").forEach((btn) => {
+        btn.addEventListener("click", () => {
+          switchWorkspace(btn.getAttribute("data-workspace") || "chat");
+        });
+      });
+    }
+
     el.themeToggleBtn.addEventListener("click", () => {
       applyTheme(state.theme === "dark" ? "light" : "dark");
     });
+
+    if (el.dsThemeToggleBtn) {
+      el.dsThemeToggleBtn.addEventListener("click", () => {
+        applyTheme(state.theme === "dark" ? "light" : "dark");
+      });
+    }
+
+    if (el.dsDemoPrimaryBtn) {
+      el.dsDemoPrimaryBtn.addEventListener("click", () => {
+        showToast("Obsidian & Luminous Gold primary button state active.", "success");
+      });
+    }
+    if (el.dsDemoSecondaryBtn) {
+      el.dsDemoSecondaryBtn.addEventListener("click", () => {
+        showToast("Secondary pill button clicked.", "info");
+      });
+    }
 
     el.dismissApiNoticeBtn.addEventListener("click", () => {
       state.noticeDismissed = true;
@@ -2690,6 +4268,144 @@
       state.mobileBannerDismissed = true;
       updateMobileDesktopBanner();
     });
+
+    // Dual AI Brain Model Selector
+    document.querySelectorAll(".model-provider-pill").forEach((pill) => {
+      pill.addEventListener("click", async () => {
+        const prov = pill.getAttribute("data-provider") || "gemini";
+        const models = getModelsForProvider(prov);
+        const defaultModel = prov === "openai" ? "gpt-4o-mini" : models[0];
+        saveModelSelection(prov, defaultModel);
+        await fetchStatus();
+        showToast(
+          `AI provider set to ${prov === "openai" ? "ChatGPT" : "Gemini"} (${state.aiModel}).`,
+          "info"
+        );
+      });
+    });
+
+    if (el.modelSelectDropdown) {
+      el.modelSelectDropdown.addEventListener("change", async () => {
+        saveModelSelection(state.aiProvider, el.modelSelectDropdown.value);
+        await fetchStatus();
+      });
+    }
+
+    // Projects Modal & Actions
+    if (el.newProjectBtn) {
+      el.newProjectBtn.addEventListener("click", () => openProjectModal(null, false));
+    }
+    if (el.closeProjectModalBtn) el.closeProjectModalBtn.addEventListener("click", closeProjectModal);
+    if (el.cancelProjectModalBtn) el.cancelProjectModalBtn.addEventListener("click", closeProjectModal);
+    if (el.projectModal) {
+      el.projectModal.addEventListener("click", (evt) => {
+        if (evt.target === el.projectModal) closeProjectModal();
+      });
+    }
+    if (el.projectForm) {
+      el.projectForm.addEventListener("submit", async (evt) => {
+        evt.preventDefault();
+        const editId = el.projectIdInput.value.trim();
+        const payload = {
+          name: el.projectNameInput.value.trim(),
+          description: el.projectDescInput.value.trim(),
+          substrate: el.projectSubstrateInput.value.trim() || "Rogers RO4350B",
+          target_band: el.projectBandInput.value.trim() || "3.5 GHz (5G n78)",
+          solver: el.projectSolverInput.value.trim() || "Ansys HFSS",
+          instructions: el.projectInstructionsInput.value.trim(),
+        };
+        if (!payload.name) {
+          showToast("Please enter a project name.", "error");
+          return;
+        }
+        el.saveProjectBtn.disabled = true;
+        try {
+          const url = editId ? `/api/projects/${encodeURIComponent(editId)}` : "/api/projects";
+          const method = editId ? "PUT" : "POST";
+          const resp = await apiFetch(url, {
+            method,
+            headers: { "Content-Type": "application/json" },
+            body: JSON.stringify(payload),
+          });
+          const data = await resp.json().catch(() => ({}));
+          if (!resp.ok) throw new Error(data.detail || "Could not save project");
+          closeProjectModal();
+          if (!editId && data.id) {
+            persistActiveProjectId(data.id);
+          }
+          await fetchProjects();
+          if (editId && state.inspectedProjectId === editId) {
+            inspectProjectById(editId);
+          }
+          showToast(editId ? "Project updated." : `Created project "${data.name}".`, "success");
+        } catch (err) {
+          showToast(err.message || "Failed to save project.", "error");
+        } finally {
+          el.saveProjectBtn.disabled = false;
+        }
+      });
+    }
+
+    // Custom Skill Builder Modal
+    if (el.addCustomSkillBtn) {
+      el.addCustomSkillBtn.addEventListener("click", () => openSkillBuilderModal(null));
+    }
+    if (el.closeSkillModalBtn) el.closeSkillModalBtn.addEventListener("click", closeSkillBuilderModal);
+    if (el.cancelSkillModalBtn) el.cancelSkillModalBtn.addEventListener("click", closeSkillBuilderModal);
+    if (el.skillBuilderModal) {
+      el.skillBuilderModal.addEventListener("click", (evt) => {
+        if (evt.target === el.skillBuilderModal) closeSkillBuilderModal();
+      });
+    }
+    if (el.skillBuilderForm) {
+      el.skillBuilderForm.addEventListener("submit", async (evt) => {
+        evt.preventDefault();
+        const editId = el.skillEditIdInput.value.trim();
+        const keywords = el.skillKeywordsInput.value
+          .split(/[,\n;]+/)
+          .map((s) => s.trim())
+          .filter(Boolean);
+        const payload = {
+          name: el.skillNameInput.value.trim(),
+          description: el.skillDescInput.value.trim(),
+          trigger_keywords: keywords,
+          system_instructions: el.skillInstructionsInput.value.trim(),
+          enabled: Boolean(el.skillEnabledInput.checked),
+        };
+        if (!payload.name || !payload.system_instructions) {
+          showToast("Skill Name and System Instructions are required.", "error");
+          return;
+        }
+        el.saveSkillBtn.disabled = true;
+        try {
+          const url = editId
+            ? `/api/skills/custom/${encodeURIComponent(editId)}`
+            : "/api/skills/custom";
+          const method = editId ? "PUT" : "POST";
+          const resp = await apiFetch(url, {
+            method,
+            headers: { "Content-Type": "application/json" },
+            body: JSON.stringify(payload),
+          });
+          const data = await resp.json().catch(() => ({}));
+          if (!resp.ok) throw new Error(data.detail || "Could not save custom skill");
+          closeSkillBuilderModal();
+          await fetchSkills();
+          showToast(editId ? "Custom skill updated." : `Created custom skill "${data.name}".`, "success");
+        } catch (err) {
+          showToast(err.message || "Failed to save custom skill.", "error");
+        } finally {
+          el.saveSkillBtn.disabled = false;
+        }
+      });
+    }
+
+    if (el.refreshPluginsBtn) {
+      el.refreshPluginsBtn.addEventListener("click", () => {
+        fetchPlugins();
+        showToast("Refreshed plugin & connector status.", "info");
+      });
+    }
 
     el.plansBtn.addEventListener("click", () => {
       closeMobileSidebar();
@@ -2812,6 +4528,7 @@
       evt.preventDefault();
       saveByokKeys({
         gemini: el.byokGeminiInput.value,
+        openai: el.byokOpenAIInput ? el.byokOpenAIInput.value : "",
         groq: el.byokGroqInput.value,
         openrouter: el.byokOpenRouterInput.value,
       });
@@ -2820,22 +4537,14 @@
       showToast("API keys saved in browser localStorage.", "success");
     });
     el.clearByokBtn.addEventListener("click", async () => {
-      saveByokKeys({ gemini: "", groq: "", openrouter: "" });
+      saveByokKeys({ gemini: "", openai: "", groq: "", openrouter: "" });
       await fetchStatus();
       showToast("Cleared browser BYOK API keys.", "info");
     });
 
     document.querySelectorAll(".mode-pill").forEach((pill) => {
       pill.addEventListener("click", () => {
-        state.aiMode = pill.getAttribute("data-mode") || "fast";
-        document.querySelectorAll(".mode-pill").forEach((p) => p.classList.toggle("active", p === pill));
-        if (state.aiMode === "pro_skills") {
-          el.promptInput.placeholder = "Describe PyAEDT HFSS geometry (e.g. '2.4 GHz patch on Rogers 5880') or RF trade-off...";
-        } else if (state.aiMode === "deep_research") {
-          el.promptInput.placeholder = "Ask an RF engineering question for Deep Research + web citations...";
-        } else {
-          el.promptInput.placeholder = "Ask any RF concept, attach .s1p/.s2p, or switch to Pro Skills...";
-        }
+        setAiModeUi(pill.getAttribute("data-mode") || "fast");
       });
     });
 
@@ -2850,11 +4559,38 @@
 
     el.loadSamplePatchBtn.addEventListener("click", () => loadTouchstoneSample("patch"));
     el.loadSampleMimoBtn.addEventListener("click", () => loadTouchstoneSample("mimo"));
+    if (el.loadSampleMimo4Btn) {
+      el.loadSampleMimo4Btn.addEventListener("click", () => loadTouchstoneSample("mimo4"));
+    }
 
     el.showLMatchToggle.addEventListener("change", () => {
       drawSmithAndSweep();
       if (el.showLMatchToggle.checked) startLMatchAnimation();
     });
+
+    if (el.exportTouchstonePyBtn) {
+      el.exportTouchstonePyBtn.addEventListener("click", async () => {
+        if (!state.rfAnalysis) return;
+        const aid = state.rfAnalysis.analysis_id;
+        showToast("Generating Python post-processing script...", "info");
+        try {
+          const resp = await apiFetch(`/api/rf/script/${encodeURIComponent(aid)}`, { method: "POST" });
+          const data = await resp.json().catch(() => ({}));
+          if (resp.status === 402 && data.upgrade_required) {
+            openPlansModal(data.detail);
+            return;
+          }
+          if (!resp.ok) throw new Error(data.detail || "Failed to generate Python script");
+          triggerBrowserDownload(
+            data.download_url || `/api/rf/script/${encodeURIComponent(aid)}/download`,
+            data.filename || `rf_postprocess_${aid}.py`
+          );
+          showToast(`Python script ${data.filename || ""} download started.`, "success");
+        } catch (err) {
+          showToast(err.message || "Python script export failed.", "error");
+        }
+      });
+    }
 
     el.exportTouchstonePdfBtn.addEventListener("click", async () => {
       if (!state.rfAnalysis) return;
@@ -2970,6 +4706,9 @@
       if (state.canvasOpen && state.canvasTab === "smith" && state.rfAnalysis) {
         drawSmithAndSweep();
       }
+      if (state.activeWorkspace === "design") {
+        drawDesignSystemChartPreview();
+      }
     });
 
     window.addEventListener("keydown", (evt) => {
@@ -2977,6 +4716,8 @@
         if (state.canvasFullscreen) setCanvasFullscreen(false);
         if (!el.plansModal.classList.contains("hidden")) closePlansModal();
         if (!el.byokModal.classList.contains("hidden")) el.byokModal.classList.add("hidden");
+        if (el.projectModal && !el.projectModal.classList.contains("hidden")) closeProjectModal();
+        if (el.skillBuilderModal && !el.skillBuilderModal.classList.contains("hidden")) closeSkillBuilderModal();
       }
     });
   }
@@ -2985,6 +4726,8 @@
     initTheme();
     loadByokKeys();
     loadProCode();
+    loadModelSelection();
+    loadActiveProjectId();
     try {
       if (window.localStorage.getItem(SIDEBAR_STORAGE_KEY) === "1" && !isNarrowScreen()) {
         setSidebarCollapsed(true);
@@ -3007,6 +4750,9 @@
     } catch (err) {
       showError(err.message || "Unable to connect to Concept Studio API.");
     }
+    // Prefetch workspace badge counts cleanly in the background
+    fetchProjects();
+    fetchSkills();
   }
 
   boot();

@@ -3,10 +3,13 @@
 Supports Bring-Your-Own-Key (BYOK) overrides and `.env` loading via ``python-dotenv``
 (with a stdlib fallback):
 
-1. Primary: Official ``google-genai`` SDK (``GEMINI_API_KEY``) with Gemini Thinking Mode
-   (``include_thoughts=True``, high reasoning depth) and Google Search Grounding
-   (``types.Tool(google_search=types.GoogleSearch())``) when ``mode == "deep_research"``,
-   extracting grounded web citations from ``cand.grounding_metadata.grounding_chunks``.
+1. Dual Primary AI Brains:
+   - Official ``google-genai`` SDK (``GEMINI_API_KEY``) with Gemini Thinking Mode
+     (``include_thoughts=True``, high reasoning depth) and Google Search Grounding
+     (``types.Tool(google_search=types.GoogleSearch())``) when ``mode == "deep_research"``,
+     extracting grounded web citations from ``cand.grounding_metadata.grounding_chunks``.
+   - OpenAI ChatGPT REST API via ``httpx`` (``OPENAI_API_KEY``) supporting ``gpt-4o``,
+     ``gpt-4o-mini``, and ``o3-mini`` with zero extra SDK dependencies.
 2. Optional free fallbacks via ``httpx`` (zero extra dependencies):
    - ``GROQ_API_KEY`` (OpenAI-compatible Groq endpoint, preferred fallback for ``mode == "fast"``)
    - ``OPENROUTER_API_KEY`` (OpenRouter endpoint, preferred fallback for ``"deep_research"`` / ``"pro_skills"``)
@@ -26,18 +29,25 @@ ENV_EXAMPLE_PATH = PROJECT_ROOT / ".env.example"
 
 DEFAULT_GEMINI_MODEL = "gemini-2.5-pro"
 FALLBACK_GEMINI_MODEL = "gemini-2.5-flash"
+DEFAULT_OPENAI_MODEL = "gpt-4o-mini"
 DEFAULT_GROQ_MODEL = "llama-3.3-70b-versatile"
 DEFAULT_OPENROUTER_MODEL = "google/gemini-2.0-flash-exp:free"
 
+SUPPORTED_GEMINI_MODELS = ("gemini-2.5-pro", "gemini-2.5-flash")
+SUPPORTED_OPENAI_MODELS = ("gpt-4o", "gpt-4o-mini", "o3-mini")
+
+OPENAI_API_URL = "https://api.openai.com/v1/chat/completions"
 GROQ_API_URL = "https://api.groq.com/openai/v1/chat/completions"
 OPENROUTER_API_URL = "https://openrouter.ai/api/v1/chat/completions"
 
 VALID_MODES = frozenset({"fast", "deep_research", "pro_skills"})
+KNOWN_PROVIDERS = ("gemini", "openai", "groq", "openrouter")
 
 _PLACEHOLDER_KEYS = frozenset(
     {
         "",
         "your_gemini_api_key_here",
+        "your_openai_api_key_here",
         "your_groq_api_key_here",
         "your_openrouter_api_key_here",
         "your-api-key-here",
@@ -206,28 +216,62 @@ def _clean_key(raw: Any) -> str:
     return cleaned
 
 
+def _normalize_provider_name(provider: str | None) -> str | None:
+    raw = (provider or "").strip().lower()
+    if not raw or raw == "auto":
+        return None
+    if raw in ("chatgpt", "openai_chatgpt"):
+        return "openai"
+    if raw in KNOWN_PROVIDERS:
+        return raw
+    return None
+
+
+def _model_matches_provider(provider: str, model_name: str) -> bool:
+    cleaned = (model_name or "").strip()
+    if not cleaned:
+        return False
+    lower = cleaned.lower()
+    if provider == "gemini":
+        return cleaned in SUPPORTED_GEMINI_MODELS or lower.startswith("gemini-")
+    if provider == "openai":
+        return cleaned in SUPPORTED_OPENAI_MODELS or lower.startswith(("gpt-", "o1", "o3", "o4", "chatgpt-"))
+    if provider == "groq":
+        return not lower.startswith(("gemini-", "gpt-", "o1", "o3", "o4")) and "/" not in cleaned
+    if provider == "openrouter":
+        return "/" in cleaned
+    return False
+
+
 def _resolve_provider_keys(byok_keys: dict[str, Any] | None = None) -> dict[str, str]:
     """Resolve provider API keys with BYOK taking precedence over environment/.env."""
     _load_env_file()
     byok = byok_keys if isinstance(byok_keys, dict) else {}
 
-    def _pick(provider_name: str, env_name: str) -> str:
-        override = _clean_key(byok.get(provider_name))
-        if override:
-            return override
+    def _pick(provider_name: str, env_name: str, aliases: tuple[str, ...] = ()) -> str:
+        for key_name in (provider_name, *aliases):
+            override = _clean_key(byok.get(key_name))
+            if override:
+                return override
         return _clean_key(os.environ.get(env_name))
 
     return {
         "gemini": _pick("gemini", "GEMINI_API_KEY"),
+        "openai": _pick("openai", "OPENAI_API_KEY", aliases=("chatgpt",)),
         "groq": _pick("groq", "GROQ_API_KEY"),
         "openrouter": _pick("openrouter", "OPENROUTER_API_KEY"),
     }
 
 
-def _resolve_model_for_provider(provider: str) -> str:
+def _resolve_model_for_provider(provider: str, preferred_model: str | None = None) -> str:
     _load_env_file()
+    pref = (preferred_model or "").strip()
+    if pref and _model_matches_provider(provider, pref):
+        return pref
     if provider == "gemini":
         return (os.environ.get("GEMINI_MODEL") or "").strip() or DEFAULT_GEMINI_MODEL
+    if provider == "openai":
+        return (os.environ.get("OPENAI_MODEL") or "").strip() or DEFAULT_OPENAI_MODEL
     if provider == "groq":
         return (os.environ.get("GROQ_MODEL") or "").strip() or DEFAULT_GROQ_MODEL
     if provider == "openrouter":
@@ -253,20 +297,30 @@ def _is_httpx_installed() -> bool:
         return False
 
 
-def get_provider_status(byok_keys: dict[str, Any] | None = None) -> dict[str, Any]:
-    """Inspect active multi-provider AI readiness, respecting optional BYOK overrides."""
+def get_provider_status(
+    byok_keys: dict[str, Any] | None = None,
+    preferred_provider: str | None = None,
+    preferred_model: str | None = None,
+) -> dict[str, Any]:
+    """Inspect active multi-provider AI readiness, respecting BYOK and provider/model preferences."""
     keys = _resolve_provider_keys(byok_keys)
     sdk_installed = _is_sdk_installed()
     httpx_installed = _is_httpx_installed()
 
     providers = {
         "gemini": bool(keys["gemini"]) and sdk_installed,
+        "openai": bool(keys["openai"]) and httpx_installed,
         "groq": bool(keys["groq"]) and httpx_installed,
         "openrouter": bool(keys["openrouter"]) and httpx_installed,
     }
 
-    if providers["gemini"]:
+    norm_preferred = _normalize_provider_name(preferred_provider)
+    if norm_preferred and providers.get(norm_preferred):
+        active_provider = norm_preferred
+    elif providers["gemini"]:
         active_provider = "gemini"
+    elif providers["openai"]:
+        active_provider = "openai"
     elif providers["groq"]:
         active_provider = "groq"
     elif providers["openrouter"]:
@@ -274,13 +328,21 @@ def get_provider_status(byok_keys: dict[str, Any] | None = None) -> dict[str, An
     else:
         active_provider = "offline"
 
+    selected_provider = norm_preferred or active_provider
+    active_model = _resolve_model_for_provider(active_provider, preferred_model=preferred_model)
+
     return {
         "active_provider": active_provider,
+        "selected_provider": selected_provider,
         "configured": active_provider != "offline",
         "has_api_key": any(bool(val) for val in keys.values()),
         "sdk_installed": sdk_installed,
-        "model": _resolve_model_for_provider(active_provider),
+        "model": active_model,
         "providers": providers,
+        "available_models": {
+            "gemini": list(SUPPORTED_GEMINI_MODELS),
+            "openai": list(SUPPORTED_OPENAI_MODELS),
+        },
         "env_path": str(ENV_PATH),
         "example_path": str(ENV_EXAMPLE_PATH),
     }
@@ -467,15 +529,18 @@ def _call_gemini(
     mode: str,
     prompt: str,
     history: list[dict[str, Any]] | None,
+    model: str | None = None,
 ) -> dict[str, Any]:
     """Run Gemini Thinking Mode (+ Google Search Grounding for deep_research)."""
     from google import genai
     from google.genai import types
 
-    primary_model = _resolve_model_for_provider("gemini")
+    primary_model = _resolve_model_for_provider("gemini", preferred_model=model)
     candidate_models = [primary_model]
     if FALLBACK_GEMINI_MODEL not in candidate_models:
         candidate_models.append(FALLBACK_GEMINI_MODEL)
+    if DEFAULT_GEMINI_MODEL not in candidate_models:
+        candidate_models.append(DEFAULT_GEMINI_MODEL)
 
     client = genai.Client(api_key=api_key)
 
@@ -541,6 +606,98 @@ def _call_gemini(
                 continue
 
     raise RuntimeError(f"Gemini request failed: {last_exc}")
+
+
+def _call_openai(
+    api_key: str,
+    *,
+    model: str,
+    mode: str,
+    prompt: str,
+    history: list[dict[str, Any]] | None,
+) -> dict[str, Any]:
+    """Call OpenAI ChatGPT REST API via httpx supporting gpt-4o, gpt-4o-mini, and o3-mini."""
+    import httpx
+
+    resolved_model = (model or "").strip() or _resolve_model_for_provider("openai")
+    is_reasoning = resolved_model.lower().startswith(("o1", "o3"))
+    system_role = "developer" if is_reasoning else "system"
+
+    messages: list[dict[str, str]] = [
+        {"role": system_role, "content": RF_MENTOR_SYSTEM_INSTRUCTION},
+    ]
+    for turn in list(history or [])[-12:]:
+        role = "user" if turn.get("role") == "user" else "assistant"
+        txt = (turn.get("text") or "").strip()
+        if txt:
+            messages.append({"role": role, "content": txt})
+    messages.append({"role": "user", "content": prompt})
+
+    headers = {
+        "Authorization": f"Bearer {api_key}",
+        "Content-Type": "application/json",
+    }
+
+    if is_reasoning:
+        payload: dict[str, Any] = {
+            "model": resolved_model,
+            "messages": messages,
+            "max_completion_tokens": 4096,
+        }
+    else:
+        payload = {
+            "model": resolved_model,
+            "messages": messages,
+            "temperature": 0.3,
+            "max_tokens": 4096,
+        }
+
+    with httpx.Client(timeout=60.0) as client:
+        resp = client.post(OPENAI_API_URL, headers=headers, json=payload)
+        resp.raise_for_status()
+        data = resp.json()
+
+    choices = data.get("choices") or []
+    if not choices:
+        raise RuntimeError("openai returned no choices.")
+    msg_obj = choices[0].get("message") or {}
+    raw_content = msg_obj.get("content")
+    if isinstance(raw_content, list):
+        text_parts = [
+            str(part.get("text", ""))
+            for part in raw_content
+            if isinstance(part, dict) and part.get("text")
+        ]
+        content = "\n".join(text_parts).strip()
+    else:
+        content = str(raw_content or "").strip()
+
+    reasoning = str(
+        msg_obj.get("reasoning")
+        or msg_obj.get("reasoning_content")
+        or ""
+    ).strip()
+
+    if reasoning:
+        thinking_summary = reasoning
+    elif is_reasoning:
+        thinking_summary = (
+            f"OpenAI reasoning synthesis completed via `{resolved_model}` (`{mode}` mode)."
+        )
+    else:
+        thinking_summary = (
+            f"Synthesized RF response via OpenAI ChatGPT (`{resolved_model}`, `{mode}` mode)."
+        )
+
+    return {
+        "mode": "openai_chatgpt",
+        "provider": "openai",
+        "model": resolved_model,
+        "thinking_summary": thinking_summary,
+        "answer_markdown": content,
+        "citations": [],
+        "error": None,
+    }
 
 
 def _call_openai_compatible(
@@ -623,7 +780,7 @@ def _offline_initial_response(
     if not concept:
         thinking = (
             f"1. Parsed RF query in `{mode}` mode: {query!r}.\n"
-            "2. No live LLM provider key configured (`GEMINI_API_KEY`, `GROQ_API_KEY`, or `OPENROUTER_API_KEY`); "
+            "2. No live LLM provider key configured (`GEMINI_API_KEY`, `OPENAI_API_KEY`, `GROQ_API_KEY`, or `OPENROUTER_API_KEY`); "
             "running in offline analytical synthesis mode.\n"
             + (
                 "3. Incorporated supplied engineering context for targeted guidance."
@@ -646,7 +803,7 @@ def _offline_initial_response(
             "- **Simulation & Lab check**: verify port de-embedding and radiation boundary spacing ($\\ge \\lambda/4$) "
             "in Ansys HFSS, and perform full 2-port SOLT calibration on the VNA before interpreting $|S_{{11}}|$ in `dB`."
             f"{extra_block}\n\n"
-            "---\n*Offline analytical reply. Add `GEMINI_API_KEY`, `GROQ_API_KEY`, or `OPENROUTER_API_KEY` in `.env` "
+            "---\n*Offline analytical reply. Add `GEMINI_API_KEY`, `OPENAI_API_KEY`, `GROQ_API_KEY`, or `OPENROUTER_API_KEY` in `.env` "
             "or Settings (BYOK) for live AI deep reasoning.*"
         )
         return thinking, answer
@@ -665,7 +822,7 @@ def _offline_initial_response(
         f"SI/RF units (`GHz`, `MHz`, `dB`, `dBi`, `Ω`, `λ`).\n"
         f"3. Connected live Motion Canvas sliders ({', '.join(sliders) or 'interactive parameters'}) "
         "without building heavy export files unless requested.\n"
-        "4. Running in offline fallback mode (add a Gemini, Groq, or OpenRouter key in `.env` or BYOK for live AI)."
+        "4. Running in offline fallback mode (add a Gemini, OpenAI, Groq, or OpenRouter key in `.env` or BYOK for live AI)."
     )
 
     intuition = concept.get("intuition", {})
@@ -795,7 +952,7 @@ def _offline_followup_response(
             f"**Tunable Physical Parameters (live in Motion Canvas)**\n{param_md}"
         )
 
-    steps.append("3. Configure `GEMINI_API_KEY`, `GROQ_API_KEY`, or `OPENROUTER_API_KEY` for live multi-turn AI reasoning.")
+    steps.append("3. Configure `GEMINI_API_KEY`, `OPENAI_API_KEY`, `GROQ_API_KEY`, or `OPENROUTER_API_KEY` for live multi-turn AI reasoning.")
 
     answer_md = (
         "\n\n".join(matched_sections)
@@ -803,6 +960,26 @@ def _offline_followup_response(
         "Add an API key in `.env` or Settings (BYOK) for live AI follow-ups.*"
     )
     return "\n".join(steps), answer_md
+
+
+def _resolve_provider_order(
+    mode: str,
+    preferred_provider: str | None = None,
+) -> tuple[str, ...]:
+    pref = _normalize_provider_name(preferred_provider)
+    if pref == "openai":
+        return ("openai", "gemini", "openrouter", "groq")
+    if pref == "gemini":
+        if mode == "fast":
+            return ("gemini", "openai", "groq", "openrouter")
+        return ("gemini", "openai", "openrouter", "groq")
+    if pref == "groq":
+        return ("groq", "gemini", "openai", "openrouter")
+    if pref == "openrouter":
+        return ("openrouter", "gemini", "openai", "groq")
+    if mode == "fast":
+        return ("gemini", "openai", "groq", "openrouter")
+    return ("gemini", "openai", "openrouter", "groq")
 
 
 def route_chat(
@@ -814,17 +991,19 @@ def route_chat(
     is_followup: bool = False,
     byok_keys: dict[str, Any] | None = None,
     extra_context: str = "",
+    preferred_provider: str | None = None,
+    preferred_model: str | None = None,
 ) -> dict[str, Any]:
-    """Route an RF chat request across Gemini (primary), Groq, OpenRouter, or offline fallback."""
+    """Route an RF chat request across Gemini, OpenAI ChatGPT, Groq, OpenRouter, or offline fallback."""
     normalized_mode = mode if mode in VALID_MODES else "fast"
     keys = _resolve_provider_keys(byok_keys)
-    status = get_provider_status(byok_keys=byok_keys)
+    status = get_provider_status(
+        byok_keys=byok_keys,
+        preferred_provider=preferred_provider,
+        preferred_model=preferred_model,
+    )
     ready_providers = status["providers"]
-
-    if normalized_mode == "fast":
-        provider_order = ("gemini", "groq", "openrouter")
-    else:
-        provider_order = ("gemini", "openrouter", "groq")
+    provider_order = _resolve_provider_order(normalized_mode, preferred_provider=preferred_provider)
 
     prompt = _compose_user_prompt(
         message,
@@ -839,9 +1018,19 @@ def route_chat(
         if not ready_providers.get(provider):
             continue
         try:
+            chosen_model = _resolve_model_for_provider(provider, preferred_model=preferred_model)
             if provider == "gemini":
                 res = _call_gemini(
                     keys["gemini"],
+                    mode=normalized_mode,
+                    prompt=prompt,
+                    history=history,
+                    model=chosen_model,
+                )
+            elif provider == "openai":
+                res = _call_openai(
+                    keys["openai"],
+                    model=chosen_model,
                     mode=normalized_mode,
                     prompt=prompt,
                     history=history,
@@ -851,7 +1040,7 @@ def route_chat(
                     provider="groq",
                     endpoint=GROQ_API_URL,
                     api_key=keys["groq"],
-                    model=_resolve_model_for_provider("groq"),
+                    model=chosen_model,
                     result_mode="groq_fast",
                     prompt=prompt,
                     history=history,
@@ -861,7 +1050,7 @@ def route_chat(
                     provider="openrouter",
                     endpoint=OPENROUTER_API_URL,
                     api_key=keys["openrouter"],
-                    model=_resolve_model_for_provider("openrouter"),
+                    model=chosen_model,
                     result_mode="openrouter_reasoning",
                     prompt=prompt,
                     history=history,
@@ -913,9 +1102,13 @@ def route_chat(
 __all__ = [
     "DEFAULT_GEMINI_MODEL",
     "DEFAULT_GROQ_MODEL",
+    "DEFAULT_OPENAI_MODEL",
     "DEFAULT_OPENROUTER_MODEL",
     "FALLBACK_GEMINI_MODEL",
+    "OPENAI_API_URL",
     "RF_MENTOR_SYSTEM_INSTRUCTION",
+    "SUPPORTED_GEMINI_MODELS",
+    "SUPPORTED_OPENAI_MODELS",
     "detect_requested_exports",
     "get_provider_status",
     "is_export_only_request",

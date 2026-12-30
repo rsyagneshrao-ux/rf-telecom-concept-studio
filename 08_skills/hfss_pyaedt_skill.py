@@ -1129,7 +1129,7 @@ class HFSSPyAEDTSkill(BaseRFSkill):
 
     metadata = SkillMetadata(
         id="hfss_pyaedt",
-        name="Ansys HFSS & PyAEDT Script Generator",
+        name="HFSS Optimetrics & PSO Optimizer",
         category="EM Simulation & Automation",
         tier_required="rf_pro",
         description=(

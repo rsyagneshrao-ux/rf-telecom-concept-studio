@@ -163,7 +163,7 @@ class DeepResearchSkill(BaseRFSkill):
 
     metadata = SkillMetadata(
         id="deep_research",
-        name="RF & Microwave Deep Research & Trade-Off Analyzer",
+        name="Deep EMFT & Datasheet Analyzer",
         category="Research & Design Trade-Offs",
         tier_required="rf_pro",
         description=(

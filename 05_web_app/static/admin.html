@@ -4,28 +4,12 @@
   <meta charset="utf-8">
   <meta name="viewport" content="width=device-width, initial-scale=1.0">
   <title>RF &amp; Telecom Studio — Owner Approval Panel (/admin)</title>
+  <link rel="icon" type="image/png" href="/static/assets/logo.png">
+  <link rel="stylesheet" href="/static/tokens.css">
   <style>
     :root {
-      --bg: #131314;
-      --surface: #1e1f20;
-      --surface-elev: #282a2c;
-      --surface-hover: #323539;
-      --border: rgba(255, 255, 255, 0.10);
-      --border-strong: rgba(255, 255, 255, 0.18);
-      --text: #e3e3e3;
-      --muted: #c4c7c5;
-      --dim: #8e918f;
-      --accent: #8ab4f8;
-      --accent-soft: rgba(138, 180, 248, 0.15);
-      --emerald: #6ee7b7;
-      --emerald-soft: rgba(110, 231, 183, 0.14);
-      --amber: #fcd34d;
-      --amber-soft: rgba(252, 211, 77, 0.14);
-      --danger: #f28b82;
-      --danger-soft: rgba(242, 139, 130, 0.14);
-      --violet: #c58af9;
-      --font-sans: "Inter", -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, system-ui, sans-serif;
-      --font-mono: ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace;
+      --muted: var(--text-muted);
+      --dim: var(--text-dim);
     }
     * { box-sizing: border-box; }
     body {
@@ -35,12 +19,14 @@
       color: var(--text);
       font-family: var(--font-sans);
       line-height: 1.5;
+      -webkit-font-smoothing: antialiased;
     }
     .hidden { display: none !important; }
     code {
       font-family: var(--font-mono);
       background: var(--surface-elev);
       color: var(--accent);
+      border: 1px solid var(--border);
       padding: 2px 7px;
       border-radius: 6px;
       font-size: 0.88em;
@@ -55,15 +41,32 @@
       flex-wrap: wrap;
       align-items: center;
       justify-content: space-between;
-      gap: 12px;
+      gap: 14px;
       padding-bottom: 18px;
       border-bottom: 1px solid var(--border);
       margin-bottom: 24px;
+    }
+    .topbar-brand {
+      display: flex;
+      align-items: center;
+      gap: 14px;
+      min-width: 0;
+    }
+    .topbar-logo {
+      width: 42px;
+      height: 42px;
+      border-radius: 11px;
+      object-fit: cover;
+      flex-shrink: 0;
+      background: #09090B;
+      border: 1px solid var(--accent-border);
+      box-shadow: var(--gold-glow-sm);
     }
     .topbar h1 {
       margin: 0;
       font-size: 1.35rem;
       font-weight: 600;
+      letter-spacing: -0.015em;
     }
     .topbar p {
       margin: 3px 0 0;
@@ -82,7 +85,7 @@
       align-items: center;
       gap: 6px;
       padding: 8px 14px;
-      border-radius: 999px;
+      border-radius: var(--radius-pill);
       border: 1px solid var(--border-strong);
       background: var(--surface-elev);
       color: var(--text);
@@ -90,7 +93,7 @@
       font-size: 0.83rem;
       font-weight: 500;
       text-decoration: none;
-      transition: background 0.15s ease, border-color 0.15s ease;
+      transition: background 0.15s ease, border-color 0.15s ease, box-shadow 0.15s ease;
     }
     .btn:hover:not(:disabled) {
       background: var(--surface-hover);
@@ -100,31 +103,34 @@
     .btn-primary {
       background: var(--accent);
       border-color: var(--accent);
-      color: #131314;
+      color: var(--accent-ink);
       font-weight: 600;
+      box-shadow: var(--gold-glow-sm);
     }
     .btn-primary:hover:not(:disabled) {
-      background: #a8c7fa;
-      border-color: #a8c7fa;
+      background: var(--accent-hover);
+      border-color: var(--accent-hover);
+      color: var(--accent-ink);
+      box-shadow: var(--gold-glow);
     }
     .btn-approve {
       background: var(--emerald-soft);
-      border-color: rgba(110, 231, 183, 0.4);
+      border-color: rgba(52, 211, 153, 0.42);
       color: var(--emerald);
       font-weight: 600;
     }
     .btn-approve:hover:not(:disabled) {
       background: var(--emerald);
-      color: #0b1612;
+      color: #09090B;
     }
     .btn-danger {
       background: var(--danger-soft);
-      border-color: rgba(242, 139, 130, 0.35);
+      border-color: rgba(248, 113, 113, 0.38);
       color: var(--danger);
     }
     .btn-danger:hover:not(:disabled) {
       background: var(--danger);
-      color: #1a0b0a;
+      color: #09090B;
     }
     .btn-sm { padding: 5px 11px; font-size: 0.77rem; }
 
@@ -134,15 +140,16 @@
       margin: 72px auto 0;
       background: var(--surface);
       border: 1px solid var(--border);
-      border-radius: 20px;
+      border-radius: var(--radius-lg);
       padding: 28px 26px;
+      box-shadow: var(--shadow-md);
     }
     .login-wrap h2 { margin: 0 0 6px; font-size: 1.2rem; }
     .login-wrap p { margin: 0 0 18px; font-size: 0.86rem; color: var(--muted); }
     .field-input {
       width: 100%;
       padding: 10px 14px;
-      border-radius: 12px;
+      border-radius: var(--radius-md);
       border: 1px solid var(--border-strong);
       background: var(--bg);
       color: var(--text);
@@ -150,22 +157,26 @@
       font-size: 0.92rem;
       margin-bottom: 12px;
     }
-    .field-input:focus { outline: 2px solid var(--accent); border-color: var(--accent); }
+    .field-input:focus {
+      outline: 2px solid var(--accent);
+      border-color: var(--accent);
+      box-shadow: 0 0 0 2px var(--accent-soft);
+    }
     .alert {
       padding: 10px 14px;
-      border-radius: 12px;
+      border-radius: var(--radius-md);
       font-size: 0.84rem;
       margin-bottom: 14px;
       border: 1px solid var(--border);
     }
     .alert-error {
       background: var(--danger-soft);
-      border-color: rgba(242, 139, 130, 0.4);
+      border-color: rgba(248, 113, 113, 0.42);
       color: var(--danger);
     }
     .alert-success {
       background: var(--emerald-soft);
-      border-color: rgba(110, 231, 183, 0.4);
+      border-color: rgba(52, 211, 153, 0.42);
       color: var(--emerald);
     }
 
@@ -179,7 +190,7 @@
     .stat-card {
       background: var(--surface);
       border: 1px solid var(--border);
-      border-radius: 16px;
+      border-radius: var(--radius-lg);
       padding: 14px 16px;
     }
     .stat-label { font-size: 0.76rem; color: var(--dim); text-transform: uppercase; letter-spacing: 0.04em; }
@@ -188,7 +199,7 @@
     .section-card {
       background: var(--surface);
       border: 1px solid var(--border);
-      border-radius: 18px;
+      border-radius: var(--radius-lg);
       padding: 18px 20px;
       margin-bottom: 20px;
     }
@@ -213,6 +224,10 @@
       align-items: center;
       justify-content: space-between;
       gap: 14px;
+      transition: border-color 0.15s ease;
+    }
+    .sub-card:hover {
+      border-color: var(--border-strong);
     }
     .sub-info { flex: 1 1 360px; min-width: 0; }
     .sub-title-row {
@@ -227,15 +242,15 @@
       font-size: 0.72rem;
       font-weight: 600;
       padding: 2px 9px;
-      border-radius: 999px;
+      border-radius: var(--radius-pill);
       border: 1px solid var(--border);
       background: var(--surface-elev);
       color: var(--muted);
     }
-    .pill-pending { background: var(--amber-soft); color: var(--amber); border-color: rgba(252,211,77,0.35); }
-    .pill-approved { background: var(--emerald-soft); color: var(--emerald); border-color: rgba(110,231,183,0.35); }
-    .pill-rejected { background: var(--danger-soft); color: var(--danger); border-color: rgba(242,139,130,0.35); }
-    .pill-student { background: var(--accent-soft); color: var(--accent); border-color: rgba(138,180,248,0.35); }
+    .pill-pending { background: var(--amber-soft); color: var(--amber); border-color: var(--accent-border); }
+    .pill-approved { background: var(--emerald-soft); color: var(--emerald); border-color: rgba(52, 211, 153, 0.38); }
+    .pill-rejected { background: var(--danger-soft); color: var(--danger); border-color: rgba(248, 113, 113, 0.38); }
+    .pill-student { background: var(--accent-soft); color: var(--accent); border-color: var(--accent-border); }
     .sub-meta {
       font-size: 0.81rem;
       color: var(--muted);
@@ -253,7 +268,7 @@
     .table-wrap {
       overflow-x: auto;
       border: 1px solid var(--border);
-      border-radius: 12px;
+      border-radius: var(--radius-md);
       background: var(--bg);
     }
     table { width: 100%; border-collapse: collapse; font-size: 0.84rem; }
@@ -275,7 +290,7 @@
     .modal-backdrop {
       position: fixed;
       inset: 0;
-      background: rgba(0, 0, 0, 0.72);
+      background: rgba(0, 0, 0, 0.76);
       display: flex;
       align-items: center;
       justify-content: center;
@@ -287,10 +302,11 @@
       max-height: 90vh;
       background: var(--surface);
       border: 1px solid var(--border-strong);
-      border-radius: 18px;
+      border-radius: var(--radius-lg);
       display: flex;
       flex-direction: column;
       overflow: hidden;
+      box-shadow: var(--shadow-md);
     }
     .modal-head {
       display: flex;
@@ -329,9 +345,12 @@
 <body>
   <div class="shell">
     <header class="topbar">
-      <div>
-        <h1>RF &amp; Telecom Studio &mdash; Owner Approval Panel</h1>
-        <p>Verify direct UPI payments &amp; College Student proofs, then mint 90-day <code>RFPRO-XXXX-XXXX</code> access codes.</p>
+      <div class="topbar-brand">
+        <img src="/static/assets/logo.png" alt="RF &amp; Telecom Studio logo" class="topbar-logo">
+        <div>
+          <h1>RF &amp; Telecom Studio &mdash; Owner Approval Panel</h1>
+          <p>Verify direct UPI payments &amp; College Student proofs, then mint 90-day <code>RFPRO-XXXX-XXXX</code> access codes.</p>
+        </div>
       </div>
       <div class="top-actions">
         <a href="/" class="btn">&larr; Back to Studio</a>
