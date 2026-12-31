@@ -41,7 +41,7 @@ from fastapi.responses import FileResponse, JSONResponse, Response
 from fastapi.staticfiles import StaticFiles
 from pydantic import BaseModel, Field, ValidationError
 
-from . import billing_store, file_ingestor, plans, workspace_store
+from . import auth, billing_store, file_ingestor, plans, workspace_store
 from .rate_limiter import rate_limiter
 
 WEB_APP_DIR = Path(__file__).resolve().parent
@@ -241,6 +241,17 @@ class CollegeVerifyEmailRequest(BaseModel):
     college_name: str = Field(default="", max_length=200)
 
 
+class AuthRegisterRequest(BaseModel):
+    full_name: str = Field(..., min_length=2, max_length=120)
+    email: str = Field(..., min_length=3, max_length=254)
+    password: str = Field(..., min_length=6, max_length=200)
+
+
+class AuthLoginRequest(BaseModel):
+    email: str = Field(..., min_length=3, max_length=254)
+    password: str = Field(..., min_length=1, max_length=200)
+
+
 class AdminLoginRequest(BaseModel):
     password: str = Field(..., min_length=1, max_length=200)
 
@@ -382,9 +393,46 @@ def _extract_pro_code(request: Request) -> str | None:
     return cookie_code or None
 
 
+def _is_admin_owner_session(request: Request) -> bool:
+    admin_cookie = (request.cookies.get(auth.ADMIN_SESSION_COOKIE_NAME) or "").strip()
+    if admin_cookie and auth.verify_admin_session_token(admin_cookie):
+        return True
+    return False
+
+
 def _active_pro_access(request: Request) -> dict[str, Any] | None:
     code = _extract_pro_code(request)
-    return billing_store.is_code_active(code)
+    if code:
+        active = billing_store.is_code_active(code)
+        if active is not None:
+            return active
+
+    sess_tok = (request.cookies.get(auth.SESSION_COOKIE_NAME) or "").strip()
+    if sess_tok:
+        sess_info = auth.get_session_info(sess_tok)
+        if sess_info and sess_info.get("plan_tier") == "pro":
+            return sess_info.get("pro_access") or {
+                "code": sess_info.get("pro_code") or "USER-PRO",
+                "email": (sess_info.get("user") or {}).get("email"),
+                "expires_at": sess_info.get("pro_expires_at"),
+                "days_remaining": sess_info.get("days_left") or 90,
+                "hours_remaining": sess_info.get("hours_left") or 2160,
+                "provisional": bool(sess_info.get("is_provisional")),
+                "is_provisional": bool(sess_info.get("is_provisional")),
+            }
+
+    if _is_admin_owner_session(request):
+        return {
+            "code": "OWNER-ADMIN",
+            "email": "owner@admin",
+            "expires_at": None,
+            "days_remaining": 90,
+            "hours_remaining": 2160,
+            "provisional": False,
+            "is_provisional": False,
+            "owner_admin": True,
+        }
+    return None
 
 
 def _active_tier(request: Request) -> str:
@@ -1635,44 +1683,188 @@ def _set_pro_cookies(
         )
 
 
+def _set_user_session_cookie(resp: Response, token: str) -> None:
+    resp.set_cookie(
+        key=auth.SESSION_COOKIE_NAME,
+        value=token,
+        max_age=auth.SESSION_TTL_SECONDS,
+        samesite="lax",
+        httponly=True,
+    )
+
+
+def _clear_user_session_cookies(resp: Response) -> None:
+    resp.delete_cookie(key=auth.SESSION_COOKIE_NAME, samesite="lax")
+    resp.delete_cookie(key="rf_pro_code", samesite="lax")
+    resp.delete_cookie(key="rf_pro_email", samesite="lax")
+
+
+@app.post("/api/auth/register")
+def auth_register_endpoint(req: AuthRegisterRequest) -> JSONResponse:
+    for val in (req.full_name, req.email, req.password):
+        if "\x00" in val:
+            raise HTTPException(status_code=400, detail="Input must not contain null bytes.")
+    try:
+        session_payload, token = auth.register_user(req.full_name, req.email, req.password)
+    except FileExistsError as exc:
+        raise HTTPException(status_code=409, detail=str(exc)) from exc
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
+
+    resp = JSONResponse(status_code=200, content=session_payload)
+    _set_user_session_cookie(resp, token)
+    if session_payload.get("plan_tier") == "pro" and session_payload.get("pro_code"):
+        age = (
+            billing_store.PROVISIONAL_HOURS * 3600
+            if session_payload.get("is_provisional")
+            else plans.PRO_DURATION_DAYS * 86400
+        )
+        _set_pro_cookies(
+            resp,
+            code=str(session_payload["pro_code"]),
+            email=str((session_payload.get("user") or {}).get("email") or req.email),
+            max_age=age,
+        )
+    return resp
+
+
+@app.post("/api/auth/login")
+def auth_login_endpoint(req: AuthLoginRequest) -> JSONResponse:
+    if "\x00" in req.email or "\x00" in req.password:
+        raise HTTPException(status_code=400, detail="Input must not contain null bytes.")
+    try:
+        session_payload, token = auth.authenticate_user(req.email, req.password)
+    except PermissionError as exc:
+        raise HTTPException(status_code=401, detail=str(exc)) from exc
+
+    resp = JSONResponse(status_code=200, content=session_payload)
+    _set_user_session_cookie(resp, token)
+    if session_payload.get("plan_tier") == "pro" and session_payload.get("pro_code"):
+        age = (
+            billing_store.PROVISIONAL_HOURS * 3600
+            if session_payload.get("is_provisional")
+            else plans.PRO_DURATION_DAYS * 86400
+        )
+        _set_pro_cookies(
+            resp,
+            code=str(session_payload["pro_code"]),
+            email=str((session_payload.get("user") or {}).get("email") or req.email),
+            max_age=age,
+        )
+    return resp
+
+
+@app.post("/api/auth/logout")
+def auth_logout_endpoint() -> JSONResponse:
+    resp = JSONResponse(status_code=200, content={"authenticated": False, "user": None, "plan_tier": "free"})
+    _clear_user_session_cookies(resp)
+    return resp
+
+
+@app.get("/api/auth/me")
+def auth_me_endpoint(request: Request) -> dict[str, Any]:
+    sess_tok = (request.cookies.get(auth.SESSION_COOKIE_NAME) or "").strip()
+    sess_info = auth.get_session_info(sess_tok) if sess_tok else None
+    is_owner = _is_admin_owner_session(request)
+
+    if sess_info is not None:
+        if sess_info.get("plan_tier") != "pro" and is_owner:
+            return {
+                **sess_info,
+                "plan_tier": "pro",
+                "status": "active",
+                "days_left": 90,
+                "is_admin_owner": True,
+                "pro_access": _active_pro_access(request),
+            }
+        return {**sess_info, "is_admin_owner": is_owner}
+
+    if is_owner:
+        return {
+            "authenticated": False,
+            "user": None,
+            "plan_tier": "pro",
+            "status": "active",
+            "pro_code": "OWNER-ADMIN",
+            "pro_expires_at": None,
+            "days_left": 90,
+            "hours_left": 2160,
+            "is_provisional": False,
+            "expired_message": None,
+            "is_admin_owner": True,
+            "pro_access": _active_pro_access(request),
+        }
+
+    return {
+        "authenticated": False,
+        "user": None,
+        "plan_tier": "free",
+        "status": "free",
+        "pro_code": None,
+        "pro_expires_at": None,
+        "days_left": 0,
+        "hours_left": 0,
+        "is_provisional": False,
+        "expired_message": None,
+        "is_admin_owner": False,
+        "pro_access": None,
+    }
+
+
 @app.get("/api/billing/status")
 def billing_status_endpoint(
     request: Request,
     code: str | None = Query(default=None),
     email: str | None = Query(default=None),
 ) -> JSONResponse:
+    sess_tok = (request.cookies.get(auth.SESSION_COOKIE_NAME) or "").strip()
+    sess_info = auth.get_session_info(sess_tok) if sess_tok else None
+    sess_user = (sess_info or {}).get("user") or {}
+
     resolved_code = (
         (code or "").strip()
         or (request.headers.get("X-Pro-Code") or "").strip()
         or (request.cookies.get("rf_pro_code") or "").strip()
+        or (sess_info or {}).get("pro_code")
         or None
     )
     resolved_email = (
         (email or "").strip()
         or (request.headers.get("X-Pro-Email") or "").strip()
         or (request.cookies.get("rf_pro_email") or "").strip()
+        or sess_user.get("email")
         or None
     )
     status_info = billing_store.get_billing_status(code=resolved_code, email=resolved_email)
     status_val = str(status_info.get("status") or "free")
     pro_access = status_info.get("pro_access")
     is_pro_active = status_val in ("active", "provisional") or bool(pro_access)
+
+    if not is_pro_active and sess_info and sess_info.get("plan_tier") == "pro":
+        is_pro_active = True
+        status_val = str(sess_info.get("status") or "active")
+        pro_access = sess_info.get("pro_access")
+    elif not is_pro_active and _is_admin_owner_session(request):
+        is_pro_active = True
+        status_val = "active"
+        pro_access = _active_pro_access(request)
+
     resolved_tier = plans.resolve_request_tier(
         request.headers.get("X-Studio-Tier"),
         pro_code_valid=is_pro_active,
     )
     payload: dict[str, Any] = {
         "status": status_val,
-        "active_tier": status_info.get("active_tier") or resolved_tier,
+        "active_tier": "pro" if is_pro_active else (status_info.get("active_tier") or resolved_tier),
         "pro_access": pro_access,
-        "code": status_info.get("code"),
-        "email": status_info.get("email"),
-        "expires_at": status_info.get("expires_at"),
+        "code": status_info.get("code") or (sess_info or {}).get("pro_code"),
+        "email": status_info.get("email") or resolved_email,
+        "expires_at": status_info.get("expires_at") or (sess_info or {}).get("pro_expires_at"),
         "expired_on": status_info.get("expired_on"),
         "expired_message": status_info.get("expired_message"),
-        "days_remaining": status_info.get("days_remaining"),
-        "hours_remaining": status_info.get("hours_remaining"),
-        "is_provisional": bool(status_info.get("is_provisional")),
+        "days_remaining": status_info.get("days_remaining") or (sess_info or {}).get("days_left") or (90 if is_pro_active else 0),
+        "hours_remaining": status_info.get("hours_remaining") or (sess_info or {}).get("hours_left") or (2160 if is_pro_active else 0),
+        "is_provisional": bool(status_info.get("is_provisional") or (sess_info or {}).get("is_provisional")),
     }
     resp = JSONResponse(status_code=200, content=payload)
     if is_pro_active and payload.get("code"):
@@ -1835,6 +2027,13 @@ async def billing_submit_payment(request: Request) -> JSONResponse:
 
     resp = JSONResponse(status_code=200, content=result)
     prov_code = result.get("provisional_code")
+    if prov_code:
+        auth.sync_user_pro_plan(
+            result.get("email") or email_val,
+            plan_tier="pro",
+            pro_code=str(prov_code),
+            pro_expires_at=result.get("provisional_expires_at"),
+        )
     _set_pro_cookies(
         resp,
         code=str(prov_code or ""),
@@ -1845,17 +2044,29 @@ async def billing_submit_payment(request: Request) -> JSONResponse:
 
 
 @app.post("/api/billing/redeem")
-def billing_redeem_code(req: RedeemCodeRequest) -> JSONResponse:
+def billing_redeem_code(req: RedeemCodeRequest, request: Request) -> JSONResponse:
     try:
         result = billing_store.redeem_code(req.code)
     except ValueError as exc:
         raise HTTPException(status_code=400, detail=str(exc)) from exc
 
+    sess_tok = (request.cookies.get(auth.SESSION_COOKIE_NAME) or "").strip()
+    sess_info = auth.get_session_info(sess_tok) if sess_tok else None
+    sess_email = str(((sess_info or {}).get("user") or {}).get("email") or "").strip().lower()
+    target_email = str(result.get("email") or sess_email or "").strip().lower()
+    if target_email:
+        auth.sync_user_pro_plan(
+            target_email,
+            plan_tier="pro",
+            pro_code=str(result.get("code") or ""),
+            pro_expires_at=result.get("expires_at"),
+        )
+
     resp = JSONResponse(status_code=200, content=result)
     _set_pro_cookies(
         resp,
         code=str(result.get("code") or ""),
-        email=str(result.get("email") or ""),
+        email=target_email,
         max_age=plans.PRO_DURATION_DAYS * 86400,
     )
     return resp
@@ -1873,7 +2084,7 @@ def serve_admin_panel() -> FileResponse:
 
 
 @app.post("/api/admin/login")
-def admin_login(req: AdminLoginRequest) -> dict[str, Any]:
+def admin_login(req: AdminLoginRequest) -> JSONResponse:
     if not billing_store.is_admin_configured():
         raise HTTPException(
             status_code=503,
@@ -1882,7 +2093,16 @@ def admin_login(req: AdminLoginRequest) -> dict[str, Any]:
     if not billing_store.verify_admin_password(req.password):
         raise HTTPException(status_code=401, detail="Invalid ADMIN_PASSWORD.")
     token = billing_store.create_admin_token()
-    return {"authenticated": True, "token": token}
+    admin_sess_tok = auth.create_admin_session_token()
+    resp = JSONResponse(status_code=200, content={"authenticated": True, "token": token})
+    resp.set_cookie(
+        key=auth.ADMIN_SESSION_COOKIE_NAME,
+        value=admin_sess_tok,
+        max_age=auth.ADMIN_SESSION_TTL_SECONDS,
+        samesite="lax",
+        httponly=True,
+    )
+    return resp
 
 
 @app.get("/api/admin/submissions")
@@ -1905,22 +2125,37 @@ def admin_preview_proof(submission_id: str, request: Request) -> FileResponse:
 def admin_approve_submission(submission_id: str, request: Request) -> dict[str, Any]:
     _require_admin(request)
     try:
-        return billing_store.approve_submission(submission_id)
+        res = billing_store.approve_submission(submission_id)
     except ValueError as exc:
         raise HTTPException(status_code=400, detail=str(exc)) from exc
     except LookupError as exc:
         raise HTTPException(status_code=404, detail=str(exc)) from exc
+    auth.sync_user_pro_plan(
+        res.get("email"),
+        plan_tier="pro",
+        pro_code=res.get("access_code"),
+        pro_expires_at=res.get("expires_at"),
+    )
+    return res
 
 
 @app.post("/api/admin/submissions/{submission_id}/reject")
 def admin_reject_submission(submission_id: str, req: AdminRejectRequest, request: Request) -> dict[str, Any]:
     _require_admin(request)
     try:
-        return billing_store.reject_submission(submission_id, reason=req.reason)
+        res = billing_store.reject_submission(submission_id, reason=req.reason)
     except ValueError as exc:
         raise HTTPException(status_code=400, detail=str(exc)) from exc
     except LookupError as exc:
         raise HTTPException(status_code=404, detail=str(exc)) from exc
+    sub_obj = res.get("submission") or {}
+    auth.sync_user_pro_plan(
+        sub_obj.get("email"),
+        plan_tier="free",
+        pro_code=None,
+        pro_expires_at=None,
+    )
+    return res
 
 
 @app.post("/api/admin/codes/generate")

@@ -160,6 +160,10 @@
     proAccess: null,
     proCode: "",
     proEmail: "",
+    authUser: null,
+    authInfo: null,
+    authMode: "login",
+    pendingUpgradePlanAfterAuth: null,
     billingStatus: null,
     expiryToastShown: false,
     proPlanOption: "standard",
@@ -247,6 +251,29 @@
     devTierSelect: document.getElementById("devTierSelect"),
     headerPlansBtn: document.getElementById("headerPlansBtn"),
     headerTierText: document.getElementById("headerTierText"),
+    headerAuthBtn: document.getElementById("headerAuthBtn"),
+    headerUserChip: document.getElementById("headerUserChip"),
+    headerUserAvatar: document.getElementById("headerUserAvatar"),
+    headerUserName: document.getElementById("headerUserName"),
+    sidebarProfileCard: document.getElementById("sidebarProfileCard"),
+    sidebarProfileAvatar: document.getElementById("sidebarProfileAvatar"),
+    sidebarProfileName: document.getElementById("sidebarProfileName"),
+    sidebarProfileEmail: document.getElementById("sidebarProfileEmail"),
+    sidebarProfileTierBadge: document.getElementById("sidebarProfileTierBadge"),
+    sidebarSignOutBtn: document.getElementById("sidebarSignOutBtn"),
+    authModal: document.getElementById("authModal"),
+    authModalTitle: document.getElementById("authModalTitle"),
+    authModalSub: document.getElementById("authModalSub"),
+    closeAuthModalBtn: document.getElementById("closeAuthModalBtn"),
+    cancelAuthModalBtn: document.getElementById("cancelAuthModalBtn"),
+    authErrorBox: document.getElementById("authErrorBox"),
+    authForm: document.getElementById("authForm"),
+    authNameGroup: document.getElementById("authNameGroup"),
+    authNameInput: document.getElementById("authNameInput"),
+    authEmailInput: document.getElementById("authEmailInput"),
+    authPasswordInput: document.getElementById("authPasswordInput"),
+    authSkipToUpiBtn: document.getElementById("authSkipToUpiBtn"),
+    authSubmitBtn: document.getElementById("authSubmitBtn"),
     headerCanvasBtn: document.getElementById("headerCanvasBtn"),
     headerCanvasBtnText: document.getElementById("headerCanvasBtnText"),
     mobileDesktopBanner: document.getElementById("mobileDesktopBanner"),
@@ -1261,6 +1288,7 @@
       }
       hideProExpiryBanner();
       updateTierPillsUi();
+      updateAuthProfileUi();
       renderRedeemStripNote();
       return;
     }
@@ -1286,6 +1314,7 @@
       state.proAccess = null;
       hideProExpiryBanner();
       updateTierPillsUi();
+      updateAuthProfileUi();
       renderRedeemStripNote();
       return;
     }
@@ -1562,6 +1591,9 @@
       ? "College Email Address (.ac.in / .edu.in / .edu) or Gmail"
       : "Email Address (for receiving your 90-day Pro code)";
     el.upiEmailInput.placeholder = isStudent ? "student@college.ac.in" : "you@example.com";
+    if (state.authUser && state.authUser.email && !el.upiEmailInput.value.trim()) {
+      el.upiEmailInput.value = state.authUser.email;
+    }
     if (el.studentCollegeGroup) {
       el.studentCollegeGroup.classList.toggle("hidden", !isStudent);
     }
@@ -1717,7 +1749,16 @@
 
     const payBtn = proCard.querySelector("#payViaUpiBtn");
     if (payBtn) {
-      payBtn.addEventListener("click", () => openUpiPaymentFlow(state.proPlanOption));
+      payBtn.addEventListener("click", () => {
+        if (!state.authUser) {
+          openAuthModal("register", {
+            afterAuthPlan: state.proPlanOption,
+            subtitle: "Create a free account or sign in so your Pro plan stays permanently linked to your email across devices.",
+          });
+          return;
+        }
+        openUpiPaymentFlow(state.proPlanOption);
+      });
     }
 
     const freeBtn = freeCard.querySelector("[data-switch-tier='free']");
@@ -5239,6 +5280,145 @@
   // ---------------------------------------------------------------------------
   // API Calls (Fast Chat First + Multi-Turn Follow-Ups + Dual AI Routing)
   // ---------------------------------------------------------------------------
+  function updateAuthProfileUi() {
+    const user = state.authUser;
+    const isLoggedIn = Boolean(user && user.email);
+    if (el.headerAuthBtn) el.headerAuthBtn.classList.toggle("hidden", isLoggedIn);
+    if (el.headerUserChip) el.headerUserChip.classList.toggle("hidden", !isLoggedIn);
+    if (el.sidebarProfileCard) el.sidebarProfileCard.classList.toggle("hidden", !isLoggedIn);
+    if (!isLoggedIn) return;
+
+    const fullName = String(user.full_name || user.email || "User").trim();
+    const initial = fullName.charAt(0).toUpperCase() || "U";
+    if (el.headerUserAvatar) el.headerUserAvatar.textContent = initial;
+    if (el.headerUserName) el.headerUserName.textContent = fullName.split(" ")[0];
+    if (el.sidebarProfileAvatar) el.sidebarProfileAvatar.textContent = initial;
+    if (el.sidebarProfileName) el.sidebarProfileName.textContent = fullName;
+    if (el.sidebarProfileEmail) el.sidebarProfileEmail.textContent = user.email || "";
+
+    if (el.sidebarProfileTierBadge) {
+      if (state.activeTier === "pro") {
+        const pa = state.proAccess || {};
+        const isProv = Boolean(pa.provisional || pa.is_provisional);
+        const daysLeft = pa.days_remaining;
+        el.sidebarProfileTierBadge.textContent = isProv
+          ? "Pro (24h)"
+          : daysLeft !== undefined && daysLeft !== null
+          ? `Pro · ${daysLeft}d left`
+          : "Pro";
+        el.sidebarProfileTierBadge.classList.add("pro-active");
+      } else {
+        el.sidebarProfileTierBadge.textContent = "Free";
+        el.sidebarProfileTierBadge.classList.remove("pro-active");
+      }
+    }
+  }
+
+  function applyAuthMePayload(data) {
+    if (!data || typeof data !== "object") return;
+    state.authInfo = data;
+    state.authUser = data.authenticated && data.user ? data.user : null;
+
+    if (data.plan_tier === "pro") {
+      state.activeTier = "pro";
+      state.proAccess = data.pro_access || {
+        code: data.pro_code,
+        email: (data.user && data.user.email) || state.proEmail,
+        expires_at: data.pro_expires_at,
+        days_remaining: data.days_left,
+        hours_remaining: data.hours_left,
+        provisional: Boolean(data.is_provisional),
+        is_provisional: Boolean(data.is_provisional),
+      };
+      if (data.pro_code || (data.user && data.user.email)) {
+        saveProCode(
+          data.pro_code || state.proCode,
+          (data.user && data.user.email) || state.proEmail,
+          { provisional: Boolean(data.is_provisional) }
+        );
+      }
+    }
+    updateTierPillsUi();
+    updateAuthProfileUi();
+    renderRedeemStripNote();
+  }
+
+  async function fetchAuthMe() {
+    try {
+      const resp = await apiFetch("/api/auth/me");
+      if (!resp.ok) return null;
+      const data = await resp.json();
+      applyAuthMePayload(data);
+      return data;
+    } catch (_err) {
+      return null;
+    }
+  }
+
+  function setAuthModalMode(mode) {
+    state.authMode = mode === "register" ? "register" : "login";
+    const isReg = state.authMode === "register";
+    if (el.authModal) {
+      el.authModal.querySelectorAll(".auth-tab").forEach((btn) => {
+        const active = btn.getAttribute("data-auth-mode") === state.authMode;
+        btn.classList.toggle("active", active);
+        btn.setAttribute("aria-selected", active ? "true" : "false");
+      });
+    }
+    if (el.authModalTitle) {
+      el.authModalTitle.textContent = isReg ? "Create Your AetherOwl Account" : "Sign In to AetherOwl";
+    }
+    if (el.authNameGroup) el.authNameGroup.classList.toggle("hidden", !isReg);
+    if (el.authNameInput) el.authNameInput.required = isReg;
+    if (el.authPasswordInput) {
+      el.authPasswordInput.setAttribute("autocomplete", isReg ? "new-password" : "current-password");
+    }
+    if (el.authSubmitBtn) el.authSubmitBtn.textContent = isReg ? "Create Account" : "Sign In";
+    if (el.authErrorBox) el.authErrorBox.classList.add("hidden");
+  }
+
+  function openAuthModal(mode, opts) {
+    const options = opts || {};
+    state.pendingUpgradePlanAfterAuth = options.afterAuthPlan || null;
+    setAuthModalMode(mode || "login");
+    if (el.authModalSub) {
+      el.authModalSub.textContent =
+        options.subtitle ||
+        "Your Pro plan, Projects, Custom Skills & Recent Chats stay linked to your email across devices and restarts.";
+    }
+    if (el.authSkipToUpiBtn) {
+      el.authSkipToUpiBtn.classList.toggle("hidden", !state.pendingUpgradePlanAfterAuth);
+    }
+    if (el.authModal) el.authModal.classList.remove("hidden");
+    if (state.authMode === "register" && el.authNameInput) el.authNameInput.focus();
+    else if (el.authEmailInput) el.authEmailInput.focus();
+  }
+
+  function closeAuthModal() {
+    if (el.authModal) el.authModal.classList.add("hidden");
+    if (el.authErrorBox) el.authErrorBox.classList.add("hidden");
+  }
+
+  async function signOutUser() {
+    try {
+      await apiFetch("/api/auth/logout", { method: "POST" });
+    } catch (_err) {
+      // Ignore
+    }
+    state.authUser = null;
+    state.authInfo = null;
+    saveProCode("", "", { clearEmail: true });
+    state.activeTier = "free";
+    state.proAccess = null;
+    updateAuthProfileUi();
+    updateTierPillsUi();
+    await fetchBillingStatus();
+    await fetchStatus();
+    fetchSuperModels();
+    fetchSkills();
+    showToast("Signed out cleanly.", "info");
+  }
+
   async function fetchBillingStatus() {
     try {
       const params = new URLSearchParams();
@@ -5674,6 +5854,97 @@
       openPlansModal();
     });
     el.headerPlansBtn.addEventListener("click", () => openPlansModal());
+
+    if (el.headerAuthBtn) {
+      el.headerAuthBtn.addEventListener("click", () => openAuthModal("login"));
+    }
+    if (el.headerUserChip) {
+      el.headerUserChip.addEventListener("click", () => openPlansModal());
+    }
+    if (el.sidebarSignOutBtn) {
+      el.sidebarSignOutBtn.addEventListener("click", () => signOutUser());
+    }
+    if (el.closeAuthModalBtn) el.closeAuthModalBtn.addEventListener("click", closeAuthModal);
+    if (el.cancelAuthModalBtn) el.cancelAuthModalBtn.addEventListener("click", closeAuthModal);
+    if (el.authModal) {
+      el.authModal.addEventListener("click", (evt) => {
+        if (evt.target === el.authModal) closeAuthModal();
+      });
+      el.authModal.querySelectorAll(".auth-tab").forEach((tab) => {
+        tab.addEventListener("click", () => {
+          setAuthModalMode(tab.getAttribute("data-auth-mode") || "login");
+        });
+      });
+    }
+    if (el.authSkipToUpiBtn) {
+      el.authSkipToUpiBtn.addEventListener("click", () => {
+        const plan = state.pendingUpgradePlanAfterAuth || state.proPlanOption;
+        state.pendingUpgradePlanAfterAuth = null;
+        closeAuthModal();
+        openUpiPaymentFlow(plan);
+      });
+    }
+    if (el.authForm) {
+      el.authForm.addEventListener("submit", async (evt) => {
+        evt.preventDefault();
+        const isReg = state.authMode === "register";
+        const endpoint = isReg ? "/api/auth/register" : "/api/auth/login";
+        const bodyObj = isReg
+          ? {
+              full_name: el.authNameInput ? el.authNameInput.value.trim() : "",
+              email: el.authEmailInput ? el.authEmailInput.value.trim() : "",
+              password: el.authPasswordInput ? el.authPasswordInput.value : "",
+            }
+          : {
+              email: el.authEmailInput ? el.authEmailInput.value.trim() : "",
+              password: el.authPasswordInput ? el.authPasswordInput.value : "",
+            };
+        if (el.authSubmitBtn) {
+          el.authSubmitBtn.disabled = true;
+          el.authSubmitBtn.textContent = isReg ? "Creating..." : "Signing in...";
+        }
+        if (el.authErrorBox) el.authErrorBox.classList.add("hidden");
+        try {
+          const resp = await apiFetch(endpoint, {
+            method: "POST",
+            headers: { "Content-Type": "application/json" },
+            body: JSON.stringify(bodyObj),
+          });
+          const data = await resp.json().catch(() => ({}));
+          if (!resp.ok) {
+            throw new Error(data.detail || "Authentication failed.");
+          }
+          if (el.authPasswordInput) el.authPasswordInput.value = "";
+          applyAuthMePayload(data);
+          await fetchBillingStatus();
+          await fetchStatus();
+          fetchSuperModels();
+          fetchSkills();
+          if (!el.plansModal.classList.contains("hidden")) renderPlansModal();
+
+          const resumePlan = state.pendingUpgradePlanAfterAuth;
+          state.pendingUpgradePlanAfterAuth = null;
+          closeAuthModal();
+          showToast(
+            isReg ? `Welcome, ${(data.user && data.user.full_name) || "Engineer"}!` : "Signed in cleanly!",
+            "success"
+          );
+          if (resumePlan) {
+            openUpiPaymentFlow(resumePlan);
+          }
+        } catch (err) {
+          if (el.authErrorBox) {
+            el.authErrorBox.textContent = err.message || "Authentication failed.";
+            el.authErrorBox.classList.remove("hidden");
+          }
+        } finally {
+          if (el.authSubmitBtn) {
+            el.authSubmitBtn.disabled = false;
+            el.authSubmitBtn.textContent = isReg ? "Create Account" : "Sign In";
+          }
+        }
+      });
+    }
     el.closePlansModalBtn.addEventListener("click", closePlansModal);
     el.plansModal.addEventListener("click", (evt) => {
       if (evt.target === el.plansModal) closePlansModal();
@@ -5746,7 +6017,8 @@
             const restoredEmail = String(data.email || (identifier.includes("@") ? identifier : "")).trim().toLowerCase();
             saveProCode(restoredCode, restoredEmail, { provisional: Boolean(data.is_provisional) });
             if (el.restoreProInput) el.restoreProInput.value = "";
-            await fetchBillingStatus();
+            await fetchAuthMe();
+    await fetchBillingStatus();
             await fetchStatus();
             fetchSuperModels();
             fetchSkills();
@@ -5828,7 +6100,8 @@
         const provCode = data.provisional_code || data.access_code || "";
         if (provCode) {
           saveProCode(provCode, email, { provisional: true });
-          await fetchBillingStatus();
+          await fetchAuthMe();
+    await fetchBillingStatus();
           await fetchStatus();
           fetchSuperModels();
           fetchSkills();
@@ -5872,7 +6145,8 @@
           provisional: Boolean(data.is_provisional || data.provisional),
         });
         el.redeemCodeInput.value = "";
-        await fetchBillingStatus();
+        await fetchAuthMe();
+    await fetchBillingStatus();
         await fetchStatus();
         fetchSuperModels();
         fetchSkills();
@@ -6265,6 +6539,7 @@
       if (evt.key === "Escape") {
         if (state.canvasFullscreen) setCanvasFullscreen(false);
         if (!el.plansModal.classList.contains("hidden")) closePlansModal();
+        if (el.authModal && !el.authModal.classList.contains("hidden")) closeAuthModal();
         if (!el.byokModal.classList.contains("hidden")) el.byokModal.classList.add("hidden");
         if (el.projectModal && !el.projectModal.classList.contains("hidden")) closeProjectModal();
         if (el.skillBuilderModal && !el.skillBuilderModal.classList.contains("hidden")) closeSkillBuilderModal();
@@ -6297,6 +6572,7 @@
     updateSendButtonState();
     bindEvents();
 
+    await fetchAuthMe();
     await fetchBillingStatus();
     await fetchStatus();
     try {

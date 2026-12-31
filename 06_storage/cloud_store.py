@@ -1923,6 +1923,138 @@ class StudioStorage:
         id_col = self._resolve_column_name("custom_skills", ("skill_id", "id"), cols=cols) or "skill_id"
         return self._rest_delete("custom_skills", {id_col: f"eq.{skill_id}"})
 
+    # ------------------------------------------------------------------
+    # Users Account Persistence (`users` table)
+    # ------------------------------------------------------------------
+
+    @staticmethod
+    def _normalize_user_row(row: dict[str, Any]) -> dict[str, Any]:
+        raw_id = row.get("user_id") or row.get("id") or ""
+        return {
+            "id": str(raw_id),
+            "user_id": str(raw_id),
+            "full_name": str(row.get("full_name") or row.get("name") or "").strip(),
+            "email": str(row.get("email") or "").strip().lower(),
+            "password_hash": str(row.get("password_hash") or row.get("pw_hash") or "").strip(),
+            "plan_tier": str(row.get("plan_tier") or row.get("tier") or "free").strip().lower() or "free",
+            "pro_code": str(row.get("pro_code") or "").strip().upper() or None,
+            "pro_expires_at": str(row.get("pro_expires_at") or "").strip() or None,
+            "created_at": str(row.get("created_at") or ""),
+            "updated_at": str(row.get("updated_at") or row.get("created_at") or ""),
+        }
+
+    def get_user_by_email(self, email: str) -> dict[str, Any] | None:
+        """Fetch a user row from Supabase ``users`` by email (case-insensitive)."""
+        clean_email = (email or "").strip().lower()
+        if not self.configured or not clean_email:
+            return None
+        rows = self._rest_select(
+            "users",
+            params={"email": f"ilike.{clean_email}", "limit": "5"},
+        )
+        if not rows:
+            return None
+        for r in rows:
+            if str(r.get("email") or "").strip().lower() == clean_email:
+                return self._normalize_user_row(r)
+        return self._normalize_user_row(rows[0])
+
+    def get_user_by_id(self, user_id: str) -> dict[str, Any] | None:
+        """Fetch a user row from Supabase ``users`` by ``user_id`` or ``id``."""
+        clean_id = (user_id or "").strip()
+        if not self.configured or not clean_id:
+            return None
+        cols = self._introspect_table_columns("users")
+        if cols is None or "user_id" in cols:
+            rows = self._rest_select("users", params={"user_id": f"eq.{clean_id}", "limit": "1"})
+            if rows:
+                return self._normalize_user_row(rows[0])
+        if cols is None or "id" in cols:
+            id_prop = cols.get("id") if cols else None
+            ok, coerced = _coerce_value_for_prop(clean_id, id_prop)
+            if ok and coerced is not None:
+                rows = self._rest_select("users", params={"id": f"eq.{coerced}", "limit": "1"})
+                if rows:
+                    return self._normalize_user_row(rows[0])
+        return None
+
+    def upsert_user(self, user: dict[str, Any]) -> dict[str, Any] | None:
+        """Insert or update a user record in Supabase ``users``."""
+        if not self.configured or not isinstance(user, dict):
+            return None
+        clean_email = str(user.get("email") or "").strip().lower()
+        if not clean_email:
+            return None
+
+        now_iso = _utc_now_iso()
+        uid = str(user.get("user_id") or user.get("id") or "").strip()
+        field_specs: list[tuple[tuple[str, ...], Any]] = [
+            (("user_id", "id"), uid or clean_email),
+            (("full_name", "name"), str(user.get("full_name") or "").strip()),
+            (("email",), clean_email),
+            (("password_hash", "pw_hash"), str(user.get("password_hash") or "").strip()),
+            (("plan_tier", "tier"), str(user.get("plan_tier") or "free").strip().lower()),
+            (("pro_code",), str(user.get("pro_code") or "").strip().upper() or None),
+            (("pro_expires_at",), user.get("pro_expires_at") or None),
+            (("updated_at",), user.get("updated_at") or now_iso),
+        ]
+
+        existing_rows = self._rest_select(
+            "users",
+            params={"email": f"ilike.{clean_email}", "limit": "1"},
+        )
+        if existing_rows:
+            raw_row = existing_rows[0]
+            if raw_row.get("id") is not None:
+                match_params = {"id": f"eq.{raw_row['id']}"}
+            else:
+                match_params = {"email": f"eq.{raw_row.get('email') or clean_email}"}
+            updated = self._rest_update("users", match_params, field_specs, skip_none=False)
+            if updated:
+                return self._normalize_user_row(updated[0])
+            return None
+
+        field_specs.append((("created_at",), user.get("created_at") or now_iso))
+        inserted = self._rest_insert("users", field_specs, skip_none=True)
+        if inserted is not None:
+            return self._normalize_user_row(inserted)
+        return None
+
+    def update_user_pro_plan(
+        self,
+        email: str,
+        *,
+        plan_tier: str,
+        pro_code: str | None = None,
+        pro_expires_at: str | None = None,
+    ) -> dict[str, Any] | None:
+        """Update ``plan_tier``, ``pro_code``, and ``pro_expires_at`` on a matching user row."""
+        clean_email = (email or "").strip().lower()
+        if not self.configured or not clean_email:
+            return None
+        existing_rows = self._rest_select(
+            "users",
+            params={"email": f"ilike.{clean_email}", "limit": "1"},
+        )
+        if not existing_rows:
+            return None
+        raw_row = existing_rows[0]
+        if raw_row.get("id") is not None:
+            match_params = {"id": f"eq.{raw_row['id']}"}
+        else:
+            match_params = {"email": f"eq.{raw_row.get('email') or clean_email}"}
+
+        field_specs: list[tuple[tuple[str, ...], Any]] = [
+            (("plan_tier", "tier"), (plan_tier or "free").strip().lower()),
+            (("pro_code",), (pro_code or "").strip().upper() or None),
+            (("pro_expires_at",), pro_expires_at or None),
+            (("updated_at",), _utc_now_iso()),
+        ]
+        updated = self._rest_update("users", match_params, field_specs, skip_none=False)
+        if updated:
+            return self._normalize_user_row(updated[0])
+        return None
+
 
 __all__ = [
     "DEFAULT_BUCKET",
