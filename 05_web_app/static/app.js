@@ -15,6 +15,7 @@
   const PROVIDER_STORAGE_KEY = "rf_studio_ai_provider";
   const MODEL_STORAGE_KEY = "rf_studio_ai_model";
   const ACTIVE_PROJECT_STORAGE_KEY = "rf_studio_active_project";
+  const RECENT_SLUGS_STORAGE_KEY = "rf_studio_recent_slugs";
 
   const PROVIDER_MODELS = {
     gemini: ["gemini-3.5-flash-lite", "gemini-3.5-flash", "gemini-3.5-pro"],
@@ -194,6 +195,8 @@
     collapsedPlugins: new Set(),
     webhookValidation: null,
     topics: [],
+    presets: [],
+    localRecentSlugs: [],
     activeSlug: null,
     activeDetail: null,
     chatHistory: [],
@@ -4607,28 +4610,87 @@
     });
   }
 
-  function renderRecentList() {
-    el.recentCount.textContent = String(state.topics.length);
-    el.recentList.innerHTML = "";
+  function loadLocalRecentSlugs() {
+    try {
+      const raw = window.localStorage.getItem(RECENT_SLUGS_STORAGE_KEY);
+      const parsed = raw ? JSON.parse(raw) : [];
+      state.localRecentSlugs = Array.isArray(parsed)
+        ? parsed.map((s) => String(s || "").trim()).filter(Boolean).slice(0, 20)
+        : [];
+    } catch (_err) {
+      state.localRecentSlugs = [];
+    }
+  }
 
-    if (state.topics.length === 0) {
+  function rememberLocalSlug(slug) {
+    const clean = String(slug || "").trim();
+    if (!clean) return;
+    state.localRecentSlugs = [clean, ...state.localRecentSlugs.filter((s) => s !== clean)].slice(0, 20);
+    try {
+      window.localStorage.setItem(RECENT_SLUGS_STORAGE_KEY, JSON.stringify(state.localRecentSlugs));
+    } catch (_err) {
+      // Ignore
+    }
+  }
+
+  function renderRecentList() {
+    el.recentList.innerHTML = "";
+    const localSet = new Set(state.localRecentSlugs || []);
+    const topicBySlug = new Map(state.topics.map((t) => [t.slug, t]));
+
+    // Browser-session-isolated recent items first; fallback to clearly labeled Showcase Presets on fresh browsers
+    const orderedPersonal = [];
+    state.localRecentSlugs.forEach((slug) => {
+      if (topicBySlug.has(slug)) orderedPersonal.push(topicBySlug.get(slug));
+    });
+
+    const visibleItems = orderedPersonal.slice();
+    const presetSlugs = new Set();
+    if (visibleItems.length === 0) {
+      const presets = Array.isArray(state.presets) && state.presets.length
+        ? state.presets
+        : SUGGESTION_CARDS.map((c) => ({ label: c.title, query: c.query, slug: "" }));
+      presets.forEach((p) => {
+        const matched = p.slug && topicBySlug.has(p.slug) ? topicBySlug.get(p.slug) : null;
+        if (matched) {
+          presetSlugs.add(matched.slug);
+          visibleItems.push(matched);
+        } else {
+          visibleItems.push({
+            slug: p.slug || "",
+            topic_title: p.label || p.query,
+            _presetQuery: p.query,
+            _isPreset: true,
+          });
+        }
+      });
+    }
+
+    el.recentCount.textContent = String(orderedPersonal.length);
+    if (visibleItems.length === 0) {
       el.recentList.innerHTML = '<div class="recent-empty sidebar-label">No concepts saved yet</div>';
       return;
     }
 
-    state.topics.forEach((topic) => {
+    visibleItems.forEach((topic) => {
       const btn = document.createElement("button");
       btn.type = "button";
       btn.className = "recent-item";
-      if (topic.slug === state.activeSlug && state.activeWorkspace === "chat") {
+      if (topic.slug && topic.slug === state.activeSlug && state.activeWorkspace === "chat") {
         btn.classList.add("active");
       }
+      const isPresetItem = Boolean(topic._isPreset || presetSlugs.has(topic.slug)) && !localSet.has(topic.slug);
       btn.title = topic.topic_title;
-      btn.innerHTML = `${chatItemSvg()}<span class="recent-item-title">${escapeHtml(topic.topic_title)}</span>`;
+      const badgeHtml = isPresetItem ? '<span class="ws-badge" style="font-size:0.62rem;padding:1px 5px;margin-left:auto;">Preset</span>' : "";
+      btn.innerHTML = `${chatItemSvg()}<span class="recent-item-title">${escapeHtml(topic.topic_title)}</span>${badgeHtml}`;
       btn.addEventListener("click", () => {
         closeMobileSidebar();
         switchWorkspace("chat");
-        loadSavedTopic(topic.slug);
+        if (topic._presetQuery) {
+          submitMessage(topic._presetQuery, topic.topic_title, true);
+        } else {
+          loadSavedTopic(topic.slug);
+        }
       });
       el.recentList.appendChild(btn);
     });
@@ -5077,6 +5139,7 @@
     cancelAllAnimationLoops();
     state.activeDetail = detail;
     state.activeSlug = detail.slug;
+    rememberLocalSlug(detail.slug);
     state.chatHistory = Array.isArray(detail.chat_history) ? detail.chat_history : [];
     state.flippedCards = new Set();
     state.cueFilter = "all";
@@ -5212,6 +5275,7 @@
     if (!resp.ok) throw new Error(`Failed to fetch topics (${resp.status})`);
     const data = await resp.json();
     state.topics = Array.isArray(data.topics) ? data.topics : [];
+    state.presets = Array.isArray(data.presets) ? data.presets : [];
     if (data.gemini_status) applyStatusPayload(data.gemini_status);
     renderRecentList();
     return data;
@@ -5221,7 +5285,7 @@
     if (state.generating) return;
     showError("");
     try {
-      const resp = await apiFetch(`/api/topic/${encodeURIComponent(slug)}`);
+      const resp = await apiFetch(`/api/topics/${encodeURIComponent(slug)}`);
       if (!resp.ok) throw new Error(`Unable to load concept (${resp.status})`);
       const detail = await resp.json();
       renderActiveConcept(detail);
@@ -6214,6 +6278,7 @@
     loadProCode();
     loadModelSelection();
     loadActiveProjectId();
+    loadLocalRecentSlugs();
     try {
       if (window.localStorage.getItem(SIDEBAR_STORAGE_KEY) === "1" && !isNarrowScreen()) {
         setSidebarCollapsed(true);

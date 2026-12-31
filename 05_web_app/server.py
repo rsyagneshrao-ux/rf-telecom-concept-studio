@@ -612,11 +612,17 @@ def _restore_bundle_from_cloud_if_missing(slug: str) -> Path | None:
         return candidate
 
     storage = _get_storage()
-    if storage is None or not getattr(storage, "configured", False):
-        return None
+    remote_row: dict[str, Any] | None = None
+    if storage is not None and getattr(storage, "configured", False):
+        remote_row = storage.get_study_concept(slug) if hasattr(storage, "get_study_concept") else None
 
-    remote_row = storage.get_study_concept(slug) if hasattr(storage, "get_study_concept") else None
-    concept = remote_row.get("concept") if isinstance(remote_row, dict) else None
+    concept: Any = remote_row.get("concept") if isinstance(remote_row, dict) else None
+    if isinstance(concept, str) and concept.strip():
+        try:
+            concept = json.loads(concept)
+        except Exception:
+            concept = None
+
     artifact_urls: dict[str, str] = {}
     chat_history: list[dict[str, Any]] | None = None
     markdown_text = ""
@@ -628,13 +634,28 @@ def _restore_bundle_from_cloud_if_missing(slug: str) -> Path | None:
             chat_history = remote_row["chat_history"]
         markdown_text = str(remote_row.get("markdown_text") or "")
 
-    if not isinstance(concept, dict) or not concept:
+    if (not isinstance(concept, dict) or not concept) and storage is not None and getattr(storage, "configured", False):
         loaded = storage.load_json(slug, "concept.json")
         if isinstance(loaded, dict) and loaded:
             concept = loaded
 
     if not isinstance(concept, dict) or not concept:
-        return None
+        # Reconstruct from Supabase study_concepts metadata (e.g. minimal schema row) or built-in preset
+        seed_title = ""
+        if isinstance(remote_row, dict):
+            seed_title = str(remote_row.get("topic_title") or slug.replace("_", " ")).strip()
+        else:
+            for preset in RF_PRESETS:
+                if schema_utils.slugify_topic(preset["query"]) == slug:
+                    seed_title = preset["query"]
+                    break
+        if not seed_title:
+            return None
+        try:
+            concept = explainer.generate_concept(seed_title)
+            concept["topic_slug"] = slug
+        except Exception:
+            return None
 
     candidate.mkdir(parents=True, exist_ok=True)
     if not (candidate / "concept.json").is_file():
@@ -644,7 +665,7 @@ def _restore_bundle_from_cloud_if_missing(slug: str) -> Path | None:
         )
 
     if not (candidate / "chat_history.json").is_file():
-        if chat_history is None:
+        if chat_history is None and storage is not None and getattr(storage, "configured", False):
             loaded_hist = storage.load_json(slug, "chat_history.json")
             if isinstance(loaded_hist, list):
                 chat_history = loaded_hist
@@ -655,9 +676,9 @@ def _restore_bundle_from_cloud_if_missing(slug: str) -> Path | None:
         (candidate / "explanation.md").write_text(markdown_text, encoding="utf-8")
 
     motion_path = candidate / "motion_interactive.html"
-    if not motion_path.is_file():
+    if not motion_path.is_file() or motion_path.stat().st_size == 0:
         motion_bytes: bytes | None = None
-        if hasattr(storage, "download_artifact_bytes"):
+        if storage is not None and getattr(storage, "configured", False) and hasattr(storage, "download_artifact_bytes"):
             motion_bytes = storage.download_artifact_bytes(
                 slug,
                 "motion_interactive.html",
@@ -1940,6 +1961,7 @@ def list_topics(request: Request) -> dict[str, Any]:
 
 
 @app.get("/api/topic/{slug}")
+@app.get("/api/topics/{slug}")
 def get_topic_detail(slug: str, request: Request) -> dict[str, Any]:
     byok = _extract_byok_keys(request)
     return _build_topic_detail(slug, byok_keys=byok)
@@ -2485,8 +2507,9 @@ async def export_artifact_on_demand(slug: str, fmt: str, request: Request) -> An
 def serve_motion_html(slug: str) -> FileResponse:
     bundle_dir = _resolve_bundle_dir(slug)
     motion_path = bundle_dir / "motion_interactive.html"
-    if not motion_path.is_file():
-        raise HTTPException(status_code=404, detail=f"motion_interactive.html not found for {slug!r}")
+    if not motion_path.is_file() or motion_path.stat().st_size == 0:
+        concept, _ = _load_concept(bundle_dir)
+        motion_path.write_text(html_generator.generate_interactive_html(concept), encoding="utf-8")
     return FileResponse(motion_path, media_type="text/html; charset=utf-8")
 
 

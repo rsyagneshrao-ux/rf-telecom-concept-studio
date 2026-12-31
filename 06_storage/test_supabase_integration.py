@@ -557,13 +557,36 @@ def run_tests() -> int:
         assert remote_topic["available_downloads"]["docx"]["public_url"] == public_urls["docx"], remote_topic
         assert remote_topic["available_downloads"]["gif"]["public_url"] == public_urls["gif"], remote_topic
 
-        # Verify GET /api/topic/{slug} and GET /api/download/{slug}/{pdf,docx,gif} recover seamlessly!
+        # Verify GET /api/topic/{slug}, GET /api/topics/{slug}, GET /api/motion/{slug}, and GET /api/download/{slug}/{pdf,docx,gif} recover seamlessly!
         r_detail = client.get(f"/api/topic/{TEST_SLUG}")
         assert r_detail.status_code == 200 and r_detail.json()["slug"] == TEST_SLUG, r_detail.text
+        r_detail_plural = client.get(f"/api/topics/{TEST_SLUG}")
+        assert r_detail_plural.status_code == 200 and r_detail_plural.json()["slug"] == TEST_SLUG, r_detail_plural.text
+        r_motion = client.get(f"/api/motion/{TEST_SLUG}")
+        assert r_motion.status_code == 200 and "<canvas" in r_motion.text.lower() and "requestAnimationFrame" in r_motion.text, r_motion.status_code
         for fmt, magic in (("pdf", b"%PDF"), ("docx", b"PK"), ("gif", b"GIF8")):
             r_dl = client.get(f"/api/download/{TEST_SLUG}/{fmt}")
             assert r_dl.status_code == 200 and r_dl.content.startswith(magic), f"{fmt}: {r_dl.status_code}"
-        passed.append("Simulated Render restart -> /api/topics, /api/topic/{slug}, /api/download/{pdf,docx,gif} recovered")
+        passed.append("Simulated Render restart -> /api/topics, /api/topics/{slug}, /api/motion/{slug}, /api/download/{pdf,docx,gif} recovered")
+
+        # SIMULATE FULL DISK WIPE + MINIMAL SUPABASE STUDY_CONCEPTS ROW (no motion HTML or concept_json in storage!)
+        shutil.rmtree(test_bundle_dir, ignore_errors=True)
+        state.buckets["rf-artifacts"] = {
+            k: v for k, v in state.buckets["rf-artifacts"].items() if not k.startswith(f"{TEST_SLUG}/")
+        }
+        sc_row.pop("concept_json", None)
+        sc_row.pop("concept", None)
+        sc_row["artifact_urls"] = {}
+
+        r_wipe_topic = client.get(f"/api/topics/{TEST_SLUG}")
+        assert r_wipe_topic.status_code == 200 and r_wipe_topic.json()["slug"] == TEST_SLUG, r_wipe_topic.text
+        # Delete generated motion_interactive.html explicitly to verify /api/motion/{slug} regenerates on the fly!
+        (test_bundle_dir / "motion_interactive.html").unlink(missing_ok=True)
+        r_wipe_motion = client.get(f"/api/motion/{TEST_SLUG}")
+        assert r_wipe_motion.status_code == 200 and "<canvas" in r_wipe_motion.text.lower() and "requestAnimationFrame" in r_wipe_motion.text
+        # Unknown slug still returns 404
+        assert client.get("/api/topics/totally_nonexistent_slug_xyz").status_code == 404
+        passed.append("Full Render disk wipe + minimal study_concepts row -> /api/topics/{slug} & /api/motion/{slug} both 200 OK (unknown -> 404)")
 
         # =====================================================================
         # PART B: PGRST204 Unknown-Column Resilience (OpenAPI root disabled!)
