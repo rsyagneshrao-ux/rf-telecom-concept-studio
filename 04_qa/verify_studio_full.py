@@ -837,13 +837,25 @@ def run_suite(host: str, port: int) -> int:
                     f"Free tier should block /api/skills/run with 402 + upgrade_required: got {st_sk} {sk_data}"
                 )
 
+                # Touchstone .s1p/.s2p/.s4p uploads & analysis MUST be 100% Free!
                 st_rf, _, rf_data = runner.request_json(
                     "POST",
                     "/api/rf/analyze",
-                    json_body={"filename": "gated.s1p", "content": mini_s1p},
+                    json_body={"filename": "free_upload.s1p", "content": mini_s1p},
                 )
-                assert st_rf == 402 and rf_data.get("upgrade_required") is True, (
-                    f"Free tier should block /api/rf/analyze with 402 + upgrade_required: got {st_rf} {rf_data}"
+                assert st_rf == 200 and rf_data.get("analysis_id"), (
+                    f"Free tier must allow Touchstone /api/rf/analyze (100% free uploads): got {st_rf} {rf_data}"
+                )
+                runner.created_analysis_ids.add(rf_data["analysis_id"])
+
+                # 32 Pro Super Models must be gated with 402 + upgrade_required on Free tier
+                st_sm, _, sm_data = runner.request_json(
+                    "POST",
+                    "/api/super-models/sm_bayesian_gp_ei/run",
+                    json_body={"query": "3.5 GHz RO4350B patch"},
+                )
+                assert st_sm == 402 and sm_data.get("upgrade_required") is True, (
+                    f"Free tier should block /api/super-models/.../run with 402 + upgrade_required: got {st_sm} {sm_data}"
                 )
 
                 st_ex, _, ex_data = runner.request_json("POST", f"/api/export/{motion_slug}/pdf")

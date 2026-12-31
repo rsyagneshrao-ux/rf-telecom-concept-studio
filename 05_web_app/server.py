@@ -39,9 +39,9 @@ from typing import Any
 from fastapi import FastAPI, HTTPException, Query, Request
 from fastapi.responses import FileResponse, JSONResponse, Response
 from fastapi.staticfiles import StaticFiles
-from pydantic import BaseModel, Field
+from pydantic import BaseModel, Field, ValidationError
 
-from . import billing_store, plans, workspace_store
+from . import billing_store, file_ingestor, plans, workspace_store
 from .rate_limiter import rate_limiter
 
 WEB_APP_DIR = Path(__file__).resolve().parent
@@ -248,6 +248,13 @@ class SkillRunRequest(BaseModel):
     query: str = Field(..., min_length=2, max_length=2000)
     skill_id: str | None = None
     params: dict[str, Any] | None = None
+    project_id: str | None = None
+    provider: str | None = None
+    model: str | None = None
+
+
+class SuperModelRunRequest(BaseModel):
+    query: str = Field(default="", max_length=3000)
     project_id: str | None = None
     provider: str | None = None
     model: str | None = None
@@ -490,6 +497,7 @@ def _route_ai_chat(
     extra_context: str = "",
     preferred_provider: str | None = None,
     preferred_model: str | None = None,
+    attachments: list[dict[str, Any]] | None = None,
 ) -> dict[str, Any]:
     pref_provider = _normalize_pref(preferred_provider)
     pref_model = _normalize_pref(preferred_model)
@@ -505,6 +513,7 @@ def _route_ai_chat(
             extra_context=extra_context,
             preferred_provider=pref_provider,
             preferred_model=pref_model,
+            attachments=attachments,
         )
         res.setdefault("citations", [])
         res.setdefault("error", None)
@@ -1240,6 +1249,7 @@ def _make_turn(
     ai_error: str | None = None,
     ai_error_code: str | None = None,
     intent: Any = None,
+    attachments: list[dict[str, Any]] | None = None,
 ) -> dict[str, Any]:
     return {
         "id": uuid.uuid4().hex[:12],
@@ -1255,6 +1265,7 @@ def _make_turn(
         "ai_error": ai_error,
         "ai_error_code": ai_error_code,
         "intent": intent,
+        "attachments": attachments or [],
         "timestamp": _utc_now_iso(),
     }
 
@@ -1762,8 +1773,12 @@ async def _handle_new_concept(
     preferred_provider: str | None = None,
     preferred_model: str | None = None,
     project_id: str | None = None,
+    extra_context_append: str = "",
+    media_parts: list[dict[str, Any]] | None = None,
+    ui_attachments: list[dict[str, Any]] | None = None,
+    topic_seed: str | None = None,
 ) -> dict[str, Any]:
-    """Shared fast-chat-first pipeline for POST /api/generate and new POST /api/chat threads."""
+    """Shared fast-chat-first pipeline for POST /api/generate, /api/chat, and /api/chat/upload."""
     requested_exports = _detect_exports(message)
     if requested_exports and not plans.has_feature(tier_id, "exports"):
         return JSONResponse(
@@ -1775,10 +1790,11 @@ async def _handle_new_concept(
             ),
         )  # type: ignore[return-value]
 
+    seed_text = (topic_seed or message).strip() or message
     try:
         slug, bundle_dir, concept, cached = await asyncio.to_thread(
             _ensure_fast_bundle,
-            message,
+            seed_text,
             force,
         )
     except Exception as exc:
@@ -1790,18 +1806,32 @@ async def _handle_new_concept(
         generated_downloads.append(exported)
 
     clean_project_id = (project_id or "").strip() or None
-    extra_context = ""
+    context_parts: list[str] = []
     if clean_project_id:
         try:
-            extra_context = workspace_store.build_project_context_prompt(clean_project_id)
+            proj_ctx = workspace_store.build_project_context_prompt(clean_project_id)
+            if proj_ctx:
+                context_parts.append(proj_ctx)
         except Exception:
-            extra_context = ""
+            pass
+    if extra_context_append and extra_context_append.strip():
+        context_parts.append(extra_context_append.strip())
+    extra_context = "\n\n".join(context_parts)
 
     prompt_analysis = _analyze_prompt_intent(message)
     history = _load_chat_history(bundle_dir)
     ai_res: dict[str, Any] | None = None
+    has_attachments = bool(ui_attachments) or bool(media_parts)
 
-    if not cached or not history or requested_exports or mode == "deep_research" or bool(byok_keys) or bool(preferred_provider):
+    if (
+        not cached
+        or not history
+        or requested_exports
+        or mode == "deep_research"
+        or bool(byok_keys)
+        or bool(preferred_provider)
+        or has_attachments
+    ):
         ai_res = await asyncio.to_thread(
             _route_ai_chat,
             message,
@@ -1813,9 +1843,16 @@ async def _handle_new_concept(
             extra_context=extra_context,
             preferred_provider=preferred_provider,
             preferred_model=preferred_model,
+            attachments=media_parts,
         )
         intent_val = ai_res.get("intent") or (prompt_analysis.get("intent") if prompt_analysis else None)
-        user_turn = _make_turn("user", message, is_initial_concept=True, intent=intent_val)
+        user_turn = _make_turn(
+            "user",
+            message,
+            is_initial_concept=True,
+            intent=intent_val,
+            attachments=ui_attachments,
+        )
         assistant_turn = _make_turn(
             "assistant",
             ai_res.get("answer_markdown", ""),
@@ -1868,6 +1905,7 @@ async def _handle_new_concept(
         "topic": detail,
         "assistant_turn": assistant_turn,
         "generated_downloads": generated_downloads,
+        "attachments": ui_attachments or [],
         "gemini_status": _get_provider_status(
             byok_keys,
             preferred_provider=preferred_provider,
@@ -1925,19 +1963,64 @@ async def generate_topic(req: GenerateRequest, request: Request) -> Any:
     return res
 
 
-@app.post("/api/chat")
-async def chat_endpoint(req: ChatRequest, request: Request) -> Any:
-    if "\x00" in req.message:
+async def _parse_chat_multipart_request(request: Request) -> tuple[dict[str, str], dict[str, Any]]:
+    """Parse multipart/form-data chat upload and run universal file ingestion."""
+    raw_body = await request.body()
+    if not raw_body:
+        raise HTTPException(status_code=400, detail="Empty upload body.")
+    if len(raw_body) > file_ingestor.MAX_TOTAL_UPLOAD_BYTES:
+        raise HTTPException(
+            status_code=413,
+            detail="Total upload exceeds the maximum request size limit.",
+        )
+
+    fields, raw_files = file_ingestor.parse_chat_multipart(
+        request.headers.get("content-type") or "",
+        raw_body,
+    )
+    try:
+        ingested = await asyncio.to_thread(file_ingestor.ingest_uploaded_files, raw_files)
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
+    return fields, ingested
+
+
+async def _process_chat_turn(
+    request: Request,
+    *,
+    message: str,
+    slug: str | None = None,
+    mode: str = "fast",
+    provider: str | None = None,
+    model: str | None = None,
+    project_id: str | None = None,
+    ingested: dict[str, Any] | None = None,
+) -> Any:
+    if "\x00" in message:
         raise HTTPException(status_code=400, detail="Message must not contain null bytes.")
-    msg = req.message.strip()
+
+    ui_attachments: list[dict[str, Any]] = list((ingested or {}).get("attachments") or [])
+    media_parts: list[dict[str, Any]] = list((ingested or {}).get("media_parts") or [])
+    ingested_ctx: str = str((ingested or {}).get("context_markdown") or "")
+    touchstone_analyses: list[dict[str, Any]] = list((ingested or {}).get("touchstone_analyses") or [])
+
+    msg = message.strip()
+    is_auto_message = False
     if not msg:
-        raise HTTPException(status_code=400, detail="Message cannot be empty.")
+        if ui_attachments:
+            msg = "Analyze the attached file(s) step-by-step and point out any RF, circuit, or code insights and fixes."
+            is_auto_message = True
+        else:
+            raise HTTPException(status_code=400, detail="Message cannot be empty.")
+
+    if len(msg) > 4000:
+        raise HTTPException(status_code=400, detail="Message exceeds the 4000 character limit.")
 
     tier = _active_tier(request)
     byok = _extract_byok_keys(request)
-    mode = _normalize_mode(req.mode)
+    norm_mode = _normalize_mode(mode)
 
-    if mode == "pro_skills" and not plans.has_feature(tier, "pro_skills"):
+    if norm_mode == "pro_skills" and not plans.has_feature(tier, "pro_skills"):
         return _upgrade_response(tier, "pro_skills")
 
     quota = rate_limiter.check_and_consume(_client_key(request), tier, has_byok=bool(byok))
@@ -1954,26 +2037,60 @@ async def chat_endpoint(req: ChatRequest, request: Request) -> Any:
             },
         )
 
-    slug_clean = (req.slug or "").strip()
+    clean_project_id = (project_id or "").strip() or None
+    for ts_analysis in touchstone_analyses:
+        _save_rf_analysis(ts_analysis)
+        if clean_project_id:
+            try:
+                workspace_store.link_project_item(
+                    clean_project_id,
+                    "scan",
+                    {
+                        "analysis_id": ts_analysis["analysis_id"],
+                        "filename": ts_analysis["filename"],
+                        "n_ports": ts_analysis["n_ports"],
+                        "f0_ghz": (ts_analysis.get("kpis") or {}).get("f0_ghz"),
+                        "min_s11_db": (ts_analysis.get("kpis") or {}).get("min_s11_db"),
+                    },
+                )
+            except Exception:
+                pass
+
+    primary_touchstone = touchstone_analyses[0] if touchstone_analyses else None
+
+    slug_clean = (slug or "").strip()
     if not slug_clean:
-        if len(msg) < 2:
+        if len(msg) < 2 and not ui_attachments:
             raise HTTPException(status_code=400, detail="Please enter at least 2 characters.")
+        topic_seed = msg
+        if is_auto_message and primary_touchstone is not None:
+            topic_seed = f"Smith chart stub matching {primary_touchstone.get('filename', '')}".strip()
+        elif is_auto_message and ui_attachments:
+            topic_seed = f"RF analysis {ui_attachments[0].get('filename', 'uploaded file')}"
+
         res = await _handle_new_concept(
             msg,
-            mode=mode,
+            mode=norm_mode,
             force=False,
             tier_id=tier,
             byok_keys=byok,
-            preferred_provider=req.provider,
-            preferred_model=req.model,
-            project_id=req.project_id,
+            preferred_provider=provider,
+            preferred_model=model,
+            project_id=clean_project_id,
+            extra_context_append=ingested_ctx,
+            media_parts=media_parts,
+            ui_attachments=ui_attachments,
+            topic_seed=topic_seed,
         )
         if isinstance(res, dict):
             res["quota"] = quota
+            res["attachments"] = ui_attachments
+            res["touchstone_analysis"] = primary_touchstone
+            res["touchstone_analyses"] = touchstone_analyses
         return res
 
-    slug = slug_clean
-    bundle_dir = _resolve_bundle_dir(slug)
+    active_slug = slug_clean
+    bundle_dir = _resolve_bundle_dir(active_slug)
     concept, _ = _load_concept(bundle_dir)
     history = _load_chat_history(bundle_dir)
 
@@ -1988,28 +2105,37 @@ async def chat_endpoint(req: ChatRequest, request: Request) -> Any:
 
     generated_downloads: list[dict[str, Any]] = []
     for fmt in requested_exports:
-        exported = await asyncio.to_thread(_build_single_artifact_locked, slug, fmt, tier)
+        exported = await asyncio.to_thread(_build_single_artifact_locked, active_slug, fmt, tier)
         generated_downloads.append(exported)
 
-    clean_project_id = (req.project_id or "").strip() or None
-    extra_context = ""
+    context_parts: list[str] = []
     if clean_project_id:
         try:
-            extra_context = workspace_store.build_project_context_prompt(clean_project_id)
+            proj_ctx = workspace_store.build_project_context_prompt(clean_project_id)
+            if proj_ctx:
+                context_parts.append(proj_ctx)
         except Exception:
-            extra_context = ""
+            pass
+    if ingested_ctx.strip():
+        context_parts.append(ingested_ctx.strip())
+    extra_context = "\n\n".join(context_parts)
 
-    user_turn = _make_turn("user", msg, is_initial_concept=False)
+    user_turn = _make_turn(
+        "user",
+        msg,
+        is_initial_concept=False,
+        attachments=ui_attachments,
+    )
     ai_res: dict[str, Any] | None = None
 
-    if requested_exports and _is_export_only(msg, requested_exports):
+    if requested_exports and _is_export_only(msg, requested_exports) and not ui_attachments:
         labels = ", ".join(item["label"] for item in generated_downloads)
         intent_val = prompt_analysis.get("intent") if prompt_analysis else "artifact_export"
         assistant_turn = _make_turn(
             "assistant",
             f"Your requested export (**{labels}**) for **{concept['topic_title']}** is ready. Click below to download.",
             thinking_summary=(
-                f"Detected explicit export request ({labels}) for active bundle `{slug}`. "
+                f"Detected explicit export request ({labels}) for active bundle `{active_slug}`. "
                 "Built only the requested artifact format(s) on demand without running unnecessary exports."
             ),
             ai_mode="export_action",
@@ -2023,14 +2149,15 @@ async def chat_endpoint(req: ChatRequest, request: Request) -> Any:
         ai_res = await asyncio.to_thread(
             _route_ai_chat,
             msg,
-            mode=mode,
+            mode=norm_mode,
             concept=concept,
             history=history,
             is_followup=True,
             byok_keys=byok,
             extra_context=extra_context,
-            preferred_provider=req.provider,
-            preferred_model=req.model,
+            preferred_provider=provider,
+            preferred_model=model,
+            attachments=media_parts,
         )
         intent_val = ai_res.get("intent") or (prompt_analysis.get("intent") if prompt_analysis else None)
         assistant_turn = _make_turn(
@@ -2050,14 +2177,14 @@ async def chat_endpoint(req: ChatRequest, request: Request) -> Any:
 
     history.extend([user_turn, assistant_turn])
     _save_chat_history(bundle_dir, history)
-    await asyncio.to_thread(_persist_concept_to_cloud, slug, bundle_dir, concept)
+    await asyncio.to_thread(_persist_concept_to_cloud, active_slug, bundle_dir, concept)
 
     if clean_project_id:
         try:
             workspace_store.link_project_item(
                 clean_project_id,
                 "thread",
-                {"slug": slug, "title": concept.get("topic_title", slug)},
+                {"slug": active_slug, "title": concept.get("topic_title", active_slug)},
             )
         except Exception:
             pass
@@ -2066,16 +2193,19 @@ async def chat_endpoint(req: ChatRequest, request: Request) -> Any:
     ai_error_code = ai_res.get("error_code") if ai_res is not None else None
     intent_out = assistant_turn.get("intent") or (prompt_analysis.get("intent") if prompt_analysis else None)
     return {
-        "slug": slug,
+        "slug": active_slug,
         "user_turn": user_turn,
         "assistant_turn": assistant_turn,
         "generated_downloads": generated_downloads,
-        "downloads": _collect_downloads(slug, bundle_dir),
+        "downloads": _collect_downloads(active_slug, bundle_dir),
         "chat_history": history,
+        "attachments": ui_attachments,
+        "touchstone_analysis": primary_touchstone,
+        "touchstone_analyses": touchstone_analyses,
         "gemini_status": _get_provider_status(
             byok,
-            preferred_provider=req.provider,
-            preferred_model=req.model,
+            preferred_provider=provider,
+            preferred_model=model,
         ),
         "active_tier": tier,
         "quota": quota,
@@ -2084,6 +2214,65 @@ async def chat_endpoint(req: ChatRequest, request: Request) -> Any:
         "intent": intent_out,
         "prompt_analysis": prompt_analysis,
     }
+
+
+@app.post("/api/chat")
+async def chat_endpoint(request: Request) -> Any:
+    content_type = (request.headers.get("content-type") or "").lower()
+    if "multipart/form-data" in content_type:
+        fields, ingested = await _parse_chat_multipart_request(request)
+        return await _process_chat_turn(
+            request,
+            message=fields.get("message", ""),
+            slug=fields.get("slug") or None,
+            mode=fields.get("mode") or "fast",
+            provider=fields.get("provider") or None,
+            model=fields.get("model") or None,
+            project_id=fields.get("project_id") or None,
+            ingested=ingested,
+        )
+
+    try:
+        payload = await request.json()
+    except Exception as exc:
+        raise HTTPException(status_code=422, detail=f"Invalid JSON payload: {exc}") from exc
+    try:
+        req = ChatRequest.model_validate(payload)
+    except ValidationError as exc:
+        raise HTTPException(status_code=422, detail=exc.errors()) from exc
+
+    return await _process_chat_turn(
+        request,
+        message=req.message,
+        slug=req.slug,
+        mode=req.mode,
+        provider=req.provider,
+        model=req.model,
+        project_id=req.project_id,
+        ingested=None,
+    )
+
+
+@app.post("/api/chat/upload")
+async def chat_upload_endpoint(request: Request) -> Any:
+    """Universal multimodal chat uploader accepting up to 5 files/images (10 MB each)."""
+    content_type = (request.headers.get("content-type") or "").lower()
+    if "multipart/form-data" not in content_type:
+        raise HTTPException(
+            status_code=400,
+            detail="Expected multipart/form-data request for /api/chat/upload.",
+        )
+    fields, ingested = await _parse_chat_multipart_request(request)
+    return await _process_chat_turn(
+        request,
+        message=fields.get("message", ""),
+        slug=fields.get("slug") or None,
+        mode=fields.get("mode") or "fast",
+        provider=fields.get("provider") or None,
+        model=fields.get("model") or None,
+        project_id=fields.get("project_id") or None,
+        ingested=ingested,
+    )
 
 
 @app.post("/api/export/{slug}/{fmt}")
@@ -2242,17 +2431,14 @@ def list_rf_samples(request: Request) -> dict[str, Any]:
         samples = parser_mod.list_samples()
     return {
         "samples": samples,
-        "unlocked": plans.has_feature(tier, "touchstone_analyzer"),
-        "tier_required": "pro",
+        "unlocked": True,
+        "tier_required": "free",
     }
 
 
 @app.get("/api/rf/sample/{sample_name}")
 def get_rf_sample(sample_name: str, request: Request) -> Any:
-    tier = _active_tier(request)
-    if not plans.has_feature(tier, "touchstone_analyzer"):
-        return _upgrade_response(tier, "touchstone_analyzer")
-
+    del request
     if not sample_name or "/" in sample_name or "\\" in sample_name or ".." in sample_name or "\x00" in sample_name:
         raise HTTPException(status_code=400, detail="Invalid sample name.")
 
@@ -2271,12 +2457,10 @@ def get_rf_sample(sample_name: str, request: Request) -> Any:
     }
 
 
+@app.post("/api/rf/upload")
 @app.post("/api/rf/analyze")
 async def analyze_touchstone_endpoint(request: Request) -> Any:
-    tier = _active_tier(request)
-    if not plans.has_feature(tier, "touchstone_analyzer"):
-        return _upgrade_response(tier, "touchstone_analyzer")
-
+    """Analyze uploaded .s1p/.s2p/.s4p Touchstone files — 100% Free for all users."""
     solver_mod = _require_optional("07_rf_analyzer.lmatch_solver", "Touchstone L-Match Solver")
     content_type = (request.headers.get("content-type") or "").lower()
     raw_body = await request.body()
@@ -2346,8 +2530,12 @@ async def analyze_touchstone_endpoint(request: Request) -> Any:
 @app.post("/api/rf/script/{analysis_id}")
 async def build_rf_postprocessing_script(analysis_id: str, request: Request) -> Any:
     tier = _active_tier(request)
-    if not plans.has_feature(tier, "touchstone_analyzer"):
-        return _upgrade_response(tier, "touchstone_analyzer")
+    if not plans.has_feature(tier, "exports"):
+        return _upgrade_response(
+            tier,
+            "exports",
+            "On-demand Python post-processing script (.py) exports require the Pro Plan (₹299 / 3 months — or ₹49 / 3 months for Verified Students).",
+        )
 
     analysis = _load_rf_analysis(analysis_id)
     ta_mod = _require_optional("07_rf_analyzer.touchstone_analyzer", "Touchstone Analyzer")
@@ -2372,8 +2560,12 @@ async def build_rf_postprocessing_script(analysis_id: str, request: Request) -> 
 @app.get("/api/rf/script/{analysis_id}/download")
 async def download_rf_postprocessing_script(analysis_id: str, request: Request) -> Any:
     tier = _active_tier(request)
-    if not plans.has_feature(tier, "touchstone_analyzer"):
-        return _upgrade_response(tier, "touchstone_analyzer")
+    if not plans.has_feature(tier, "exports"):
+        return _upgrade_response(
+            tier,
+            "exports",
+            "On-demand Python post-processing script (.py) exports require the Pro Plan (₹299 / 3 months — or ₹49 / 3 months for Verified Students).",
+        )
 
     analysis = _load_rf_analysis(analysis_id)
     ta_mod = _require_optional("07_rf_analyzer.touchstone_analyzer", "Touchstone Analyzer")
@@ -2402,8 +2594,12 @@ def _build_rf_pdf_locked(report_mod: Any, analysis: dict[str, Any], pdf_path: Pa
 @app.post("/api/rf/report/{analysis_id}/pdf")
 async def build_rf_pdf_report(analysis_id: str, request: Request) -> Any:
     tier = _active_tier(request)
-    if not plans.has_feature(tier, "touchstone_analyzer"):
-        return _upgrade_response(tier, "touchstone_analyzer")
+    if not plans.has_feature(tier, "exports"):
+        return _upgrade_response(
+            tier,
+            "exports",
+            "On-demand Touchstone PDF report exports require the Pro Plan (₹299 / 3 months — or ₹49 / 3 months for Verified Students).",
+        )
 
     report_mod = _require_optional("07_rf_analyzer.report_pdf", "Touchstone PDF Report Builder")
     analysis = _load_rf_analysis(analysis_id)
@@ -2426,8 +2622,12 @@ async def build_rf_pdf_report(analysis_id: str, request: Request) -> Any:
 @app.get("/api/rf/report/{analysis_id}/download")
 def download_rf_pdf_report(analysis_id: str, request: Request) -> Any:
     tier = _active_tier(request)
-    if not plans.has_feature(tier, "touchstone_analyzer"):
-        return _upgrade_response(tier, "touchstone_analyzer")
+    if not plans.has_feature(tier, "exports"):
+        return _upgrade_response(
+            tier,
+            "exports",
+            "On-demand Touchstone PDF report exports require the Pro Plan (₹299 / 3 months — or ₹49 / 3 months for Verified Students).",
+        )
 
     if not _ID_RE.match(analysis_id):
         raise HTTPException(status_code=404, detail=f"Invalid analysis id: {analysis_id!r}")
@@ -2599,7 +2799,34 @@ async def run_pro_skill(req: SkillRunRequest, request: Request) -> Any:
     except ValueError as exc:
         raise HTTPException(status_code=400, detail=str(exc)) from exc
 
-    if custom_skill is not None:
+    sm_mod = _optional_import("08_skills.super_models_catalog")
+    super_model_obj = (
+        sm_mod.get_super_model(requested_skill_id)
+        if (sm_mod is not None and requested_skill_id)
+        else None
+    )
+
+    if super_model_obj is not None:
+        skill_id = super_model_obj["id"]
+        clean_proj_ctx = ""
+        if req.project_id:
+            try:
+                clean_proj_ctx = workspace_store.build_project_context_prompt(req.project_id.strip())
+            except Exception:
+                clean_proj_ctx = ""
+        try:
+            result = await asyncio.to_thread(
+                sm_mod.run_super_model,
+                skill_id,
+                query_clean,
+                byok_keys=byok or None,
+                preferred_provider=pref_provider,
+                preferred_model=pref_model,
+                project_context=clean_proj_ctx,
+            )
+        except Exception as exc:
+            raise HTTPException(status_code=500, detail=f"Super Model execution failed: {exc}") from exc
+    elif custom_skill is not None:
         skill_id = custom_skill["id"]
         try:
             result = await asyncio.to_thread(
@@ -2706,6 +2933,135 @@ def download_pro_skill_artifact(run_id: str, request: Request) -> Any:
         filename=rec.get("artifact_filename") or fpath.name,
         content_disposition_type="attachment",
     )
+
+
+# ---------------------------------------------------------------------------
+# 32-Model RF, Optimization, Surrogate Modeling & Automation Super-Model Suite
+# ---------------------------------------------------------------------------
+@app.get("/api/super-models")
+def list_super_models_endpoint(
+    request: Request,
+    category: str | None = Query(default=None),
+    search: str | None = Query(default=None),
+) -> dict[str, Any]:
+    """Browse & search all 32 RF Super Models across 6 categories (open to Free + Pro)."""
+    tier = _active_tier(request)
+    sm_mod = _require_optional("08_skills.super_models_catalog", "RF Super Models Catalog")
+    payload = sm_mod.list_super_models(category=category, search=search)
+    return {
+        **payload,
+        "unlocked": plans.has_feature(tier, "super_models"),
+        "active_tier": tier,
+        "tier_required": "pro",
+    }
+
+
+@app.get("/api/super-models/{model_id}")
+def get_super_model_endpoint(model_id: str, request: Request) -> dict[str, Any]:
+    tier = _active_tier(request)
+    sm_mod = _require_optional("08_skills.super_models_catalog", "RF Super Models Catalog")
+    found = sm_mod.get_super_model(model_id)
+    if found is None:
+        raise HTTPException(status_code=404, detail=f"Unknown RF Super Model: {model_id!r}")
+    return {
+        "model": found,
+        "unlocked": plans.has_feature(tier, "super_models"),
+        "active_tier": tier,
+        "tier_required": "pro",
+    }
+
+
+@app.post("/api/super-models/{model_id}/run")
+async def run_super_model_endpoint(model_id: str, req: SuperModelRunRequest, request: Request) -> Any:
+    """Launch one of the 32 Pro RF Super Models (Pro Plan required; Free gets clean HTTP 402)."""
+    tier = _active_tier(request)
+    if not plans.has_feature(tier, "super_models"):
+        return _upgrade_response(
+            tier,
+            "super_models",
+            "All 32+ RF Optimization, Surrogate Modeling, PyAEDT & Automation Super Models require the Pro Plan (₹299 / 3 months — or ₹49 / 3 months for Verified Students, with instant 24h provisional unlock on UPI submission).",
+        )
+
+    if "\x00" in (req.query or ""):
+        raise HTTPException(status_code=400, detail="Query must not contain null bytes.")
+
+    sm_mod = _require_optional("08_skills.super_models_catalog", "RF Super Models Catalog")
+    found = sm_mod.get_super_model(model_id)
+    if found is None:
+        raise HTTPException(status_code=404, detail=f"Unknown RF Super Model: {model_id!r}")
+
+    byok = _extract_byok_keys(request)
+    pref_provider = _normalize_pref(req.provider)
+    pref_model = _normalize_pref(req.model)
+    clean_project_id = (req.project_id or "").strip() or None
+    proj_ctx = ""
+    if clean_project_id:
+        try:
+            proj_ctx = workspace_store.build_project_context_prompt(clean_project_id)
+        except Exception:
+            proj_ctx = ""
+
+    try:
+        result = await asyncio.to_thread(
+            sm_mod.run_super_model,
+            model_id,
+            req.query.strip() or None,
+            byok_keys=byok or None,
+            preferred_provider=pref_provider,
+            preferred_model=pref_model,
+            project_context=proj_ctx,
+        )
+    except KeyError as exc:
+        raise HTTPException(status_code=404, detail=str(exc)) from exc
+    except Exception as exc:
+        raise HTTPException(status_code=500, detail=f"Super Model execution failed: {exc}") from exc
+
+    run_id = uuid.uuid4().hex[:12]
+    run_dir = SKILL_RUNS_DIR / run_id
+    run_dir.mkdir(parents=True, exist_ok=True)
+
+    artifact_filename = result.get("artifact_filename")
+    artifact_content = result.get("artifact_content")
+    artifact_media_type = result.get("artifact_media_type") or "text/x-python; charset=utf-8"
+
+    saved_artifact_path: Path | None = None
+    if artifact_filename and artifact_content:
+        safe_name = Path(str(artifact_filename)).name
+        saved_artifact_path = run_dir / safe_name
+        saved_artifact_path.write_text(str(artifact_content), encoding="utf-8")
+
+    record = {
+        "run_id": run_id,
+        "skill_id": result.get("skill_id", model_id),
+        "artifact_filename": saved_artifact_path.name if saved_artifact_path else None,
+        "artifact_media_type": artifact_media_type,
+        "artifact_path": str(saved_artifact_path) if saved_artifact_path else None,
+    }
+    _SKILL_RUNS[run_id] = record
+    (run_dir / "meta.json").write_text(json.dumps(record, indent=2), encoding="utf-8")
+
+    download_url = f"/api/skills/download/{run_id}" if saved_artifact_path else None
+    if clean_project_id:
+        try:
+            workspace_store.link_project_item(
+                clean_project_id,
+                "script",
+                {
+                    "run_id": run_id,
+                    "skill_id": record["skill_id"],
+                    "title": result.get("title", ""),
+                    "artifact_filename": record["artifact_filename"],
+                    "download_url": download_url,
+                },
+            )
+        except Exception:
+            pass
+
+    return {
+        "run_id": run_id,
+        **result,
+        "download_url": download_url,
+    }
 
 
 # ---------------------------------------------------------------------------

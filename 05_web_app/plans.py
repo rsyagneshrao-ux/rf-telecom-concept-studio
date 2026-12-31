@@ -1,12 +1,13 @@
 """Simplified 2-plan subscription catalog (Free vs. Pro), DEV_MODE switching, and feature gating.
 
 Plans:
-- ``free`` (₹0 / forever): Fast Chat + limited daily Deep Research, 60 fps interactive HTML5
-  Canvas animations (always free), built-in RF presets, and BYOK API keys.
-- ``pro`` (₹299 / 3 months — or ₹49 / 3 months for Verified Students): Unlimited Deep Research
-  with grounded web citations, Touchstone .s1p/.s2p Analyzer & Live Smith Chart L-Match,
-  Ansys HFSS & PyAEDT Automation Skill + .py downloads, Deep RF Research & Substrate Trade-Off
-  Skill, and unlimited on-demand PDF, DOCX, 60 fps Video, and Anki CSV exports.
+- ``free`` (₹0 / forever): Chat (Gemini + ChatGPT), 60 fps interactive HTML5 Canvas animations
+  (always free), upload ANY file, image, PDF, doc, code, or Touchstone ``.s1p/.s2p/.s4p``
+  (with live Smith Chart viewing), built-in RF presets, and BYOK API keys.
+- ``pro`` (₹299 / 3 months — or ₹49 / 3 months for Verified Students): All 32+ RF Optimization,
+  Surrogate Modeling, PyAEDT & Automation Super Models, Unlimited Deep Research with grounded
+  web citations, Unlimited on-demand PDF, DOCX, 60 fps Video, Anki CSV & PyAEDT ``.py`` exports,
+  and Supabase cloud sync.
 """
 
 from __future__ import annotations
@@ -60,10 +61,10 @@ def get_tiers_catalog() -> dict[str, dict[str, Any]]:
             "billing_period": "forever",
             "daily_deep_limit": free_limit,
             "highlights": [
-                f"Fast Chat & up to {free_limit} Deep Research queries/day",
+                f"Chat (Gemini + ChatGPT) & up to {free_limit} Deep Research queries/day",
                 "60 fps interactive HTML5 Canvas animations (always free!)",
-                "Built-in RF & Telecom concept presets",
-                "BYOK (Bring Your Own Gemini / Groq / OpenRouter Key)",
+                "Upload any file, image, PDF, doc, code, or .s1p/.s2p/.s4p (live Smith Chart)",
+                "Built-in RF & Telecom presets + BYOK (Gemini / OpenAI / Groq / OpenRouter)",
             ],
             "features": {
                 "fast_chat": True,
@@ -71,10 +72,12 @@ def get_tiers_catalog() -> dict[str, dict[str, Any]]:
                 "deep_research_unlimited": False,
                 "motion_60fps": True,
                 "byok": True,
-                "touchstone_analyzer": False,
+                "file_uploads": True,
+                "touchstone_analyzer": True,
                 "exports": False,
                 "cloud_storage": False,
                 "pro_skills": False,
+                "super_models": False,
             },
         },
         "pro": {
@@ -86,11 +89,10 @@ def get_tiers_catalog() -> dict[str, dict[str, Any]]:
             "duration_days": PRO_DURATION_DAYS,
             "daily_deep_limit": None,
             "highlights": [
+                "All 32+ RF Optimization, Surrogate Modeling, PyAEDT & Automation Super Models",
                 "Unlimited Deep Research with grounded web citations",
-                "Touchstone .s1p / .s2p Analyzer & Live Smith Chart L-Match",
-                "Ansys HFSS & PyAEDT Automation Skill + downloadable .py scripts",
-                "Deep RF Research & Substrate Trade-Off Skill",
-                "Unlimited on-demand PDF, DOCX, 60 fps Video, and Anki CSV exports",
+                "Unlimited on-demand PDF, DOCX, 60 fps Video, Anki CSV & PyAEDT .py exports",
+                "Supabase cloud sync for Projects, Custom Skills & Study History",
             ],
             "features": {
                 "fast_chat": True,
@@ -98,10 +100,12 @@ def get_tiers_catalog() -> dict[str, dict[str, Any]]:
                 "deep_research_unlimited": True,
                 "motion_60fps": True,
                 "byok": True,
+                "file_uploads": True,
                 "touchstone_analyzer": True,
                 "exports": True,
                 "cloud_storage": True,
                 "pro_skills": True,
+                "super_models": True,
             },
         },
     }

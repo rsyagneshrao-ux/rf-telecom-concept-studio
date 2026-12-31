@@ -134,6 +134,19 @@
     pro: "Pro",
   };
 
+  const MAX_CHAT_FILES = 5;
+  const MAX_CHAT_FILE_BYTES = 10 * 1024 * 1024;
+  const BLOCKED_CHAT_EXTS = new Set([
+    ".exe", ".bat", ".cmd", ".sh", ".dll", ".msi", ".com", ".scr", ".ps1", ".so", ".dylib", ".apk", ".app", ".jar",
+  ]);
+  const IMAGE_CHAT_EXTS = new Set([".png", ".jpg", ".jpeg", ".webp", ".gif", ".bmp"]);
+  const ALLOWED_CHAT_EXTS = new Set([
+    ".png", ".jpg", ".jpeg", ".webp", ".gif", ".bmp",
+    ".pdf", ".docx", ".txt", ".md", ".csv", ".xlsx", ".json",
+    ".py", ".m", ".c", ".cpp", ".h", ".v", ".sv", ".vbs", ".yaml", ".yml",
+    ".s1p", ".s2p", ".s4p",
+  ]);
+
   const state = {
     theme: "dark",
     sidebarCollapsed: false,
@@ -164,6 +177,9 @@
     projectStorageBackend: "local",
     inspectedProjectId: "",
     skillsData: { skills: [], custom_skills: [], toggles: {}, unlocked: true },
+    superModelsData: { total: 32, categories: [], models: [], unlocked: true },
+    superModelCategory: "all",
+    superModelSearch: "",
     plugins: [],
     collapsedPlugins: new Set(),
     webhookValidation: null,
@@ -189,6 +205,8 @@
     rfHoverRaf: null,
     motionPausedByShell: false,
     skillRun: null,
+    pendingFiles: [],
+    pastedImgCounter: 0,
   };
 
   const el = {
@@ -257,6 +275,12 @@
     projectDetailDrawer: document.getElementById("projectDetailDrawer"),
     skillsTierBadge: document.getElementById("skillsTierBadge"),
     addCustomSkillBtn: document.getElementById("addCustomSkillBtn"),
+    superModelsFreeBanner: document.getElementById("superModelsFreeBanner"),
+    superModelsUpgradeBtn: document.getElementById("superModelsUpgradeBtn"),
+    superModelsCount: document.getElementById("superModelsCount"),
+    superModelsSearchInput: document.getElementById("superModelsSearchInput"),
+    superModelsCategoryBar: document.getElementById("superModelsCategoryBar"),
+    superModelsGrid: document.getElementById("superModelsGrid"),
     builtinSkillsCount: document.getElementById("builtinSkillsCount"),
     builtinSkillsGrid: document.getElementById("builtinSkillsGrid"),
     customSkillsCount: document.getElementById("customSkillsCount"),
@@ -271,6 +295,8 @@
     dsDemoPrimaryBtn: document.getElementById("dsDemoPrimaryBtn"),
     dsDemoSecondaryBtn: document.getElementById("dsDemoSecondaryBtn"),
     promptDock: document.getElementById("promptDock"),
+    chatDropOverlay: document.getElementById("chatDropOverlay"),
+    attachmentPreviewTray: document.getElementById("attachmentPreviewTray"),
     progressTray: document.getElementById("progressTray"),
     errorBanner: document.getElementById("errorBanner"),
     errorBannerText: document.getElementById("errorBannerText"),
@@ -1202,10 +1228,10 @@
       price_inr: 0,
       billing_period: "forever",
       highlights: [
-        "Fast Chat & limited daily Deep Research queries",
+        "Chat (Gemini + ChatGPT) & limited daily Deep Research queries",
         "60 fps interactive HTML5 Canvas animations (always free!)",
-        "Built-in RF & Telecom concept presets",
-        "BYOK (Bring Your Own Gemini / OpenAI / Groq / OpenRouter Key)",
+        "Upload any file, image, PDF, doc, code, or .s1p/.s2p/.s4p (live Smith Chart)",
+        "Built-in RF & Telecom presets + BYOK (Gemini / OpenAI / Groq / OpenRouter)",
       ],
     };
     const proTier = catalog.pro || {
@@ -1215,11 +1241,10 @@
       student_price_inr: 49,
       billing_period: "3 months",
       highlights: [
+        "All 32+ RF Optimization, Surrogate Modeling, PyAEDT & Automation Super Models",
         "Unlimited Deep Research with grounded web citations",
-        "Touchstone .s1p / .s2p / .s4p Analyzer, MIMO ECC/DG & Live Smith Chart L-Match",
-        "Ansys HFSS & PyAEDT Automation Skills + downloadable .py scripts",
-        "Deep RF Research & Substrate Trade-Off Skill",
-        "Unlimited on-demand PDF, DOCX, 60 fps Video, and Anki CSV exports",
+        "Unlimited on-demand PDF, DOCX, 60 fps Video, Anki CSV & PyAEDT .py exports",
+        "Supabase cloud sync for Projects, Custom Skills & Study History",
       ],
     };
 
@@ -1341,6 +1366,8 @@
       if (!resp.ok) throw new Error(data.detail || "Failed to switch dev tier");
       state.activeTier = data.active_tier;
       await fetchStatus();
+      fetchSuperModels();
+      fetchSkills();
       if (!el.plansModal.classList.contains("hidden")) renderPlansModal();
       showToast(`Dev tier switched to ${TIER_LABELS[state.activeTier] || state.activeTier}`, "success");
     } catch (err) {
@@ -1469,6 +1496,7 @@
     if (target === "projects") {
       fetchProjects();
     } else if (target === "skills") {
+      fetchSuperModels();
       fetchSkills();
     } else if (target === "plugins") {
       fetchPlugins();
@@ -2971,15 +2999,17 @@
   function renderSkillsWorkspace() {
     const builtins = Array.isArray(state.skillsData.skills) ? state.skillsData.skills : [];
     const customs = Array.isArray(state.skillsData.custom_skills) ? state.skillsData.custom_skills : [];
-    const totalCount = builtins.length + customs.length;
+    const smTotal = Number(state.superModelsData.total || 32);
 
-    if (el.navSkillsCount) el.navSkillsCount.textContent = String(totalCount || 5);
+    if (el.navSkillsCount) el.navSkillsCount.textContent = String(smTotal);
     if (el.builtinSkillsCount) el.builtinSkillsCount.textContent = String(builtins.length);
     if (el.customSkillsCount) el.customSkillsCount.textContent = String(customs.length);
     if (el.skillsTierBadge) {
-      el.skillsTierBadge.textContent = state.skillsData.unlocked ? "Pro Skills Unlocked" : "Pro Plan Required";
-      el.skillsTierBadge.className = `ws-badge ${state.skillsData.unlocked ? "ws-badge-gold" : "ws-badge-muted"}`;
+      const unlocked = Boolean(state.superModelsData.unlocked || state.skillsData.unlocked || state.activeTier === "pro");
+      el.skillsTierBadge.textContent = unlocked ? `${smTotal} Super Models Unlocked` : `${smTotal} Pro Super Models`;
+      el.skillsTierBadge.className = `ws-badge ${unlocked ? "ws-badge-gold" : "ws-badge-muted"}`;
     }
+    renderSuperModelsSection();
 
     if (el.builtinSkillsGrid) {
       el.builtinSkillsGrid.innerHTML = "";
@@ -3068,6 +3098,234 @@
         card.querySelector("[data-del-custom]").addEventListener("click", () => deleteCustomSkillById(sk.id, sk.name));
         el.customSkillsGrid.appendChild(card);
       });
+    }
+  }
+
+  function renderSuperModelsSection() {
+    const allModels = Array.isArray(state.superModelsData.models) ? state.superModelsData.models : [];
+    const unlocked = Boolean(state.superModelsData.unlocked || state.activeTier === "pro");
+    const cat = state.superModelCategory || "all";
+    const q = (state.superModelSearch || "").trim().toLowerCase();
+
+    if (el.superModelsFreeBanner) {
+      el.superModelsFreeBanner.classList.toggle("hidden", unlocked);
+    }
+
+    const filtered = allModels.filter((m) => {
+      if (cat !== "all" && m.category !== cat) return false;
+      if (q) {
+        const hay = [
+          String(m.number || ""),
+          m.id || "",
+          m.name || "",
+          m.category_label || "",
+          m.tagline || "",
+          m.what_it_automates || "",
+          Array.isArray(m.output_types) ? m.output_types.join(" ") : "",
+        ]
+          .join(" ")
+          .toLowerCase();
+        if (!hay.includes(q)) return false;
+      }
+      return true;
+    });
+
+    if (el.superModelsCount) {
+      el.superModelsCount.textContent =
+        filtered.length === allModels.length
+          ? `${allModels.length || 32}`
+          : `${filtered.length} / ${allModels.length || 32}`;
+    }
+
+    if (el.superModelsCategoryBar) {
+      el.superModelsCategoryBar.querySelectorAll("[data-sm-cat]").forEach((btn) => {
+        const active = (btn.getAttribute("data-sm-cat") || "all") === cat;
+        btn.classList.toggle("active", active);
+        btn.setAttribute("aria-selected", active ? "true" : "false");
+      });
+    }
+
+    if (!el.superModelsGrid) return;
+    el.superModelsGrid.innerHTML = "";
+
+    if (filtered.length === 0) {
+      el.superModelsGrid.innerHTML = `
+        <div class="ws-empty" style="grid-column:1/-1;">
+          <strong>No matching Super Models found.</strong><br>
+          Try clearing your search or switching back to <strong>All (32)</strong>.
+        </div>`;
+      return;
+    }
+
+    filtered.forEach((m) => {
+      const numStr = String(m.number || 0).padStart(2, "0");
+      const deliverables = (Array.isArray(m.output_types) ? m.output_types : [])
+        .map((d) => `<span class="sm-deliv-pill">${escapeHtml(d)}</span>`)
+        .join("");
+
+      const card = document.createElement("article");
+      card.className = "sm-card";
+      card.innerHTML = `
+        <div class="sm-card-top">
+          <div class="sm-card-badges">
+            <div class="sm-card-badges-left">
+              <span class="sm-num-badge">#${escapeHtml(numStr)}</span>
+              <span class="ws-badge">${escapeHtml(m.category_label || m.category)}</span>
+            </div>
+            <span class="ws-badge ${unlocked ? "ws-badge-ok" : "ws-badge-gold"}">${unlocked ? "PRO ACTIVE" : "PRO"}</span>
+          </div>
+          <h4 class="sm-title">${escapeHtml(m.name)}</h4>
+          <p class="sm-tagline">${escapeHtml(m.tagline || "")}</p>
+          <div class="sm-automates-box">
+            <span class="sm-automates-label">What It Automates</span>
+            <span>${escapeHtml(m.what_it_automates || "")}</span>
+          </div>
+          <div class="sm-meta-strip">
+            <span class="sm-time-badge">${escapeHtml(m.time_saved || "Saves hours")}</span>
+            <div class="sm-deliverables">${deliverables}</div>
+          </div>
+          <details class="sm-sample-details">
+            <summary>Inspect sample prompt</summary>
+            <div class="sm-sample-text">${escapeHtml(m.sample_prompt || "")}</div>
+          </details>
+        </div>
+        <div class="ws-card-actions">
+          <span class="ws-card-meta"><code>${escapeHtml(m.id)}</code></span>
+          <button type="button" class="canvas-chip primary-chip" data-launch-sm="${escapeHtml(m.id)}">
+            ${unlocked ? "Launch Super Model" : "Launch Super Model (Pro)"}
+          </button>
+        </div>
+      `;
+
+      const launchBtn = card.querySelector("[data-launch-sm]");
+      if (launchBtn) {
+        launchBtn.addEventListener("click", () => launchSuperModel(m));
+      }
+      el.superModelsGrid.appendChild(card);
+    });
+  }
+
+  async function fetchSuperModels() {
+    try {
+      const resp = await apiFetch("/api/super-models");
+      if (!resp.ok) return;
+      const data = await resp.json();
+      state.superModelsData = {
+        total: Number(data.total || (data.models ? data.models.length : 32)),
+        categories: Array.isArray(data.categories) ? data.categories : [],
+        models: Array.isArray(data.models) ? data.models : [],
+        unlocked: Boolean(data.unlocked),
+      };
+      if (el.navSkillsCount) el.navSkillsCount.textContent = String(state.superModelsData.total || 32);
+      renderSuperModelsSection();
+    } catch (_err) {
+      renderSuperModelsSection();
+    }
+  }
+
+  async function launchSuperModel(modelObj) {
+    if (!modelObj) return;
+    const unlocked = Boolean(state.superModelsData.unlocked || state.activeTier === "pro");
+    if (!unlocked) {
+      openPlansModal(
+        `"${modelObj.name}" is part of the 32+ Pro RF Super Models suite (${modelObj.time_saved}). Pay ₹299 / 3 months (or ₹49 for Verified Students) via UPI for instant 24h provisional unlock!`
+      );
+      return;
+    }
+
+    let prompt = modelObj.sample_prompt || `Run ${modelObj.name}`;
+    const activeProj = getActiveProjectObj();
+    if (activeProj) {
+      prompt += ` (Project: ${activeProj.name}, ${activeProj.substrate}, ${activeProj.target_band})`;
+    }
+
+    if (state.activeWorkspace !== "chat") {
+      switchWorkspace("chat");
+    }
+    const isFollowup = Boolean(state.activeSlug);
+    if (isFollowup) {
+      const pendingWrap = document.createElement("div");
+      pendingWrap.className = "user-turn pending-user-turn";
+      pendingWrap.innerHTML = `<div class="user-bubble">${escapeHtml(prompt)}</div>`;
+      el.followupTurns.appendChild(pendingWrap);
+    } else {
+      setUserBubbleContent(el.userPromptBubble, prompt, []);
+    }
+    startProgressIndicator(modelObj.name, isFollowup, []);
+
+    try {
+      const resp = await apiFetch(`/api/super-models/${encodeURIComponent(modelObj.id)}/run`, {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({
+          query: prompt,
+          project_id: state.activeProjectId || null,
+          provider: state.aiProvider,
+          model: state.aiModel,
+        }),
+      });
+      const payload = await resp.json().catch(() => ({}));
+      if (resp.status === 402 && payload.upgrade_required) {
+        stopProgressIndicator();
+        el.followupTurns.querySelectorAll(".pending-user-turn").forEach((n) => n.remove());
+        openPlansModal(payload.detail);
+        return;
+      }
+      if (!resp.ok) throw new Error(payload.detail || `Super Model failed (${resp.status})`);
+
+      stopProgressIndicator();
+      el.followupTurns.querySelectorAll(".pending-user-turn").forEach((n) => n.remove());
+      surfaceAiErrorIfAny(payload);
+
+      const turn = {
+        role: "assistant",
+        text: payload.markdown || `Generated **${payload.title}** in the Pro Skill / PyAEDT Canvas.`,
+        thinking_summary: payload.thinking_summary || "",
+        ai_mode: "pro_skill",
+        model: payload.skill_id || modelObj.id,
+        citations: payload.citations || [],
+        generated_downloads: payload.download_url
+          ? [
+              {
+                label: payload.artifact_filename || "Script",
+                filename: payload.artifact_filename,
+                download_url: payload.download_url,
+                size_bytes: (payload.artifact_content || "").length,
+              },
+            ]
+          : [],
+      };
+
+      if (!isFollowup) {
+        el.assistantTurn.classList.remove("hidden");
+        el.responseTitle.textContent = payload.title || modelObj.name;
+        el.responseMeta.innerHTML = `<span class="meta-pill">${escapeHtml(modelObj.category_label || "Super Model")}</span><span class="meta-pill">${escapeHtml(modelObj.time_saved || "")}</span>`;
+        el.initialThinkingSlot.innerHTML = renderThinkingDrawerHtml(turn.thinking_summary, turn.ai_mode, turn.model);
+        wireThinkingDrawerLabels(el.initialThinkingSlot);
+        el.initialDeepMarkdown.innerHTML = renderMarkdownToHtml(turn.text);
+        el.initialDeepMarkdown.classList.remove("hidden");
+        const citesHtml = renderCitationsHtml(turn.citations);
+        el.initialCitationsSlot.innerHTML = citesHtml;
+        el.initialCitationsSlot.classList.toggle("hidden", !citesHtml);
+        el.initialDownloadCards.innerHTML = renderDownloadCardsHtml(turn.generated_downloads);
+        el.initialDownloadCards.classList.toggle("hidden", turn.generated_downloads.length === 0);
+        el.secIntuition.innerHTML = "";
+        el.secMath.innerHTML = "";
+        el.secHfss.innerHTML = "";
+        el.secCues.innerHTML = "";
+      } else {
+        state.chatHistory.push({ role: "user", text: prompt, is_initial_concept: false });
+        state.chatHistory.push(turn);
+        renderFollowupTurns(state.chatHistory);
+      }
+
+      renderSkillResult(payload);
+      if (state.activeProjectId) fetchProjects();
+      showToast(`Super Model #${modelObj.number} ready in right Canvas.`, "success");
+    } catch (err) {
+      stopProgressIndicator();
+      el.followupTurns.querySelectorAll(".pending-user-turn").forEach((n) => n.remove());
+      showError(err.message || "Super Model execution failed.");
     }
   }
 
@@ -3673,7 +3931,7 @@
     });
   }
 
-  function startProgressIndicator(queryText, isFollowup) {
+  function startProgressIndicator(queryText, isFollowup, pendingAttachments) {
     showError("");
     state.generating = true;
     updateSendButtonState();
@@ -3686,7 +3944,7 @@
     el.chatThread.classList.remove("hidden");
 
     if (!isFollowup) {
-      el.userPromptBubble.textContent = queryText;
+      setUserBubbleContent(el.userPromptBubble, queryText, pendingAttachments);
       el.assistantTurn.classList.add("hidden");
       el.followupTurns.innerHTML = "";
     }
@@ -3719,6 +3977,199 @@
     renderSuggestionCards();
   }
 
+  // ---------------------------------------------------------------------------
+  // Universal Multimodal File & Image Attachment Helpers
+  // ---------------------------------------------------------------------------
+  function getFileExt(filename) {
+    const clean = String(filename || "").trim();
+    const dot = clean.lastIndexOf(".");
+    return dot >= 0 ? clean.slice(dot).toLowerCase() : "";
+  }
+
+  function isSafePreviewSrc(url) {
+    if (!url || typeof url !== "string") return false;
+    const trimmed = url.trim();
+    return trimmed.startsWith("data:image/") || trimmed.startsWith("blob:");
+  }
+
+  function formatAttachmentBadge(filename, kind) {
+    const ext = getFileExt(filename).replace(/^\./, "");
+    if (ext) return ext.toUpperCase().slice(0, 4);
+    if (kind === "image") return "IMG";
+    if (kind === "touchstone") return "RF";
+    return "FILE";
+  }
+
+  function renderAttachmentPreviewTray() {
+    if (!el.attachmentPreviewTray) return;
+    if (el.attachTouchstoneBtn) {
+      el.attachTouchstoneBtn.classList.toggle("has-files", state.pendingFiles.length > 0);
+    }
+    if (state.pendingFiles.length === 0) {
+      el.attachmentPreviewTray.classList.add("hidden");
+      el.attachmentPreviewTray.innerHTML = "";
+      return;
+    }
+
+    el.attachmentPreviewTray.innerHTML = state.pendingFiles
+      .map((item) => {
+        const mediaHtml =
+          item.isImage && isSafePreviewSrc(item.previewUrl)
+            ? `<img src="${escapeHtml(item.previewUrl)}" alt="${escapeHtml(item.name)}" class="attachment-chip-thumb">`
+            : `<span class="attachment-chip-icon">${escapeHtml(formatAttachmentBadge(item.name, item.isImage ? "image" : "file"))}</span>`;
+        return `
+          <div class="attachment-chip" data-att-id="${escapeHtml(item.id)}">
+            ${mediaHtml}
+            <div class="attachment-chip-info">
+              <span class="attachment-chip-name" title="${escapeHtml(item.name)}">${escapeHtml(item.name)}</span>
+              <span class="attachment-chip-meta">${escapeHtml(formatSize(item.size))}</span>
+            </div>
+            <button type="button" class="attachment-chip-remove" data-remove-att="${escapeHtml(item.id)}" aria-label="Remove ${escapeHtml(item.name)}" title="Remove">&times;</button>
+          </div>
+        `;
+      })
+      .join("");
+
+    el.attachmentPreviewTray.classList.remove("hidden");
+    el.attachmentPreviewTray.querySelectorAll("[data-remove-att]").forEach((btn) => {
+      btn.addEventListener("click", () => {
+        removePendingFile(btn.getAttribute("data-remove-att"));
+      });
+    });
+  }
+
+  function addPendingFiles(fileList) {
+    const incoming = Array.from(fileList || []);
+    if (incoming.length === 0) return;
+
+    let added = 0;
+    for (const file of incoming) {
+      if (!file || typeof file.name !== "string") continue;
+      if (state.pendingFiles.length >= MAX_CHAT_FILES) {
+        showToast(`Maximum ${MAX_CHAT_FILES} files per message.`, "error");
+        break;
+      }
+      const ext = getFileExt(file.name);
+      if (BLOCKED_CHAT_EXTS.has(ext)) {
+        showToast(`Blocked executable file "${file.name}" (${ext}).`, "error");
+        continue;
+      }
+      if (!ALLOWED_CHAT_EXTS.has(ext)) {
+        showToast(`Unsupported file type "${ext || "unknown"}" for "${file.name}".`, "error");
+        continue;
+      }
+      if (file.size === 0) {
+        showToast(`File "${file.name}" is empty.`, "error");
+        continue;
+      }
+      if (file.size > MAX_CHAT_FILE_BYTES) {
+        showToast(`"${file.name}" exceeds the 10 MB per-file limit.`, "error");
+        continue;
+      }
+
+      const isImage = IMAGE_CHAT_EXTS.has(ext) || String(file.type || "").startsWith("image/");
+      let previewUrl = "";
+      if (isImage && typeof URL !== "undefined" && typeof URL.createObjectURL === "function") {
+        try {
+          previewUrl = URL.createObjectURL(file);
+        } catch (_err) {
+          previewUrl = "";
+        }
+      }
+
+      state.pendingFiles.push({
+        id: `att_${Date.now()}_${Math.random().toString(36).slice(2, 8)}`,
+        file,
+        name: file.name,
+        ext,
+        size: file.size,
+        isImage,
+        previewUrl,
+      });
+      added += 1;
+    }
+
+    if (added > 0) {
+      renderAttachmentPreviewTray();
+      updateSendButtonState();
+    }
+  }
+
+  function removePendingFile(attId) {
+    const idx = state.pendingFiles.findIndex((item) => item.id === attId);
+    if (idx < 0) return;
+    const removed = state.pendingFiles.splice(idx, 1)[0];
+    if (removed && removed.previewUrl && removed.previewUrl.startsWith("blob:")) {
+      try {
+        URL.revokeObjectURL(removed.previewUrl);
+      } catch (_err) {
+        // Ignore
+      }
+    }
+    renderAttachmentPreviewTray();
+    updateSendButtonState();
+  }
+
+  function clearPendingFiles(revokeUrls) {
+    if (revokeUrls !== false) {
+      state.pendingFiles.forEach((item) => {
+        if (item.previewUrl && item.previewUrl.startsWith("blob:")) {
+          try {
+            URL.revokeObjectURL(item.previewUrl);
+          } catch (_err) {
+            // Ignore
+          }
+        }
+      });
+    }
+    state.pendingFiles = [];
+    renderAttachmentPreviewTray();
+    updateSendButtonState();
+  }
+
+  function renderUserBubbleAttachmentsHtml(attachments) {
+    if (!Array.isArray(attachments) || attachments.length === 0) return "";
+    const itemsHtml = attachments
+      .map((att) => {
+        if (!att || typeof att !== "object") return "";
+        const fname = att.filename || att.name || "file";
+        const preview = att.preview_data_url || att.previewUrl || "";
+        const isImg = att.kind === "image" || att.isImage;
+        if (isImg && isSafePreviewSrc(preview)) {
+          return `
+            <div class="bubble-att-image-card">
+              <img src="${escapeHtml(preview)}" alt="${escapeHtml(fname)}" class="bubble-att-thumb" loading="lazy">
+              <span class="bubble-att-caption" title="${escapeHtml(fname)}">${escapeHtml(fname)}</span>
+            </div>
+          `;
+        }
+        const badge = formatAttachmentBadge(fname, att.kind);
+        const subMeta =
+          att.kind === "touchstone" && att.n_ports
+            ? ` · ${att.n_ports}P`
+            : att.size_bytes || att.size
+            ? ` · ${formatSize(att.size_bytes || att.size)}`
+            : "";
+        return `
+          <span class="bubble-att-chip" title="${escapeHtml(fname)}">
+            <span class="bubble-att-badge">${escapeHtml(badge)}</span>
+            <span class="bubble-att-name">${escapeHtml(fname)}${escapeHtml(subMeta)}</span>
+          </span>
+        `;
+      })
+      .filter(Boolean)
+      .join("");
+    if (!itemsHtml) return "";
+    return `<div class="bubble-attachments">${itemsHtml}</div>`;
+  }
+
+  function setUserBubbleContent(bubbleEl, text, attachments) {
+    if (!bubbleEl) return;
+    const attHtml = renderUserBubbleAttachmentsHtml(attachments);
+    const textHtml = text ? `<div class="bubble-text">${escapeHtml(text)}</div>` : "";
+    bubbleEl.innerHTML = `${attHtml}${textHtml}`;
+  }
+
   const SEND_ARROW_SVG =
     '<svg viewBox="0 0 24 24" width="18" height="18" fill="none" stroke="currentColor" stroke-width="2.3" stroke-linecap="round" stroke-linejoin="round">' +
     '<line x1="12" y1="19" x2="12" y2="5" />' +
@@ -3726,9 +4177,9 @@
     "</svg>";
 
   function updateSendButtonState() {
-    const hasText = el.promptInput.value.trim().length >= 1;
-    el.sendBtn.disabled = state.generating || !hasText;
-    el.sendBtn.classList.toggle("ready", !state.generating && hasText);
+    const hasInput = el.promptInput.value.trim().length >= 1 || state.pendingFiles.length > 0;
+    el.sendBtn.disabled = state.generating || !hasInput;
+    el.sendBtn.classList.toggle("ready", !state.generating && hasInput);
     if (state.generating) {
       el.sendBtn.innerHTML = '<span class="btn-spinner" aria-hidden="true"></span>';
       el.sendBtn.title = "Generating response...";
@@ -4175,7 +4626,10 @@
       if (turn.role === "user") {
         const wrap = document.createElement("div");
         wrap.className = "user-turn";
-        wrap.innerHTML = `<div class="user-bubble">${escapeHtml(turn.text)}</div>`;
+        const bubble = document.createElement("div");
+        bubble.className = "user-bubble";
+        setUserBubbleContent(bubble, turn.text, turn.attachments);
+        wrap.appendChild(bubble);
         el.followupTurns.appendChild(wrap);
       } else {
         const article = document.createElement("article");
@@ -4254,8 +4708,11 @@
     const initialUserTurn = state.chatHistory.find((t) => t.role === "user" && t.is_initial_concept);
     const initialAssistantTurn = state.chatHistory.find((t) => t.role === "assistant" && t.is_initial_concept);
 
-    el.userPromptBubble.textContent =
-      promptDisplayText || (initialUserTurn && initialUserTurn.text) || concept.topic_title || detail.slug;
+    setUserBubbleContent(
+      el.userPromptBubble,
+      promptDisplayText || (initialUserTurn && initialUserTurn.text) || concept.topic_title || detail.slug,
+      initialUserTurn && initialUserTurn.attachments
+    );
 
     const defaultThinking =
       (initialAssistantTurn && initialAssistantTurn.thinking_summary) ||
@@ -4365,18 +4822,24 @@
   }
 
   async function submitMessage(rawMessage, displayLabel, forceNewConcept) {
-    const msg = (rawMessage || "").trim();
-    if (!msg || state.generating) return;
+    const rawTrimmed = (rawMessage || "").trim();
+    const queuedFiles = forceNewConcept ? [] : state.pendingFiles.slice();
+    const hasFiles = queuedFiles.length > 0;
+    if ((!rawTrimmed && !hasFiles) || state.generating) return;
 
-    if (state.aiMode === "pro_skills") {
+    const msg =
+      rawTrimmed ||
+      "Analyze the attached file(s) step-by-step and point out any RF, circuit, or code insights and fixes.";
+
+    if (state.aiMode === "pro_skills" && !hasFiles) {
       await submitProSkill(msg);
       return;
     }
 
     const isFollowup = Boolean(state.activeSlug) && !forceNewConcept;
-    if (!isFollowup && msg.length < 2) return;
+    if (!isFollowup && msg.length < 2 && !hasFiles) return;
 
-    if (!isFollowup && state.aiMode === "fast") {
+    if (!isFollowup && !hasFiles && state.aiMode === "fast") {
       const lower = msg.toLowerCase();
       const wantsFile = /\b(pdf|docx|word|video|mp4|gif|anki|csv)\b/i.test(lower);
       const existing = !wantsFile && state.topics.find(
@@ -4391,33 +4854,79 @@
       }
     }
 
-    if (isFollowup) {
-      const pendingBubble = document.createElement("div");
-      pendingBubble.className = "user-turn pending-user-turn";
-      pendingBubble.innerHTML = `<div class="user-bubble">${escapeHtml(msg)}</div>`;
-      el.followupTurns.appendChild(pendingBubble);
+    const pendingPreviewMeta = queuedFiles.map((item) => ({
+      filename: item.name,
+      kind: item.isImage ? "image" : "file",
+      isImage: item.isImage,
+      size: item.size,
+      previewUrl: item.previewUrl,
+    }));
+
+    if (hasFiles) {
+      clearPendingFiles(false);
     }
-    startProgressIndicator(displayLabel || msg, isFollowup);
+
+    if (isFollowup) {
+      const pendingBubbleWrap = document.createElement("div");
+      pendingBubbleWrap.className = "user-turn pending-user-turn";
+      const pendingBubble = document.createElement("div");
+      pendingBubble.className = "user-bubble";
+      setUserBubbleContent(pendingBubble, displayLabel || msg, pendingPreviewMeta);
+      pendingBubbleWrap.appendChild(pendingBubble);
+      el.followupTurns.appendChild(pendingBubbleWrap);
+    }
+    startProgressIndicator(displayLabel || msg, isFollowup, pendingPreviewMeta);
     el.promptInput.value = "";
     autoResizePromptInput();
     updateSendButtonState();
 
-    try {
-      const resp = await apiFetch("/api/chat", {
-        method: "POST",
-        headers: { "Content-Type": "application/json" },
-        body: JSON.stringify({
-          message: msg,
-          slug: isFollowup ? state.activeSlug : null,
-          mode: state.aiMode,
-          provider: state.aiProvider,
-          model: state.aiModel,
-          project_id: state.activeProjectId || null,
-        }),
+    const revokeQueuedBlobUrls = () => {
+      queuedFiles.forEach((item) => {
+        if (item.previewUrl && item.previewUrl.startsWith("blob:")) {
+          try {
+            URL.revokeObjectURL(item.previewUrl);
+          } catch (_err) {
+            // Ignore
+          }
+        }
       });
+    };
+
+    try {
+      let resp;
+      if (hasFiles) {
+        const formData = new FormData();
+        formData.append("message", msg);
+        if (isFollowup && state.activeSlug) formData.append("slug", state.activeSlug);
+        formData.append("mode", state.aiMode);
+        formData.append("provider", state.aiProvider);
+        formData.append("model", state.aiModel);
+        if (state.activeProjectId) formData.append("project_id", state.activeProjectId);
+        queuedFiles.forEach((item) => {
+          formData.append("files", item.file, item.name);
+        });
+        resp = await apiFetch("/api/chat/upload", {
+          method: "POST",
+          body: formData,
+        });
+      } else {
+        resp = await apiFetch("/api/chat", {
+          method: "POST",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify({
+            message: msg,
+            slug: isFollowup ? state.activeSlug : null,
+            mode: state.aiMode,
+            provider: state.aiProvider,
+            model: state.aiModel,
+            project_id: state.activeProjectId || null,
+          }),
+        });
+      }
       const payload = await resp.json().catch(() => ({}));
       if ((resp.status === 402 || resp.status === 429) && payload.upgrade_required) {
         stopProgressIndicator();
+        revokeQueuedBlobUrls();
         el.followupTurns.querySelectorAll(".pending-user-turn").forEach((n) => n.remove());
         openPlansModal(payload.detail);
         return;
@@ -4451,6 +4960,16 @@
         surfaceAiErrorIfAny(payload);
       }
 
+      revokeQueuedBlobUrls();
+
+      if (payload.touchstone_analysis) {
+        renderTouchstoneAnalysis(payload.touchstone_analysis);
+        showToast(
+          `Touchstone ${payload.touchstone_analysis.filename} (${payload.touchstone_analysis.n_ports}-Port) loaded into live Smith Chart.`,
+          "success"
+        );
+      }
+
       if (state.activeProjectId) {
         fetchProjects();
       }
@@ -4461,6 +4980,7 @@
       }
     } catch (err) {
       stopProgressIndicator();
+      revokeQueuedBlobUrls();
       el.followupTurns.querySelectorAll(".pending-user-turn").forEach((n) => n.remove());
       showError(err.message || "Request failed.");
       if (state.activeDetail) {
@@ -4747,6 +5267,8 @@
         if (provCode) {
           saveProCode(provCode);
           await fetchStatus();
+          fetchSuperModels();
+          fetchSkills();
           renderPlansModal();
         }
         el.checkoutStatusBox.innerHTML = `
@@ -4784,6 +5306,8 @@
         saveProCode(data.code);
         el.redeemCodeInput.value = "";
         await fetchStatus();
+        fetchSuperModels();
+        fetchSkills();
         renderPlansModal();
         showToast(data.message || "Pro Plan unlocked for 90 days!", "success");
         closePlansModal();
@@ -4830,13 +5354,120 @@
     });
 
     el.attachTouchstoneBtn.addEventListener("click", () => el.touchstoneFileInput.click());
-    el.touchstoneFileInput.addEventListener("change", async () => {
-      const file = el.touchstoneFileInput.files && el.touchstoneFileInput.files[0];
+    el.touchstoneFileInput.addEventListener("change", () => {
+      const files = el.touchstoneFileInput.files;
+      if (files && files.length > 0) {
+        addPendingFiles(files);
+        el.promptInput.focus();
+      }
       el.touchstoneFileInput.value = "";
-      if (!file) return;
-      const content = await file.text();
-      await analyzeTouchstonePayload(file.name, content);
     });
+
+    // Drag-and-Drop onto Chat Area
+    if (el.chatPane) {
+      let dragDepth = 0;
+      const hasFileTransfer = (evt) => {
+        const dt = evt.dataTransfer;
+        if (!dt || !dt.types) return false;
+        return Array.from(dt.types).includes("Files");
+      };
+      const showDropOverlay = (visible) => {
+        if (el.chatDropOverlay) {
+          el.chatDropOverlay.classList.toggle("hidden", !visible);
+        }
+      };
+
+      el.chatPane.addEventListener("dragenter", (evt) => {
+        if (state.activeWorkspace !== "chat" || !hasFileTransfer(evt)) return;
+        evt.preventDefault();
+        dragDepth += 1;
+        showDropOverlay(true);
+      });
+
+      el.chatPane.addEventListener("dragover", (evt) => {
+        if (state.activeWorkspace !== "chat" || !hasFileTransfer(evt)) return;
+        evt.preventDefault();
+        if (evt.dataTransfer) evt.dataTransfer.dropEffect = "copy";
+      });
+
+      el.chatPane.addEventListener("dragleave", (evt) => {
+        if (state.activeWorkspace !== "chat" || !hasFileTransfer(evt)) return;
+        dragDepth = Math.max(0, dragDepth - 1);
+        if (dragDepth === 0) showDropOverlay(false);
+      });
+
+      el.chatPane.addEventListener("drop", (evt) => {
+        if (state.activeWorkspace !== "chat" || !hasFileTransfer(evt)) return;
+        evt.preventDefault();
+        dragDepth = 0;
+        showDropOverlay(false);
+        const dropped = evt.dataTransfer && evt.dataTransfer.files;
+        if (dropped && dropped.length > 0) {
+          addPendingFiles(dropped);
+          el.promptInput.focus();
+        }
+      });
+    }
+
+    // Ctrl+V Screenshot / File Paste directly into Prompt Bar
+    const handleClipboardPaste = (evt) => {
+      if (state.activeWorkspace !== "chat") return;
+      const cb = evt.clipboardData;
+      if (!cb) return;
+      const pastedFiles = [];
+      if (cb.items && cb.items.length > 0) {
+        for (let i = 0; i < cb.items.length; i += 1) {
+          const item = cb.items[i];
+          if (item && item.kind === "file") {
+            const rawFile = item.getAsFile();
+            if (!rawFile) continue;
+            if (!rawFile.name || rawFile.name === "image.png") {
+              state.pastedImgCounter += 1;
+              const mime = rawFile.type || "image/png";
+              const ext = mime.includes("jpeg") ? "jpg" : mime.includes("webp") ? "webp" : "png";
+              const named = new File([rawFile], `pasted_screenshot_${state.pastedImgCounter}.${ext}`, {
+                type: mime,
+              });
+              pastedFiles.push(named);
+            } else {
+              pastedFiles.push(rawFile);
+            }
+          }
+        }
+      } else if (cb.files && cb.files.length > 0) {
+        pastedFiles.push(...Array.from(cb.files));
+      }
+      if (pastedFiles.length > 0) {
+        evt.preventDefault();
+        addPendingFiles(pastedFiles);
+        showToast(`Pasted ${pastedFiles.length} file(s) into prompt bar.`, "info");
+      }
+    };
+    el.promptInput.addEventListener("paste", handleClipboardPaste);
+
+    if (el.superModelsUpgradeBtn) {
+      el.superModelsUpgradeBtn.addEventListener("click", () => {
+        openPlansModal(
+          "Unlock all 32+ RF Optimization, Surrogate Modeling, PyAEDT & Automation Super Models — pay via UPI for instant 24h provisional Pro access!"
+        );
+      });
+    }
+
+    if (el.superModelsSearchInput) {
+      el.superModelsSearchInput.addEventListener("input", () => {
+        state.superModelSearch = el.superModelsSearchInput.value || "";
+        renderSuperModelsSection();
+      });
+    }
+
+    if (el.superModelsCategoryBar) {
+      el.superModelsCategoryBar.querySelectorAll("[data-sm-cat]").forEach((btn) => {
+        btn.addEventListener("click", () => {
+          state.superModelCategory = btn.getAttribute("data-sm-cat") || "all";
+          renderSuperModelsSection();
+        });
+      });
+    }
 
     el.loadSamplePatchBtn.addEventListener("click", () => loadTouchstoneSample("patch"));
     el.loadSampleMimoBtn.addEventListener("click", () => loadTouchstoneSample("mimo"));
@@ -4977,7 +5608,7 @@
       if (evt.key === "Enter" && !evt.shiftKey && !evt.isComposing && evt.keyCode !== 229) {
         evt.preventDefault();
         const q = el.promptInput.value.trim();
-        if (q && !state.generating) {
+        if ((q || state.pendingFiles.length > 0) && !state.generating) {
           if (typeof el.promptForm.requestSubmit === "function") {
             el.promptForm.requestSubmit();
           } else {
@@ -4990,7 +5621,7 @@
     el.promptForm.addEventListener("submit", (evt) => {
       evt.preventDefault();
       const q = el.promptInput.value.trim();
-      if (q) submitMessage(q, q, false);
+      if (q || state.pendingFiles.length > 0) submitMessage(q, q, false);
     });
 
     el.openCanvasChip.addEventListener("click", () => setCanvasOpen(!state.canvasOpen));
@@ -5105,6 +5736,7 @@
     }
     // Prefetch workspace badge counts cleanly in the background
     fetchProjects();
+    fetchSuperModels();
     fetchSkills();
   }
 

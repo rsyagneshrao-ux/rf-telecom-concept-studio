@@ -1347,12 +1347,12 @@ def run_audit() -> int:
             free_hdrs = {"X-Studio-Tier": "free", "X-Pro-Code": code}
             st = client.get("/api/status", headers=free_hdrs).json()
             assert st["active_tier"] == "pro", f"Provisional code did not unlock Pro: {st['active_tier']}"
-            r_rf = client.post(
-                "/api/rf/analyze",
-                json={"filename": "prov_unlock.s1p", "content": mini_s1p},
+            r_sm = client.post(
+                "/api/super-models/sm_bayesian_gp_ei/run",
+                json={"query": "3.5 GHz RO4350B patch"},
                 headers=free_hdrs,
             )
-            assert r_rf.status_code == 200, f"Provisional Pro should unlock /api/rf/analyze: {r_rf.status_code}"
+            assert r_sm.status_code == 200, f"Provisional Pro should unlock /api/super-models/.../run: {r_sm.status_code}"
 
             admin_hdrs = _admin_headers()
             r_app = client.post(f"/api/admin/submissions/{data['submission_id']}/approve", headers=admin_hdrs)
@@ -1390,15 +1390,15 @@ def run_audit() -> int:
 
             st_after = client.get("/api/status", headers=free_hdrs).json()
             assert st_after["active_tier"] == "free", f"Rejected code still grants Pro: {st_after['active_tier']}"
-            r_rf = client.post(
-                "/api/rf/analyze",
-                json={"filename": "revoked.s1p", "content": mini_s1p},
+            r_sm = client.post(
+                "/api/super-models/sm_bayesian_gp_ei/run",
+                json={"query": "3.5 GHz RO4350B patch"},
                 headers=free_hdrs,
             )
-            assert r_rf.status_code == 402, f"Revoked code should hit 402, got {r_rf.status_code}"
+            assert r_sm.status_code == 402, f"Revoked code should hit 402 on Super Model, got {r_sm.status_code}"
             r_red = client.post("/api/billing/redeem", json={"code": code})
             assert r_red.status_code == 400, f"Revoked code redeem should be 400, got {r_red.status_code}"
-            return f"{code}: Reject revoked access on the very next request (status free, /rf/analyze 402, redeem 400)"
+            return f"{code}: Reject revoked access on the very next request (status free, super-model 402, redeem 400)"
 
         runner.check("5-Provisional", "admin_reject_revokes_provisional_immediately", _test_provisional_reject_revokes_immediately)
 

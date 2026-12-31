@@ -18,6 +18,7 @@ Supports Bring-Your-Own-Key (BYOK) overrides and `.env` loading via ``python-dot
 
 from __future__ import annotations
 
+import base64
 import importlib
 import math
 import os
@@ -500,6 +501,7 @@ def _compose_user_prompt(
     concept: dict[str, Any] | None,
     is_followup: bool,
     extra_context: str,
+    attachments: list[dict[str, Any]] | None = None,
 ) -> str:
     """Build a mode-aware prompt incorporating active concept context and extra context."""
     sections: list[str] = []
@@ -508,6 +510,19 @@ def _compose_user_prompt(
         sections.append(context_brief)
     if extra_context and extra_context.strip():
         sections.append(f"Additional Engineering Context:\n{extra_context.strip()}")
+    if attachments:
+        att_names = [
+            str(att.get("filename") or att.get("name") or att.get("mime_type") or "attachment")
+            for att in attachments
+            if isinstance(att, dict)
+        ]
+        att_label = ", ".join(att_names) if att_names else "uploaded media"
+        sections.append(
+            f"Attached Visual/Document Media ({att_label}):\n"
+            "Adopt a warm, clear good-teacher style: explain what is inside the uploaded image(s) or file(s) "
+            "step-by-step, carefully inspect any schematics, Ansys HFSS screenshots, VNA/S-parameter plots, "
+            "equations, datasheets, or code for RF/circuit/simulation bugs, and offer concrete engineering fixes."
+        )
 
     mode_guidance = {
         "fast": (
@@ -541,6 +556,109 @@ def _compose_user_prompt(
         )
 
     return "\n\n".join(sections)
+
+
+def _decode_attachment_bytes(att: dict[str, Any]) -> tuple[bytes | None, str]:
+    """Return ``(raw_bytes, base64_str)`` from a multimodal attachment dict."""
+    raw = att.get("raw_bytes")
+    b64 = str(att.get("data_base64") or att.get("base64_data") or att.get("data") or "").strip()
+    if isinstance(raw, (bytes, bytearray)) and len(raw) > 0:
+        raw_bytes = bytes(raw)
+        if not b64:
+            b64 = base64.b64encode(raw_bytes).decode("ascii")
+        return raw_bytes, b64
+    if b64:
+        try:
+            raw_bytes = base64.b64decode(b64)
+            return raw_bytes, b64
+        except Exception:
+            return None, ""
+    return None, ""
+
+
+def build_gemini_user_parts(
+    types_mod: Any,
+    prompt: str,
+    attachments: list[dict[str, Any]] | None = None,
+) -> list[Any]:
+    """Build Gemini ``types.Part`` list with native ``inline_data`` for images and PDFs."""
+    parts: list[Any] = [types_mod.Part.from_text(text=prompt)]
+    for att in attachments or []:
+        if not isinstance(att, dict):
+            continue
+        kind = str(att.get("kind") or "").strip().lower()
+        if kind not in ("image", "pdf"):
+            continue
+        mime_type = str(att.get("mime_type") or "").strip()
+        if not mime_type:
+            mime_type = "application/pdf" if kind == "pdf" else "image/png"
+        raw_bytes, _ = _decode_attachment_bytes(att)
+        if not raw_bytes:
+            continue
+        filename = str(att.get("filename") or "").strip()
+        if filename:
+            parts.append(
+                types_mod.Part.from_text(
+                    text=f"[Attached {kind}: {filename} ({mime_type})]"
+                )
+            )
+        if hasattr(types_mod.Part, "from_bytes"):
+            parts.append(types_mod.Part.from_bytes(data=raw_bytes, mime_type=mime_type))
+        else:
+            parts.append(
+                types_mod.Part(
+                    inline_data=types_mod.Blob(mime_type=mime_type, data=raw_bytes)
+                )
+            )
+    return parts
+
+
+def build_openai_user_content(
+    prompt: str,
+    attachments: list[dict[str, Any]] | None = None,
+) -> str | list[dict[str, Any]]:
+    """Build OpenAI Chat Completions user content (plain string or multimodal ``image_url`` array)."""
+    image_items: list[tuple[str, str, str]] = []
+    scanned_pdfs: list[str] = []
+
+    for att in attachments or []:
+        if not isinstance(att, dict):
+            continue
+        kind = str(att.get("kind") or "").strip().lower()
+        filename = str(att.get("filename") or "attachment").strip()
+        if kind == "image":
+            mime_type = str(att.get("mime_type") or "image/png").strip()
+            _, b64 = _decode_attachment_bytes(att)
+            if b64:
+                image_items.append((filename, mime_type, b64))
+        elif kind == "pdf":
+            scanned_pdfs.append(filename)
+
+    full_prompt = prompt
+    if scanned_pdfs:
+        pdf_list = ", ".join(scanned_pdfs)
+        full_prompt = (
+            f"{full_prompt}\n\n"
+            f"[Note: Scanned/image-only PDF attached ({pdf_list}). "
+            "OpenAI chat completions accept extracted text and images; for direct scanned-PDF page inspection, "
+            "switch to Gemini or upload page screenshots as PNG/JPG.]"
+        )
+
+    if not image_items:
+        return full_prompt
+
+    content_parts: list[dict[str, Any]] = [{"type": "text", "text": full_prompt}]
+    for filename, mime_type, b64 in image_items:
+        content_parts.append(
+            {
+                "type": "image_url",
+                "image_url": {
+                    "url": f"data:{mime_type};base64,{b64}",
+                    "detail": "auto",
+                },
+            }
+        )
+    return content_parts
 
 
 def _make_thinking_config(types_mod: Any, model_name: str) -> Any:
@@ -754,8 +872,9 @@ def _call_gemini(
     prompt: str,
     history: list[dict[str, Any]] | None,
     model: str | None = None,
+    attachments: list[dict[str, Any]] | None = None,
 ) -> dict[str, Any]:
-    """Run Gemini Thinking Mode (+ Google Search Grounding for deep_research)."""
+    """Run Gemini Thinking Mode (+ Google Search Grounding for deep_research) with multimodal inline_data."""
     from google import genai
     from google.genai import types
 
@@ -774,7 +893,8 @@ def _call_gemini(
         txt = (turn.get("text") or turn.get("content") or "").strip()
         if txt:
             contents.append(types.Content(role=role, parts=[types.Part.from_text(text=txt)]))
-    contents.append(types.Content(role="user", parts=[types.Part.from_text(text=prompt)]))
+    user_parts = build_gemini_user_parts(types, prompt, attachments=attachments)
+    contents.append(types.Content(role="user", parts=user_parts))
 
     use_search = mode == "deep_research" and hasattr(types, "GoogleSearch") and hasattr(types, "Tool")
     last_exc: Exception | None = None
@@ -855,15 +975,28 @@ def _call_openai(
     mode: str,
     prompt: str,
     history: list[dict[str, Any]] | None,
+    attachments: list[dict[str, Any]] | None = None,
 ) -> dict[str, Any]:
-    """Call OpenAI ChatGPT REST API via httpx supporting gpt-4o, gpt-4o-mini, and o3-mini."""
+    """Call OpenAI ChatGPT REST API via httpx supporting gpt-4o, gpt-4o-mini, o3-mini, and GPT-4o Vision."""
     import httpx
 
     resolved_model = (model or "").strip() or _resolve_model_for_provider("openai")
+    has_images = any(
+        isinstance(att, dict) and str(att.get("kind") or "").lower() == "image"
+        for att in (attachments or [])
+    )
+    promoted_vision_note = ""
+    if has_images and resolved_model.lower().startswith(("o1", "o3")):
+        original_model = resolved_model
+        resolved_model = "gpt-4o"
+        promoted_vision_note = (
+            f"Auto-switched from `{original_model}` to `gpt-4o` for native vision image analysis. "
+        )
+
     is_reasoning = resolved_model.lower().startswith(("o1", "o3", "o4"))
     system_role = "developer" if is_reasoning else "system"
 
-    messages: list[dict[str, str]] = [
+    messages: list[dict[str, Any]] = [
         {"role": system_role, "content": RF_MENTOR_SYSTEM_INSTRUCTION},
     ]
     for turn in list(history or [])[-12:]:
@@ -871,7 +1004,8 @@ def _call_openai(
         txt = (turn.get("text") or turn.get("content") or "").strip()
         if txt:
             messages.append({"role": role, "content": txt})
-    messages.append({"role": "user", "content": prompt})
+    user_content = build_openai_user_content(prompt, attachments=attachments)
+    messages.append({"role": "user", "content": user_content})
 
     headers = {
         "Authorization": f"Bearer {api_key}",
@@ -929,14 +1063,15 @@ def _call_openai(
     ).strip()
 
     if reasoning:
-        thinking_summary = reasoning
+        thinking_summary = f"{promoted_vision_note}{reasoning}".strip()
     elif is_reasoning:
         thinking_summary = (
-            f"OpenAI reasoning synthesis completed via `{resolved_model}` (`{mode}` mode)."
+            f"{promoted_vision_note}OpenAI reasoning synthesis completed via `{resolved_model}` (`{mode}` mode)."
         )
     else:
+        vision_tag = " with GPT-4o Vision" if has_images else ""
         thinking_summary = (
-            f"Synthesized RF response via OpenAI ChatGPT (`{resolved_model}`, `{mode}` mode)."
+            f"{promoted_vision_note}Synthesized RF response via OpenAI ChatGPT (`{resolved_model}`{vision_tag}, `{mode}` mode)."
         )
 
     return {
@@ -1080,12 +1215,32 @@ def _build_dynamic_query_addendum(query: str) -> str:
     return "\n".join(lines)
 
 
+def _format_offline_attachment_note(attachments: list[dict[str, Any]] | None) -> str:
+    if not attachments:
+        return ""
+    names = [
+        f"`{att.get('filename') or 'file'}` ({att.get('mime_type') or att.get('kind') or 'media'})"
+        for att in attachments
+        if isinstance(att, dict)
+    ]
+    if not names:
+        return ""
+    joined = ", ".join(names)
+    return (
+        f"### Uploaded Visual / PDF Media Received\n\n"
+        f"Received {joined} ready for multimodal vision inspection. "
+        "Add a `GEMINI_API_KEY` (Gemini Thinking Vision + Native PDF) or `OPENAI_API_KEY` (GPT-4o Vision) "
+        "in `.env` or **API Keys (BYOK)** to inspect schematics, HFSS screenshots, and VNA plots visually."
+    )
+
+
 def _offline_initial_response(
     query: str,
     *,
     mode: str,
     concept: dict[str, Any] | None,
     extra_context: str,
+    attachments: list[dict[str, Any]] | None = None,
 ) -> tuple[str, str]:
     """Build a structured offline thinking trace and input-specific analytical answer."""
     synthesized = concept
@@ -1162,6 +1317,9 @@ def _offline_initial_response(
     ]
     if extra_context.strip():
         answer_parts.append(f"### Additional Context\n\n{extra_context.strip()}")
+    att_note = _format_offline_attachment_note(attachments)
+    if att_note:
+        answer_parts.append(att_note)
 
     answer = "\n\n".join(part for part in answer_parts if part)
     return thinking, answer
@@ -1173,9 +1331,11 @@ def _offline_followup_response(
     mode: str,
     concept: dict[str, Any] | None,
     extra_context: str,
+    attachments: list[dict[str, Any]] | None = None,
 ) -> tuple[str, str]:
     """Generate a helpful offline context-grounded RF follow-up reply from concept.json."""
     dynamic_addendum = _build_dynamic_query_addendum(message)
+    att_note = _format_offline_attachment_note(attachments)
     if not concept:
         parsed = _concept_bank.extract_rf_query_params(message)
         if parsed.get("frequency_ghz") or parsed.get("substrate_name") or parsed.get("subtopic") != "general_rf":
@@ -1184,6 +1344,7 @@ def _offline_followup_response(
                 mode=mode,
                 concept=None,
                 extra_context=extra_context,
+                attachments=attachments,
             )
         thinking = (
             f"1. Received follow-up question in offline mode (`{mode}`; no API key configured).\n"
@@ -1194,12 +1355,13 @@ def _offline_followup_response(
             if extra_context.strip()
             else ""
         )
+        att_tail = f"\n\n{att_note}" if att_note else ""
         answer = (
             "I am currently running in **offline synthesis mode** because no Gemini, OpenAI, Groq, or OpenRouter "
             "API key is configured.\n\n"
             "Select a concept from **Recent** or enter a new RF topic to explore its derivations and interactive motion Canvas, "
             "or add your API key in `.env` / **Settings (BYOK)** for free-form AI Q&A."
-            f"{extra_note}"
+            f"{extra_note}{att_tail}"
         )
         return thinking, answer
 
@@ -1258,6 +1420,9 @@ def _offline_followup_response(
     if extra_context.strip():
         steps.append("2b. Appended extra engineering context provided with request.")
         matched_sections.append(f"### Engineering Context\n\n{extra_context.strip()}")
+    if att_note:
+        steps.append("2c. Noted uploaded visual/PDF attachment(s) ready for live vision providers.")
+        matched_sections.append(att_note)
 
     if not matched_sections:
         steps.append("2. Synthesizing physical takeaways and live Motion Canvas parameters for the active concept.")
@@ -1314,6 +1479,7 @@ def route_chat(
     extra_context: str = "",
     preferred_provider: str | None = None,
     preferred_model: str | None = None,
+    attachments: list[dict[str, Any]] | None = None,
 ) -> dict[str, Any]:
     """Route an RF chat request across Gemini, OpenAI ChatGPT, Groq, OpenRouter, or offline fallback."""
     normalized_mode = mode if mode in VALID_MODES else "fast"
@@ -1333,6 +1499,7 @@ def route_chat(
         concept=concept,
         is_followup=is_followup,
         extra_context=extra_context,
+        attachments=attachments,
     )
 
     failure_records: list[tuple[str, str]] = []
@@ -1348,6 +1515,7 @@ def route_chat(
                     prompt=prompt,
                     history=history,
                     model=chosen_model,
+                    attachments=attachments,
                 )
             elif provider == "openai":
                 res = _call_openai(
@@ -1356,6 +1524,7 @@ def route_chat(
                     mode=normalized_mode,
                     prompt=prompt,
                     history=history,
+                    attachments=attachments,
                 )
             elif provider == "groq":
                 res = _call_openai_compatible(
@@ -1401,6 +1570,7 @@ def route_chat(
             mode=normalized_mode,
             concept=concept,
             extra_context=extra_context,
+            attachments=attachments,
         )
     else:
         thinking, answer = _offline_initial_response(
@@ -1408,6 +1578,7 @@ def route_chat(
             mode=normalized_mode,
             concept=concept,
             extra_context=extra_context,
+            attachments=attachments,
         )
 
     if failure_records:
@@ -1457,6 +1628,8 @@ __all__ = [
     "SUPPORTED_GEMINI_MODELS",
     "SUPPORTED_OPENAI_MODELS",
     "analyze_prompt_intent",
+    "build_gemini_user_parts",
+    "build_openai_user_content",
     "detect_requested_exports",
     "get_provider_status",
     "is_export_only_request",
