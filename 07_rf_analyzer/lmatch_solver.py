@@ -11,6 +11,30 @@ from .touchstone_parser import parse_touchstone
 _EPS = 1e-12
 _MAX_VSWR = 99.99
 
+E24_SERIES: tuple[float, ...] = (
+    1.0, 1.1, 1.2, 1.3, 1.5, 1.6, 1.8, 2.0, 2.2, 2.4, 2.7, 3.0,
+    3.3, 3.6, 3.9, 4.3, 4.7, 5.1, 5.6, 6.2, 6.8, 7.5, 8.2, 9.1,
+)
+MATCHED_S11_CAP_DB = -50.0
+
+
+def snap_to_e24(value: float) -> float:
+    """Snap a positive component value to the nearest E24 standard value (any decade)."""
+    if not math.isfinite(value) or value <= 0.0:
+        return 0.0
+    exponent = math.floor(math.log10(value))
+    mantissa = value / (10.0 ** exponent)
+    candidates = list(E24_SERIES) + [10.0]
+    best = min(candidates, key=lambda c: abs(math.log(c / mantissa)))
+    return round(best * (10.0 ** exponent), 6)
+
+
+def format_matched_s11_display(s11_db: float, cap_db: float = MATCHED_S11_CAP_DB) -> str:
+    """Cap ideal (numerically perfect) matched |S11| display at '< -50 dB'."""
+    if s11_db < cap_db:
+        return f"< {cap_db:.0f} dB"
+    return f"{s11_db:.1f} dB"
+
 
 def _mag_to_db(mag: float) -> float:
     return 20.0 * math.log10(max(mag, 1e-9))
@@ -329,7 +353,16 @@ def _solve_l_match(
             "c_pf": 0.0,
             "q_factor": 0.0,
             "matched_s11_db_at_f0": round(min_s11_db, 3),
+            "matched_s11_display": format_matched_s11_display(min_s11_db),
             "matched_vswr_at_f0": round(_gamma_to_vswr(g_l_pt), 3),
+            "e24_series_component": {"type": "L", "value": 0.0, "unit": "nH"},
+            "e24_shunt_component": {"type": "C", "value": 0.0, "unit": "pF"},
+            "e24_l_nh": 0.0,
+            "e24_c_pf": 0.0,
+            "e24_matched_s11_db_at_f0": round(min_s11_db, 3),
+            "e24_matched_s11_display": format_matched_s11_display(min_s11_db),
+            "e24_matched_vswr_at_f0": round(_gamma_to_vswr(g_l_pt), 3),
+            "e24_matched_s11_db_sweep": list(matched_sweep),
             "smith_trajectory": [
                 {"re": round(g_l_pt.real, 5), "im": round(g_l_pt.imag, 5), "label": "Load Z_L (Matched)"}
             ],
@@ -373,6 +406,35 @@ def _solve_l_match(
         g_m = _z_to_gamma(z_m, z0)
         matched_s11_sweep.append(round(_mag_to_db(abs(g_m)), 3))
 
+    # Nearest E24 standard SMD values and their realistic matched |S11|
+    def _e24_component(comp: dict[str, Any]) -> dict[str, Any]:
+        snapped = snap_to_e24(float(comp["value"]))
+        scale = 1e-9 if comp["unit"] == "nH" else 1e-12
+        return {"type": comp["type"], "value": snapped, "unit": comp["unit"], "_raw_si": snapped * scale}
+
+    e24_s = _e24_component(s_comp)
+    e24_p = _e24_component(p_comp)
+    if e24_s["_raw_si"] > 0.0 and e24_p["_raw_si"] > 0.0:
+        z_e24_f0 = _cascade_lmatch_impedance(z_eff, f0_ghz, best["topology_code"], e24_s, e24_p)
+        g_e24_f0 = _z_to_gamma(z_e24_f0, z0)
+        e24_s11_f0 = _mag_to_db(abs(g_e24_f0))
+        e24_vswr_f0 = _gamma_to_vswr(g_e24_f0)
+        e24_sweep: list[float] = []
+        for f_ghz, z_f in zip(freqs_ghz, z_sweep):
+            z_f_eff = complex(max(z_f.real, 1e-3), z_f.imag)
+            z_m = _cascade_lmatch_impedance(z_f_eff, f_ghz, best["topology_code"], e24_s, e24_p)
+            e24_sweep.append(round(_mag_to_db(abs(_z_to_gamma(z_m, z0))), 3))
+    else:
+        e24_s11_f0 = matched_s11_db_f0
+        e24_vswr_f0 = matched_vswr_f0
+        e24_sweep = list(matched_s11_sweep)
+    if e24_s["type"] == "L":
+        e24_l_nh = e24_s["value"]
+        e24_c_pf = e24_p["value"] if e24_p["type"] == "C" else 0.0
+    else:
+        e24_c_pf = e24_s["value"]
+        e24_l_nh = e24_p["value"] if e24_p["type"] == "L" else 0.0
+
     smith_traj = _build_smith_trajectory(
         z_load=z_eff,
         z0=z0,
@@ -393,7 +455,16 @@ def _solve_l_match(
         "c_pf": round(c_pf, 3),
         "q_factor": round(best["q_factor"], 3),
         "matched_s11_db_at_f0": round(matched_s11_db_f0, 3),
+        "matched_s11_display": format_matched_s11_display(matched_s11_db_f0),
         "matched_vswr_at_f0": round(matched_vswr_f0, 3),
+        "e24_series_component": {"type": e24_s["type"], "value": e24_s["value"], "unit": e24_s["unit"]},
+        "e24_shunt_component": {"type": e24_p["type"], "value": e24_p["value"], "unit": e24_p["unit"]},
+        "e24_l_nh": round(e24_l_nh, 6),
+        "e24_c_pf": round(e24_c_pf, 6),
+        "e24_matched_s11_db_at_f0": round(e24_s11_f0, 3),
+        "e24_matched_s11_display": format_matched_s11_display(e24_s11_f0),
+        "e24_matched_vswr_at_f0": round(e24_vswr_f0, 3),
+        "e24_matched_s11_db_sweep": e24_sweep,
         "smith_trajectory": smith_traj,
         "matched_s11_db_sweep": matched_s11_sweep,
     }
@@ -542,7 +613,7 @@ def analyze_touchstone(text: str, filename: str = "upload.s1p") -> dict[str, Any
     elif min_s11_db > -15.0:
         advice.append(
             f"Antenna meets -10 dB at {f0_ghz:.3f} GHz ({min_s11_db:.2f} dB, BW {bw_10db_mhz:.1f} MHz), "
-            f"and an L-section network can further tighten the match to {l_match['matched_s11_db_at_f0']:.1f} dB."
+            f"and an L-section network can further tighten the match to {l_match['matched_s11_display']}."
         )
     else:
         advice.append(
@@ -563,7 +634,15 @@ def analyze_touchstone(text: str, filename: str = "upload.s1p") -> dict[str, Any
         advice.append(
             f"Recommended L-match ({l_match['topology']}): place Series {sc['type']} = {sc['value']:.2f} {sc['unit']} "
             f"and Shunt {pc['type']} = {pc['value']:.2f} {pc['unit']} (loaded Q = {l_match['q_factor']:.2f}), "
-            f"improving S11(f0) to {l_match['matched_s11_db_at_f0']:.1f} dB (VSWR {l_match['matched_vswr_at_f0']:.2f}:1)."
+            f"giving an ideal S11(f0) of {l_match['matched_s11_display']} (VSWR {l_match['matched_vswr_at_f0']:.2f}:1)."
+        )
+        e24s = l_match["e24_series_component"]
+        e24p = l_match["e24_shunt_component"]
+        advice.append(
+            f"Nearest E24 standard SMD values: Series {e24s['type']} = {e24s['value']:g} {e24s['unit']}, "
+            f"Shunt {e24p['type']} = {e24p['value']:g} {e24p['unit']} -> realistic matched S11(f0) = "
+            f"{l_match['e24_matched_s11_db_at_f0']:.1f} dB (VSWR {l_match['e24_matched_vswr_at_f0']:.2f}:1) "
+            f"before component tolerance and parasitics."
         )
         advice.append(
             f"Use high-Q 0402/0603 RF SMD components (SRF > {max(2.5 * f0_ghz, 6.0):.1f} GHz) placed within "
@@ -623,7 +702,8 @@ def analyze_touchstone(text: str, filename: str = "upload.s1p") -> dict[str, Any
             "#### L-Section Matching Network",
             f"- **Topology:** {l_match['topology']}",
             f"- **Components:** `L = {l_match['l_nh']:.3f} nH`, `C = {l_match['c_pf']:.3f} pF` ($Q = {l_match['q_factor']:.2f}$)",
-            f"- **Matched Performance at $f_0$:** `$|S_{{11}}| = {l_match['matched_s11_db_at_f0']:.2f}$ dB` (VSWR `{l_match['matched_vswr_at_f0']:.2f}:1`)",
+            f"- **Matched Performance at $f_0$ (ideal):** `$|S_{{11}}|$ {l_match['matched_s11_display']}` (VSWR `{l_match['matched_vswr_at_f0']:.2f}:1`)",
+            f"- **Nearest E24 SMD:** `L = {l_match['e24_l_nh']:g} nH`, `C = {l_match['e24_c_pf']:g} pF` -> realistic `$|S_{{11}}|$ = {l_match['e24_matched_s11_db_at_f0']:.1f} dB` (VSWR `{l_match['e24_matched_vswr_at_f0']:.2f}:1`)",
         ]
     )
 

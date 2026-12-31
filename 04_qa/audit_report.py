@@ -1314,6 +1314,181 @@ def run_audit() -> int:
 
         runner.check("4-UI-Static", "ui_hooks_raf_errors_zero_cdn_and_assets", _test_ui_static_invariants)
 
+        # =====================================================================
+        # DOMAIN 5: 24h Provisional Pro, Admin Approve/Reject, Telegram, E24 S11
+        # =====================================================================
+        os.environ["SUPABASE_URL"] = ""
+        os.environ["SUPABASE_KEY"] = ""
+        cloud_mod.clear_schema_cache()
+        billing_mod.clear_active_code_cache()
+        prov_code_re = re.compile(r"^RFPRO-PROV-[A-Z0-9]{4}$")
+        mini_s1p = "# GHz S RI R 50\n2.40 -0.35 0.25\n2.45 -0.28 0.22\n2.50 -0.34 0.20\n"
+
+        def _admin_headers() -> dict[str, str]:
+            r_login = client.post("/api/admin/login", json={"password": TEST_ADMIN_PW})
+            assert r_login.status_code == 200, r_login.text
+            return {"X-Admin-Token": r_login.json()["token"]}
+
+        def _submit_standard(email: str, utr: str) -> Any:
+            return client.post(
+                "/api/billing/submit-payment",
+                json={"plan_type": "standard", "email": email, "utr": utr},
+            )
+
+        def _test_provisional_approve_extends_to_90_days() -> str:
+            r = _submit_standard("prov.approve@example.com", "700000000011")
+            assert r.status_code == 200, r.text
+            data = r.json()
+            code = data["provisional_code"]
+            assert prov_code_re.match(code), f"Bad provisional code: {code!r}"
+            assert data["provisional_hours"] == 24 and data["active_tier"] == "pro", data
+            assert "24h provisional" in data["message"], data["message"]
+
+            free_hdrs = {"X-Studio-Tier": "free", "X-Pro-Code": code}
+            st = client.get("/api/status", headers=free_hdrs).json()
+            assert st["active_tier"] == "pro", f"Provisional code did not unlock Pro: {st['active_tier']}"
+            r_rf = client.post(
+                "/api/rf/analyze",
+                json={"filename": "prov_unlock.s1p", "content": mini_s1p},
+                headers=free_hdrs,
+            )
+            assert r_rf.status_code == 200, f"Provisional Pro should unlock /api/rf/analyze: {r_rf.status_code}"
+
+            admin_hdrs = _admin_headers()
+            r_app = client.post(f"/api/admin/submissions/{data['submission_id']}/approve", headers=admin_hdrs)
+            assert r_app.status_code == 200, r_app.text
+            app_data = r_app.json()
+            assert app_data["access_code"] == code, "Approve must extend the SAME provisional code"
+            assert app_data["status"] == "approved"
+
+            billing_mod.clear_active_code_cache()
+            r_red = client.post("/api/billing/redeem", json={"code": code})
+            assert r_red.status_code == 200, r_red.text
+            assert int(r_red.json()["days_remaining"]) >= 89, r_red.json()
+            codes_listing = client.get("/api/admin/submissions", headers=admin_hdrs).json()["codes"]
+            assert sum(1 for c in codes_listing if c.get("code") == code) == 1, "Duplicate code rows after approve"
+            return f"{code}: 24h unlock -> Approve extended same code to >= 89 days (single pro_codes row)"
+
+        runner.check("5-Provisional", "provisional_unlock_and_admin_approve_extends_90d", _test_provisional_approve_extends_to_90_days)
+
+        def _test_provisional_reject_revokes_immediately() -> str:
+            r = _submit_standard("prov.reject@example.com", "700000000012")
+            assert r.status_code == 200, r.text
+            data = r.json()
+            code = data["provisional_code"]
+            free_hdrs = {"X-Studio-Tier": "free", "X-Pro-Code": code}
+            assert client.get("/api/status", headers=free_hdrs).json()["active_tier"] == "pro"
+
+            admin_hdrs = _admin_headers()
+            r_rej = client.post(
+                f"/api/admin/submissions/{data['submission_id']}/reject",
+                json={"reason": "UTR not found"},
+                headers=admin_hdrs,
+            )
+            assert r_rej.status_code == 200, r_rej.text
+            assert r_rej.json()["status"] == "rejected" and r_rej.json().get("revoked_code") == code, r_rej.json()
+
+            st_after = client.get("/api/status", headers=free_hdrs).json()
+            assert st_after["active_tier"] == "free", f"Rejected code still grants Pro: {st_after['active_tier']}"
+            r_rf = client.post(
+                "/api/rf/analyze",
+                json={"filename": "revoked.s1p", "content": mini_s1p},
+                headers=free_hdrs,
+            )
+            assert r_rf.status_code == 402, f"Revoked code should hit 402, got {r_rf.status_code}"
+            r_red = client.post("/api/billing/redeem", json={"code": code})
+            assert r_red.status_code == 400, f"Revoked code redeem should be 400, got {r_red.status_code}"
+            return f"{code}: Reject revoked access on the very next request (status free, /rf/analyze 402, redeem 400)"
+
+        runner.check("5-Provisional", "admin_reject_revokes_provisional_immediately", _test_provisional_reject_revokes_immediately)
+
+        def _test_telegram_alert_mocked() -> str:
+            saved_tg = (os.environ.get("TELEGRAM_BOT_TOKEN"), os.environ.get("TELEGRAM_CHAT_ID"))
+            calls: list[tuple[str, dict[str, Any]]] = []
+
+            class _FakeResp:
+                status_code = 200
+
+            class _FakeClient:
+                def __init__(self, *args: Any, **kwargs: Any) -> None:
+                    assert kwargs.get("timeout") == 5.0, f"Telegram timeout must be 5s, got {kwargs.get('timeout')}"
+
+                def __enter__(self) -> "_FakeClient":
+                    return self
+
+                def __exit__(self, *exc: Any) -> None:
+                    return None
+
+                def post(self, url: str, json: dict[str, Any] | None = None, **kwargs: Any) -> _FakeResp:
+                    calls.append((url, dict(json or {})))
+                    return _FakeResp()
+
+            class _BoomClient(_FakeClient):
+                def post(self, url: str, json: dict[str, Any] | None = None, **kwargs: Any) -> _FakeResp:
+                    raise httpx.ConnectTimeout("telegram unreachable")
+
+            real_client_cls = httpx.Client
+            try:
+                os.environ["TELEGRAM_BOT_TOKEN"] = "123456:TESTTOKEN"
+                os.environ["TELEGRAM_CHAT_ID"] = "999000"
+                httpx.Client = _FakeClient  # type: ignore[misc]
+                r = _submit_standard("tg.notify@example.com", "700000000013")
+                assert r.status_code == 200, r.text
+                assert r.json()["telegram_notified"] is True, r.json()
+                assert len(calls) == 1, f"Expected exactly 1 Telegram call, got {len(calls)}"
+                url, body = calls[0]
+                assert url == "https://api.telegram.org/bot123456:TESTTOKEN/sendMessage", url
+                assert body["chat_id"] == "999000"
+                text = body["text"]
+                for needle in ("299 Standard", "tg.notify@example.com", "700000000013", "/admin"):
+                    assert needle in text, f"Telegram text missing {needle!r}: {text!r}"
+
+                httpx.Client = _BoomClient  # type: ignore[misc]
+                r2 = _submit_standard("tg.fail@example.com", "700000000014")
+                assert r2.status_code == 200, f"Telegram failure must never block submission: {r2.text}"
+                assert r2.json()["telegram_notified"] is False
+
+                httpx.Client = _FakeClient  # type: ignore[misc]
+                calls.clear()
+                os.environ["TELEGRAM_BOT_TOKEN"] = ""
+                r3 = _submit_standard("tg.unset@example.com", "700000000015")
+                assert r3.status_code == 200 and not calls, "Unset Telegram config must send nothing"
+            finally:
+                httpx.Client = real_client_cls  # type: ignore[misc]
+                for key, val in zip(("TELEGRAM_BOT_TOKEN", "TELEGRAM_CHAT_ID"), saved_tg):
+                    if val is None:
+                        os.environ.pop(key, None)
+                    else:
+                        os.environ[key] = val
+            return "Telegram alert verified (URL, plan/email/UTR//admin text, 5s timeout, failure & unset never block)"
+
+        runner.check("5-Provisional", "telegram_alert_mocked_and_non_blocking", _test_telegram_alert_mocked)
+
+        def _test_realistic_matched_s11_and_e24() -> str:
+            assert rf_analyzer.snap_to_e24(4.6) == 4.7 and rf_analyzer.snap_to_e24(10.4) == 10.0
+            assert rf_analyzer.snap_to_e24(0.652) == 0.68
+            assert rf_analyzer.format_matched_s11_display(-180.0) == "< -50 dB"
+            assert rf_analyzer.format_matched_s11_display(-12.34) == "-12.3 dB"
+            fname, raw_text = rf_analyzer.load_sample_touchstone("patch")
+            analysis = rf_analyzer.analyze_touchstone(raw_text, fname)
+            lm = analysis["l_match"]
+            assert lm["matched_s11_display"] == "< -50 dB", lm["matched_s11_display"]
+            assert lm["matched_s11_db_at_f0"] < -20.0
+            assert lm["e24_l_nh"] > 0 and lm["e24_c_pf"] > 0, lm
+            assert -60.0 < lm["e24_matched_s11_db_at_f0"] < 0.0, lm["e24_matched_s11_db_at_f0"]
+            _assert_all_finite(lm, "l_match")
+            assert "< -50 dB" in analysis["summary_markdown"] and "E24" in analysis["summary_markdown"]
+            assert any("E24" in line for line in analysis["matching_advice"])
+            script_name, script_src = rf_analyzer.generate_postprocessing_script(analysis)
+            ast.parse(script_src)
+            assert "< -50 dB" in script_src and "Nearest E24 SMD" in script_src
+            return (
+                f"ideal '{lm['matched_s11_display']}', E24 L={lm['e24_l_nh']:g} nH C={lm['e24_c_pf']:g} pF "
+                f"-> {lm['e24_matched_s11_db_at_f0']:.1f} dB; script {script_name} AST OK"
+            )
+
+        runner.check("5-Provisional", "realistic_matched_s11_cap_and_e24_values", _test_realistic_matched_s11_and_e24)
+
     finally:
         openai_httpd.shutdown()
         openai_httpd.server_close()

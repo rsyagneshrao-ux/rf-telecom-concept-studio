@@ -2287,7 +2287,8 @@
         <div class="kpi-tile"><div class="kpi-label">Topology</div><div class="kpi-val">${escapeHtml(lm.topology || "L-Match")}</div></div>
         <div class="kpi-tile"><div class="kpi-label">Series ${escapeHtml(ser.type || "")}</div><div class="kpi-val">${escapeHtml(ser.value)} ${escapeHtml(ser.unit || "")}</div></div>
         <div class="kpi-tile"><div class="kpi-label">Shunt ${escapeHtml(sh.type || "")}</div><div class="kpi-val">${escapeHtml(sh.value)} ${escapeHtml(sh.unit || "")}</div></div>
-        <div class="kpi-tile"><div class="kpi-label">Matched |S11| / VSWR</div><div class="kpi-val">${Number(lm.matched_s11_db_at_f0 || 0).toFixed(1)} dB (${Number(lm.matched_vswr_at_f0 || 1).toFixed(2)}:1)</div></div>
+        <div class="kpi-tile"><div class="kpi-label">Matched |S11| / VSWR (ideal)</div><div class="kpi-val">${escapeHtml(lm.matched_s11_display || (Number(lm.matched_s11_db_at_f0 || 0) < -50 ? "< -50 dB" : `${Number(lm.matched_s11_db_at_f0 || 0).toFixed(1)} dB`))} (${Number(lm.matched_vswr_at_f0 || 1).toFixed(2)}:1)</div></div>
+        ${Number(lm.e24_l_nh || 0) > 0 && Number(lm.e24_c_pf || 0) > 0 ? `<div class="kpi-tile"><div class="kpi-label">Nearest E24 SMD (realistic)</div><div class="kpi-val">L ${Number(lm.e24_l_nh)} nH, C ${Number(lm.e24_c_pf)} pF &rarr; ${Number(lm.e24_matched_s11_db_at_f0 || 0).toFixed(1)} dB (${Number(lm.e24_matched_vswr_at_f0 || 1).toFixed(2)}:1)</div></div>` : ""}
       </div>
       ${adviceHtml ? `<ul class="bullet-list">${adviceHtml}</ul>` : ""}
     `;
@@ -4742,13 +4743,23 @@
         el.upiPaymentForm.reset();
         el.upiPaymentSection.classList.add("hidden");
         el.plansGrid.classList.remove("hidden");
+        const provCode = data.provisional_code || data.access_code || "";
+        if (provCode) {
+          saveProCode(provCode);
+          await fetchStatus();
+          renderPlansModal();
+        }
         el.checkoutStatusBox.innerHTML = `
           <strong>Submission ${escapeHtml(data.submission_id)} received!</strong>
           (${escapeHtml(data.plan_type === "student" ? "Student ₹49" : "Standard ₹299")} &middot; UTR <code>${escapeHtml(data.utr)}</code>)<br>
           ${escapeHtml(data.message)}
+          ${provCode ? `<br>Provisional code: <code>${escapeHtml(provCode)}</code> (24h)` : ""}
         `;
         el.checkoutStatusBox.classList.remove("hidden");
-        showToast("Payment verification submitted!", "success");
+        showToast(
+          provCode ? "Pro is unlocked right now (24h provisional)!" : "Payment verification submitted!",
+          "success"
+        );
       } catch (err) {
         showToast(err.message || "Could not submit payment verification.", "error");
       } finally {

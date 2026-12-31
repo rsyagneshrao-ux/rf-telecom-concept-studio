@@ -1492,8 +1492,58 @@ def billing_upi_qr(plan: str = Query(default="standard")) -> Response:
     )
 
 
+_TELEGRAM_PLACEHOLDERS = frozenset({"", "your_telegram_bot_token", "your_telegram_chat_id", "none", "null"})
+
+
+def send_telegram_payment_alert(
+    *,
+    plan_type: str,
+    amount_inr: int,
+    email: str,
+    utr: str,
+    submission_id: str,
+    admin_url: str,
+    provisional_code: str | None = None,
+) -> bool:
+    """Best-effort Telegram alert on new UPI payment submission (5s timeout, never raises)."""
+    token = (os.getenv("TELEGRAM_BOT_TOKEN") or "").strip()
+    chat_id = (os.getenv("TELEGRAM_CHAT_ID") or "").strip()
+    if token.lower() in _TELEGRAM_PLACEHOLDERS or chat_id.lower() in _TELEGRAM_PLACEHOLDERS:
+        return False
+
+    plan_label = "₹49 Student" if plan_type == "student" else f"₹{amount_inr} Standard"
+    lines = [
+        "New RF Studio UPI Payment Request",
+        f"Plan: {plan_label}",
+        f"Email: {email}",
+        f"UTR: {utr}",
+    ]
+    if provisional_code:
+        lines.append(f"24h Provisional Code: {provisional_code}")
+    lines.append(f"Submission: {submission_id}")
+    lines.append(f"Review in /admin: {admin_url}")
+    message_text = "\n".join(lines)
+
+    try:
+        import httpx
+
+        api_url = f"https://api.telegram.org/bot{token}/sendMessage"
+        with httpx.Client(timeout=5.0) as client:
+            resp = client.post(
+                api_url,
+                json={
+                    "chat_id": chat_id,
+                    "text": message_text,
+                    "disable_web_page_preview": True,
+                },
+            )
+            return 200 <= resp.status_code < 300
+    except Exception:
+        return False
+
+
 @app.post("/api/billing/submit-payment")
-async def billing_submit_payment(request: Request) -> dict[str, Any]:
+async def billing_submit_payment(request: Request) -> JSONResponse:
     content_type = (request.headers.get("content-type") or "").lower()
     raw_body = await request.body()
     if not raw_body:
@@ -1538,7 +1588,7 @@ async def billing_submit_payment(request: Request) -> dict[str, Any]:
         raise HTTPException(status_code=400, detail="Use multipart/form-data or application/json.")
 
     try:
-        return billing_store.submit_payment(
+        result = billing_store.submit_payment(
             plan_type=plan_type,
             email=email_val,
             utr=utr_val,
@@ -1547,6 +1597,36 @@ async def billing_submit_payment(request: Request) -> dict[str, Any]:
         )
     except ValueError as exc:
         raise HTTPException(status_code=400, detail=str(exc)) from exc
+
+    public_base = (
+        (os.getenv("PUBLIC_BASE_URL") or "").strip()
+        or (os.getenv("RENDER_EXTERNAL_URL") or "").strip()
+        or str(request.base_url)
+    ).rstrip("/")
+    admin_url = f"{public_base}/admin"
+    telegram_sent = await asyncio.to_thread(
+        send_telegram_payment_alert,
+        plan_type=result["plan_type"],
+        amount_inr=int(result["amount_inr"]),
+        email=result["email"],
+        utr=result["utr"],
+        submission_id=result["submission_id"],
+        admin_url=admin_url,
+        provisional_code=result.get("provisional_code"),
+    )
+    result["telegram_notified"] = bool(telegram_sent)
+
+    resp = JSONResponse(status_code=200, content=result)
+    prov_code = result.get("provisional_code")
+    if prov_code:
+        resp.set_cookie(
+            key="rf_pro_code",
+            value=str(prov_code),
+            max_age=billing_store.PROVISIONAL_HOURS * 3600,
+            samesite="lax",
+            httponly=False,
+        )
+    return resp
 
 
 @app.post("/api/billing/redeem")

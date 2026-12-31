@@ -1033,6 +1033,7 @@ class StudioStorage:
             (("amount_inr", "amount", "price_inr"), record.get("amount_inr")),
             (("utr", "utr_number", "utr_id", "transaction_id", "upi_ref"), record.get("utr")),
             (("status",), record.get("status", "pending")),
+            (("access_code", "pro_code", "generated_code", "code"), record.get("access_code")),
             (
                 (
                     "proof_path",
@@ -1300,6 +1301,36 @@ class StudioStorage:
             (("redeemed_at", "used_at", "last_redeemed_at"), redeemed_at_iso),
             (("redeem_count", "uses_count", "redemptions"), int(redeem_count)),
         ]
+        updated = self._rest_update("pro_codes", {code_col: f"eq.{cleaned}"}, field_specs, skip_none=True)
+        if updated:
+            return self._normalize_pro_code_row(updated[0])
+        return None
+
+    def update_pro_code(
+        self,
+        code: str,
+        updates: dict[str, Any],
+    ) -> dict[str, Any] | None:
+        """Update ``active`` / ``expires_at`` / ``duration_days`` / ``note`` on a ``pro_codes`` row."""
+        if not self.configured or not code:
+            return None
+        cleaned = code.strip().upper()
+        cols = self._introspect_table_columns("pro_codes")
+        code_col = self._resolve_column_name("pro_codes", ("code", "pro_code", "access_code"), cols=cols) or "code"
+        field_specs: list[tuple[tuple[str, ...], Any]] = []
+        if "active" in updates:
+            is_active = bool(updates["active"])
+            field_specs.append((("active", "is_active"), is_active))
+            if cols is not None and "status" in cols:
+                field_specs.append((("status",), "active" if is_active else "revoked"))
+        if "expires_at" in updates:
+            field_specs.append((("expires_at", "expiry_at", "valid_until"), updates["expires_at"]))
+        if "duration_days" in updates:
+            field_specs.append((("duration_days", "validity_days"), int(updates["duration_days"])))
+        if "note" in updates:
+            field_specs.append((("note", "notes", "description"), str(updates["note"])))
+        if not field_specs:
+            return None
         updated = self._rest_update("pro_codes", {code_col: f"eq.{cleaned}"}, field_specs, skip_none=True)
         if updated:
             return self._normalize_pro_code_row(updated[0])

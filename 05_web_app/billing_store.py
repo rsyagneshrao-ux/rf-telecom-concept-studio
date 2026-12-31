@@ -16,6 +16,7 @@ import hmac
 import importlib
 import io
 import json
+import math
 import os
 import re
 import secrets
@@ -29,6 +30,8 @@ from pathlib import Path
 from typing import Any
 
 from .plans import PRO_DURATION_DAYS, PRO_STANDARD_PRICE_INR, PRO_STUDENT_PRICE_INR
+
+PROVISIONAL_HOURS = 24
 
 WEB_APP_DIR = Path(__file__).resolve().parent
 PROJECT_ROOT = WEB_APP_DIR.parent
@@ -164,6 +167,15 @@ def _get_cached_active_code(supabase_url: str, cleaned_code: str) -> tuple[bool,
         return True, info
 
 
+def _invalidate_cached_code(cleaned_code: str) -> None:
+    if not cleaned_code:
+        return
+    with _STORE_LOCK:
+        stale_keys = [k for k in _ACTIVE_CODE_CACHE if k[1] == cleaned_code]
+        for k in stale_keys:
+            _ACTIVE_CODE_CACHE.pop(k, None)
+
+
 def clear_active_code_cache() -> None:
     """Clear the in-memory active Pro code verification cache (useful in tests)."""
     with _STORE_LOCK:
@@ -219,13 +231,21 @@ def _build_active_code_info(rec: dict[str, Any], now: datetime) -> dict[str, Any
     exp = _parse_iso(rec.get("expires_at"))
     if exp is None or exp <= now:
         return None
-    days_left = max(1, int((exp - now).total_seconds() // 86400) + 1)
+    remaining_sec = (exp - now).total_seconds()
+    days_left = max(1, int(remaining_sec // 86400) + 1)
+    hours_left = max(1, int(math.ceil(remaining_sec / 3600.0)))
+    if "provisional" in rec:
+        is_provisional = bool(rec.get("provisional"))
+    else:
+        is_provisional = remaining_sec <= 48 * 3600
     return {
         "code": str(rec.get("code") or "").strip().upper(),
         "plan_type": rec.get("plan_type", "standard"),
         "email": rec.get("email", ""),
         "expires_at": rec.get("expires_at"),
         "days_remaining": days_left,
+        "hours_remaining": hours_left,
+        "provisional": is_provisional,
     }
 
 
@@ -446,6 +466,15 @@ def submit_payment(
         proof_mime = mime
         proof_size = len(proof_bytes)
 
+    now = _utc_now()
+    now_iso = now.isoformat()
+    prov_expires_iso = (now + timedelta(hours=PROVISIONAL_HOURS)).isoformat()
+
+    remote_codes = (cloud.list_pro_codes() or []) if cloud is not None else []
+    with _STORE_LOCK:
+        local_codes = _read_json_list_locked(CODES_FILE)
+        provisional_code = _mint_unique_code_locked(remote_codes + local_codes, prefix="RFPRO-PROV")
+
     record: dict[str, Any] = {
         "submission_id": submission_id,
         "status": "pending",
@@ -461,13 +490,14 @@ def submit_payment(
         "proof_mime": proof_mime,
         "proof_size_bytes": proof_size,
         "proof_signed_url": None,
-        "access_code": None,
+        "access_code": provisional_code,
         "reject_reason": "",
-        "created_at": _utc_now_iso(),
+        "created_at": now_iso,
         "reviewed_at": None,
     }
 
     synced_remote = False
+    raw_payment_row: dict[str, Any] | None = None
     if cloud is not None:
         if saved_proof_name and proof_bytes:
             upload_res = cloud.upload_student_proof(
@@ -487,11 +517,38 @@ def submit_payment(
                 record["submission_id"] = db_sub_id
             if inserted.get("id") is not None:
                 record["id"] = inserted["id"]
+                raw_payment_row = {"id": inserted["id"]}
+
+    prov_code_rec: dict[str, Any] = {
+        "code": provisional_code,
+        "plan_type": norm_plan,
+        "email": email_clean,
+        "submission_id": submission_id,
+        "note": f"24h Provisional (UTR {utr_clean})",
+        "active": True,
+        "provisional": True,
+        "duration_days": 1,
+        "created_at": now_iso,
+        "expires_at": prov_expires_iso,
+        "redeemed_at": None,
+        "redeem_count": 0,
+    }
+
+    if cloud is not None:
+        inserted_code = cloud.insert_pro_code(prov_code_rec, payment_raw_row=raw_payment_row)
+        if inserted_code is not None:
+            inserted_code["provisional"] = True
+            prov_code_rec = inserted_code
+        _cache_active_code(cloud.supabase_url, provisional_code, _build_active_code_info(prov_code_rec, now))
 
     with _STORE_LOCK:
         submissions = _read_json_list_locked(SUBMISSIONS_FILE)
         submissions.insert(0, record)
         _write_json_locked(SUBMISSIONS_FILE, submissions)
+        codes = _read_json_list_locked(CODES_FILE)
+        if not any(c.get("code") == provisional_code for c in codes):
+            codes.insert(0, prov_code_rec)
+            _write_json_locked(CODES_FILE, codes)
 
     return {
         "status": "submitted",
@@ -504,9 +561,14 @@ def submit_payment(
         "utr": utr_clean,
         "proof_uploaded": bool(saved_proof_name),
         "storage_backend": "supabase" if synced_remote else "local",
+        "provisional_code": provisional_code,
+        "access_code": provisional_code,
+        "provisional_expires_at": prov_expires_iso,
+        "provisional_hours": PROVISIONAL_HOURS,
+        "active_tier": "pro",
         "message": (
-            "Payment verification submitted! Once approved in the owner panel, "
-            "you will receive your 90-day RFPRO access code by email."
+            "Pro is unlocked right now (24h provisional)! We're verifying your UPI reference — "
+            "your full 90-day access will be confirmed shortly."
         ),
     }
 
@@ -577,12 +639,16 @@ def verify_admin_credentials(token: str | None = None, password: str | None = No
 # ---------------------------------------------------------------------------
 
 
-def _mint_unique_code_locked(existing_codes: list[dict[str, Any]]) -> str:
+def _mint_unique_code_locked(existing_codes: list[dict[str, Any]], *, prefix: str | None = None) -> str:
     used = {str(c.get("code") or "").strip().upper() for c in existing_codes}
     for _ in range(64):
-        part1 = "".join(secrets.choice(_CODE_ALPHABET) for _ in range(4))
-        part2 = "".join(secrets.choice(_CODE_ALPHABET) for _ in range(4))
-        candidate = f"RFPRO-{part1}-{part2}"
+        if prefix:
+            part2 = "".join(secrets.choice(_CODE_ALPHABET) for _ in range(4))
+            candidate = f"{prefix}-{part2}"
+        else:
+            part1 = "".join(secrets.choice(_CODE_ALPHABET) for _ in range(4))
+            part2 = "".join(secrets.choice(_CODE_ALPHABET) for _ in range(4))
+            candidate = f"RFPRO-{part1}-{part2}"
         if candidate not in used:
             return candidate
     raise RuntimeError("Could not generate a unique Pro Access Code.")
@@ -638,14 +704,14 @@ def list_submissions_and_codes() -> dict[str, Any]:
 
             for sub in remote_subs:
                 _enrich_submission_email_meta(sub)
-                if sub.get("status") == "approved" and not sub.get("access_code"):
+                if not sub.get("access_code"):
                     sub_key = str(sub.get("submission_id") or "")
                     id_key = str(sub.get("id") or "")
                     email_key = str(sub.get("email") or "").strip().lower()
                     matched_code = (
                         code_by_sub.get(sub_key)
                         or code_by_sub.get(id_key)
-                        or code_by_email.get(email_key)
+                        or (code_by_email.get(email_key) if sub.get("status") == "approved" else None)
                     )
                     if matched_code:
                         sub["access_code"] = matched_code
@@ -735,8 +801,33 @@ def get_proof_file(submission_id: str) -> tuple[Path, str]:
     raise FileNotFoundError("No uploaded proof file found for this submission.")
 
 
+def _find_linked_code_str(
+    target: dict[str, Any],
+    codes: list[dict[str, Any]],
+    submission_id: str,
+    raw_row: dict[str, Any] | None = None,
+) -> str | None:
+    """Find the (provisional) Pro code linked to a payment submission."""
+    direct = str(target.get("access_code") or "").strip().upper()
+    if direct and _CODE_RE.match(direct):
+        return direct
+    match_ids = {str(submission_id)}
+    if target.get("submission_id"):
+        match_ids.add(str(target["submission_id"]))
+    if target.get("id") is not None:
+        match_ids.add(str(target["id"]))
+    if raw_row is not None and raw_row.get("id") is not None:
+        match_ids.add(str(raw_row["id"]))
+    for c in codes:
+        if c.get("submission_id") is not None and str(c.get("submission_id")) in match_ids:
+            c_str = str(c.get("code") or "").strip().upper()
+            if c_str and _CODE_RE.match(c_str):
+                return c_str
+    return None
+
+
 def approve_submission(submission_id: str) -> dict[str, Any]:
-    """Approve a pending submission and mint a unique 90-day RFPRO-XXXX-XXXX code."""
+    """Approve a submission: extend its provisional code to 90 days (or mint a new 90-day code)."""
     if not submission_id or not _SAFE_ID_RE.match(submission_id):
         raise ValueError("Invalid submission ID.")
 
@@ -746,39 +837,77 @@ def approve_submission(submission_id: str) -> dict[str, Any]:
         if found is not None:
             target, raw_row = found
             _enrich_submission_email_meta(target)
-            if target.get("status") == "approved" and target.get("access_code"):
-                existing_code = cloud.get_pro_code(target["access_code"])
+            remote_codes = cloud.list_pro_codes() or []
+            with _STORE_LOCK:
+                local_codes = _read_json_list_locked(CODES_FILE)
+            linked_code = _find_linked_code_str(target, remote_codes + local_codes, submission_id, raw_row)
+
+            if target.get("status") == "approved" and linked_code:
+                existing_code = cloud.get_pro_code(linked_code)
                 return {
                     "status": "approved",
                     "already_approved": True,
                     "submission": target,
-                    "access_code": target["access_code"],
+                    "access_code": linked_code,
                     "code_record": existing_code,
                 }
 
-            remote_codes = cloud.list_pro_codes() or []
             now = _utc_now()
             now_iso = now.isoformat()
             expires_iso = (now + timedelta(days=PRO_DURATION_DAYS)).isoformat()
-            with _STORE_LOCK:
-                local_codes = _read_json_list_locked(CODES_FILE)
-                code_str = _mint_unique_code_locked(remote_codes + local_codes)
+            approve_note = f"Approved UTR {target.get('utr', '')}".strip()
 
-            code_rec: dict[str, Any] = {
-                "code": code_str,
-                "plan_type": target.get("plan_type", "standard"),
-                "email": target.get("email", ""),
-                "submission_id": target.get("submission_id") or submission_id,
-                "note": f"Approved UTR {target.get('utr', '')}".strip(),
-                "active": True,
-                "duration_days": PRO_DURATION_DAYS,
-                "created_at": now_iso,
-                "expires_at": expires_iso,
-                "redeemed_at": None,
-                "redeem_count": 0,
-            }
+            final_code: dict[str, Any]
+            if linked_code:
+                code_str = linked_code
+                updated_code = cloud.update_pro_code(
+                    code_str,
+                    {
+                        "active": True,
+                        "expires_at": expires_iso,
+                        "duration_days": PRO_DURATION_DAYS,
+                        "note": approve_note,
+                    },
+                )
+                if updated_code is not None:
+                    final_code = updated_code
+                else:
+                    final_code = {
+                        "code": code_str,
+                        "plan_type": target.get("plan_type", "standard"),
+                        "email": target.get("email", ""),
+                        "submission_id": target.get("submission_id") or submission_id,
+                        "note": approve_note,
+                        "active": True,
+                        "duration_days": PRO_DURATION_DAYS,
+                        "created_at": now_iso,
+                        "expires_at": expires_iso,
+                        "redeemed_at": None,
+                        "redeem_count": 0,
+                    }
+                final_code["active"] = True
+                final_code["expires_at"] = expires_iso
+                final_code["duration_days"] = PRO_DURATION_DAYS
+            else:
+                with _STORE_LOCK:
+                    code_str = _mint_unique_code_locked(remote_codes + local_codes)
+                code_rec = {
+                    "code": code_str,
+                    "plan_type": target.get("plan_type", "standard"),
+                    "email": target.get("email", ""),
+                    "submission_id": target.get("submission_id") or submission_id,
+                    "note": approve_note,
+                    "active": True,
+                    "duration_days": PRO_DURATION_DAYS,
+                    "created_at": now_iso,
+                    "expires_at": expires_iso,
+                    "redeemed_at": None,
+                    "redeem_count": 0,
+                }
+                inserted_code = cloud.insert_pro_code(code_rec, payment_raw_row=raw_row)
+                final_code = inserted_code or code_rec
+            final_code["provisional"] = False
 
-            inserted_code = cloud.insert_pro_code(code_rec, payment_raw_row=raw_row)
             updated_sub = cloud.update_payment_request(
                 submission_id,
                 {
@@ -795,9 +924,7 @@ def approve_submission(submission_id: str) -> dict[str, Any]:
             final_sub["access_code"] = code_str
             final_sub["reviewed_at"] = now_iso
             final_sub["reject_reason"] = ""
-            final_code = inserted_code or code_rec
 
-            # Mirror locally & prime active code cache
             with _STORE_LOCK:
                 submissions = _read_json_list_locked(SUBMISSIONS_FILE)
                 local_match = next(
@@ -813,9 +940,16 @@ def approve_submission(submission_id: str) -> dict[str, Any]:
                     submissions.insert(0, dict(final_sub))
                 _write_json_locked(SUBMISSIONS_FILE, submissions)
                 codes = _read_json_list_locked(CODES_FILE)
-                if not any(c.get("code") == code_str for c in codes):
+                local_code = next((c for c in codes if c.get("code") == code_str), None)
+                if local_code is not None:
+                    local_code["active"] = True
+                    local_code["provisional"] = False
+                    local_code["expires_at"] = expires_iso
+                    local_code["duration_days"] = PRO_DURATION_DAYS
+                    local_code["note"] = approve_note
+                else:
                     codes.insert(0, final_code)
-                    _write_json_locked(CODES_FILE, codes)
+                _write_json_locked(CODES_FILE, codes)
 
             _cache_active_code(cloud.supabase_url, code_str, _build_active_code_info(final_code, now))
             return {
@@ -844,21 +978,38 @@ def approve_submission(submission_id: str) -> dict[str, Any]:
                 "code_record": existing_code,
             }
 
-        code_rec = _create_code_record_locked(
-            codes,
-            plan_type=target.get("plan_type", "standard"),
-            email=target.get("email", ""),
-            submission_id=submission_id,
-            note=f"Approved UTR {target.get('utr', '')}",
-        )
+        now = _utc_now()
+        now_iso = now.isoformat()
+        expires_iso = (now + timedelta(days=PRO_DURATION_DAYS)).isoformat()
+        approve_note = f"Approved UTR {target.get('utr', '')}".strip()
+
+        linked_code = _find_linked_code_str(target, codes, submission_id)
+        existing_local = next((c for c in codes if c.get("code") == linked_code), None) if linked_code else None
+        if existing_local is not None:
+            existing_local["active"] = True
+            existing_local["provisional"] = False
+            existing_local["expires_at"] = expires_iso
+            existing_local["duration_days"] = PRO_DURATION_DAYS
+            existing_local["note"] = approve_note
+            code_rec = existing_local
+        else:
+            code_rec = _create_code_record_locked(
+                codes,
+                plan_type=target.get("plan_type", "standard"),
+                email=target.get("email", ""),
+                submission_id=submission_id,
+                note=approve_note,
+            )
+
         target["status"] = "approved"
         target["access_code"] = code_rec["code"]
-        target["reviewed_at"] = _utc_now_iso()
+        target["reviewed_at"] = now_iso
         target["reject_reason"] = ""
 
         _write_json_locked(SUBMISSIONS_FILE, submissions)
         _write_json_locked(CODES_FILE, codes)
 
+    _invalidate_cached_code(str(code_rec["code"]))
     return {
         "status": "approved",
         "already_approved": False,
@@ -869,17 +1020,28 @@ def approve_submission(submission_id: str) -> dict[str, Any]:
 
 
 def reject_submission(submission_id: str, reason: str = "") -> dict[str, Any]:
+    """Reject a submission and immediately revoke its provisional Pro code."""
     if not submission_id or not _SAFE_ID_RE.match(submission_id):
         raise ValueError("Invalid submission ID.")
 
     clean_reason = (reason or "").strip()
     now_iso = _utc_now_iso()
+    revoke_note = f"Revoked (rejected): {clean_reason}" if clean_reason else "Revoked (payment rejected)"
 
     cloud = _get_cloud_storage()
     if cloud is not None:
         found = cloud.get_payment_request(submission_id)
         if found is not None:
             target, raw_row = found
+            remote_codes = cloud.list_pro_codes() or []
+            with _STORE_LOCK:
+                local_codes = _read_json_list_locked(CODES_FILE)
+            linked_code = _find_linked_code_str(target, remote_codes + local_codes, submission_id, raw_row)
+
+            if linked_code:
+                cloud.update_pro_code(linked_code, {"active": False, "note": revoke_note})
+                _cache_active_code(cloud.supabase_url, linked_code, None)
+
             updated = cloud.update_payment_request(
                 submission_id,
                 {
@@ -907,20 +1069,38 @@ def reject_submission(submission_id: str, reason: str = "") -> dict[str, Any]:
                 else:
                     submissions.insert(0, dict(final_sub))
                 _write_json_locked(SUBMISSIONS_FILE, submissions)
+                if linked_code:
+                    codes = _read_json_list_locked(CODES_FILE)
+                    local_code = next((c for c in codes if c.get("code") == linked_code), None)
+                    if local_code is not None:
+                        local_code["active"] = False
+                        local_code["note"] = revoke_note
+                        _write_json_locked(CODES_FILE, codes)
 
-            return {"status": "rejected", "submission": final_sub}
+            return {"status": "rejected", "submission": final_sub, "revoked_code": linked_code}
 
+    revoked_code: str | None = None
     with _STORE_LOCK:
         submissions = _read_json_list_locked(SUBMISSIONS_FILE)
+        codes = _read_json_list_locked(CODES_FILE)
         target = next((s for s in submissions if str(s.get("submission_id")) == submission_id), None)
         if target is None:
             raise LookupError(f"Submission {submission_id!r} not found.")
+        revoked_code = _find_linked_code_str(target, codes, submission_id)
+        if revoked_code:
+            local_code = next((c for c in codes if c.get("code") == revoked_code), None)
+            if local_code is not None:
+                local_code["active"] = False
+                local_code["note"] = revoke_note
+                _write_json_locked(CODES_FILE, codes)
         target["status"] = "rejected"
         target["reject_reason"] = clean_reason
         target["reviewed_at"] = now_iso
         _write_json_locked(SUBMISSIONS_FILE, submissions)
 
-    return {"status": "rejected", "submission": target}
+    if revoked_code:
+        _invalidate_cached_code(revoked_code)
+    return {"status": "rejected", "submission": target, "revoked_code": revoked_code}
 
 
 def generate_owner_code(note: str = "Owner Pro Access", email: str = "", plan_type: str = "owner") -> dict[str, Any]:

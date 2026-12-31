@@ -13,11 +13,14 @@ import re
 from pathlib import Path
 from typing import Any
 
-from .lmatch_solver import analyze_touchstone
+from .lmatch_solver import E24_SERIES, analyze_touchstone, format_matched_s11_display, snap_to_e24
 from .report_pdf import build_touchstone_pdf_report
 from .touchstone_parser import list_samples, load_sample_touchstone, parse_touchstone
 
 __all__ = [
+    "E24_SERIES",
+    "snap_to_e24",
+    "format_matched_s11_display",
     "parse_touchstone",
     "analyze_touchstone",
     "list_samples",
@@ -104,7 +107,13 @@ def generate_postprocessing_script(
             "series_component": l_match.get("series_component", {"type": "L", "value": 0.0, "unit": "nH"}),
             "shunt_component": l_match.get("shunt_component", {"type": "C", "value": 0.0, "unit": "pF"}),
             "matched_s11_db_at_f0": l_match.get("matched_s11_db_at_f0", 0.0),
+            "matched_s11_display": l_match.get("matched_s11_display", ""),
             "matched_vswr_at_f0": l_match.get("matched_vswr_at_f0", 1.0),
+            "e24_l_nh": l_match.get("e24_l_nh", 0.0),
+            "e24_c_pf": l_match.get("e24_c_pf", 0.0),
+            "e24_matched_s11_db_at_f0": l_match.get("e24_matched_s11_db_at_f0", 0.0),
+            "e24_matched_s11_display": l_match.get("e24_matched_s11_display", ""),
+            "e24_matched_vswr_at_f0": l_match.get("e24_matched_vswr_at_f0", 1.0),
         },
     }
 
@@ -231,7 +240,9 @@ def print_rf_summary(data: dict[str, Any], source_label: str) -> None:
     print("-" * 74)
     print(f"L-Match Topology      : {{lm['topology']}}")
     print(f"L-Match Components    : L = {{lm['l_nh']:.3f}} nH, C = {{lm['c_pf']:.3f}} pF  (Q = {{lm['q_factor']:.2f}})")
-    print(f"Matched |S11|(f0)     : {{lm['matched_s11_db_at_f0']:.2f}} dB  (VSWR {{lm['matched_vswr_at_f0']:.2f}}:1)")
+    print(f"Matched |S11|(f0)     : {{lm.get('matched_s11_display') or format(lm['matched_s11_db_at_f0'], '.2f') + ' dB'}}  (ideal, VSWR {{lm['matched_vswr_at_f0']:.2f}}:1)")
+    if float(lm.get("e24_l_nh", 0.0)) > 0.0 and float(lm.get("e24_c_pf", 0.0)) > 0.0:
+        print(f"Nearest E24 SMD       : L = {{lm['e24_l_nh']:g}} nH, C = {{lm['e24_c_pf']:g}} pF -> {{lm['e24_matched_s11_db_at_f0']:.2f}} dB  (VSWR {{lm['e24_matched_vswr_at_f0']:.2f}}:1)")
 
     if n_ports >= 2 and kpis.get("isolation_at_f0_db") is not None:
         print("-" * 74)

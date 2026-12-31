@@ -348,7 +348,13 @@ def build_touchstone_pdf_report(analysis: dict[str, Any], output_path: Path | st
                 f"{pc['type']} = {pc['value']:.3f} {pc['unit']}",
                 f"{l_match['l_nh']:.3f} nH / {l_match['c_pf']:.3f} pF",
                 f"{l_match['q_factor']:.2f}",
-                f"{l_match['matched_s11_db_at_f0']:.1f} dB / {l_match['matched_vswr_at_f0']:.2f}:1",
+                f"{l_match.get('matched_s11_display') or format(l_match['matched_s11_db_at_f0'], '.1f') + ' dB'} / {l_match['matched_vswr_at_f0']:.2f}:1"
+                + (
+                    f"  (E24: {l_match['e24_l_nh']:g} nH / {l_match['e24_c_pf']:g} pF -> "
+                    f"{l_match['e24_matched_s11_db_at_f0']:.1f} dB)"
+                    if l_match.get("e24_l_nh", 0.0) > 0 and l_match.get("e24_c_pf", 0.0) > 0
+                    else ""
+                ),
             ],
         ]
         lm_table = Table(

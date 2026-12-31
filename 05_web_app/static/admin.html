@@ -617,7 +617,7 @@
           });
           const data = await resp.json().catch(() => ({}));
           if (!resp.ok) throw new Error(data.detail || "Approval failed");
-          showBanner(`Approved! Generated 90-day Pro Access Code: ${data.access_code}`, false);
+          showBanner(`Approved! Extended 90-day Pro Access Code: ${data.access_code}`, false);
           await loadDashboard();
         } catch (err) {
           showBanner(err.message || "Could not approve submission.", true);
@@ -635,7 +635,8 @@
           });
           const data = await resp.json().catch(() => ({}));
           if (!resp.ok) throw new Error(data.detail || "Reject failed");
-          showBanner(`Marked submission ${submissionId} as rejected.`, false);
+          const revokedNote = data.revoked_code ? ` (revoked ${data.revoked_code})` : "";
+          showBanner(`Marked submission ${submissionId} as rejected${revokedNote}.`, false);
           await loadDashboard();
         } catch (err) {
           showBanner(err.message || "Could not reject submission.", true);
@@ -703,7 +704,7 @@
                 <div class="sub-meta">
                   <span>UTR: <code>${esc(s.utr)}</code></span>
                   <span>Submitted: ${esc(dateStr)} UTC</span>
-                  ${s.access_code ? `<span>Code: <code>${esc(s.access_code)}</code></span>` : ""}
+                  ${s.access_code ? `<span>${s.status === "rejected" ? "Revoked code" : (s.status === "pending" ? "24h provisional" : "Code")}: <code>${esc(s.access_code)}</code></span>` : ""}
                 </div>
               </div>
               <div class="sub-actions"></div>
@@ -735,7 +736,7 @@
               rejBtn.textContent = "Reject";
               rejBtn.addEventListener("click", () => rejectSubmission(s.submission_id, rejBtn));
               actions.appendChild(rejBtn);
-            } else if (s.access_code) {
+            } else if (s.status === "approved" && s.access_code) {
               const copyBtn = document.createElement("button");
               copyBtn.type = "button";
               copyBtn.className = "btn btn-sm btn-primary";
