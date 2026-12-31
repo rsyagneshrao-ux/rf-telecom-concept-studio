@@ -1590,7 +1590,9 @@
     el.upiEmailLabel.textContent = isStudent
       ? "College Email Address (.ac.in / .edu.in / .edu) or Gmail"
       : "Email Address (for receiving your 90-day Pro code)";
-    el.upiEmailInput.placeholder = isStudent ? "student@college.ac.in" : "you@example.com";
+    el.upiEmailInput.placeholder = isStudent
+      ? "you@college.ac.in (or Gmail + College ID/fee receipt)"
+      : "you@example.com (Gmail, work, or college email)";
     if (state.authUser && state.authUser.email && !el.upiEmailInput.value.trim()) {
       el.upiEmailInput.value = state.authUser.email;
     }
@@ -5384,7 +5386,7 @@
     if (el.authModalSub) {
       el.authModalSub.textContent =
         options.subtitle ||
-        "Your Pro plan, Projects, Custom Skills & Recent Chats stay linked to your email across devices and restarts.";
+        "For RF engineers, researchers, and students — your Pro plan, Projects, Custom Skills & Recent Chats stay linked to your email across devices and restarts.";
     }
     if (el.authSkipToUpiBtn) {
       el.authSkipToUpiBtn.classList.toggle("hidden", !state.pendingUpgradePlanAfterAuth);
