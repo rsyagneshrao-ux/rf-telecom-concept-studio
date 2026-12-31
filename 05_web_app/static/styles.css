@@ -4335,3 +4335,169 @@ label.skill-toggle-switch input[type="checkbox"]:focus-visible + span {
     height: 28px;
   }
 }
+
+/* ==========================================================================
+   Persistent Pro Status Pill, Expiry Banner, Cross-Device Restore & College Autocomplete
+   ========================================================================== */
+.pro-expiry-banner {
+  margin: 0 20px 8px;
+  padding: 10px 14px;
+  border-radius: 12px;
+  background: var(--amber-soft);
+  border: 1px solid var(--accent-border);
+  color: var(--text);
+  font-size: 0.82rem;
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px;
+}
+
+.pro-expiry-body {
+  flex: 1 1 260px;
+  min-width: 0;
+  color: var(--text);
+}
+
+.pro-expiry-actions {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  flex-shrink: 0;
+}
+
+.pro-expiry-renew-btn {
+  background: var(--accent);
+  border-color: var(--accent);
+  color: var(--accent-ink);
+  font-weight: 600;
+}
+
+.pro-expiry-renew-btn:hover {
+  background: var(--accent-hover);
+  border-color: var(--accent-hover);
+  color: var(--accent-ink);
+}
+
+.upgrade-chip.pro-active {
+  background: var(--accent-soft);
+  border-color: var(--accent-border);
+  color: var(--accent-strong);
+}
+
+.upgrade-chip.pro-provisional {
+  background: var(--emerald-soft);
+  border-color: rgba(52, 211, 153, 0.38);
+  color: var(--emerald);
+}
+
+.restore-pro-box {
+  margin-top: 6px;
+  padding: 14px 16px;
+  border-radius: 14px;
+  background: var(--accent-soft);
+  border: 1px solid var(--accent-border);
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+}
+
+.restore-pro-input {
+  flex: 1 1 auto;
+  font-family: var(--font-sans);
+  letter-spacing: 0;
+  text-transform: none;
+}
+
+.college-search-group {
+  position: relative;
+}
+
+.college-autocomplete-wrap {
+  position: relative;
+  width: 100%;
+}
+
+.college-autocomplete-list {
+  position: absolute;
+  left: 0;
+  right: 0;
+  top: calc(100% + 4px);
+  z-index: 40;
+  max-height: 220px;
+  overflow-y: auto;
+  background: var(--surface-elev);
+  border: 1px solid var(--accent-border);
+  border-radius: 11px;
+  box-shadow: var(--shadow-md);
+  padding: 4px;
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+}
+
+.college-option-btn {
+  width: 100%;
+  text-align: left;
+  cursor: pointer;
+  border: 1px solid transparent;
+  background: transparent;
+  color: var(--text);
+  border-radius: 8px;
+  padding: 7px 10px;
+  font-family: var(--font-sans);
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+  transition: background 0.12s ease, border-color 0.12s ease;
+}
+
+.college-option-btn:hover,
+.college-option-btn:focus-visible {
+  background: var(--accent-soft);
+  border-color: var(--accent-border);
+  outline: none;
+}
+
+.college-option-name {
+  font-size: 0.82rem;
+  font-weight: 600;
+  color: var(--text);
+}
+
+.college-option-meta {
+  font-size: 0.72rem;
+  color: var(--text-muted);
+  display: flex;
+  flex-wrap: wrap;
+  gap: 8px;
+}
+
+.college-option-domain {
+  font-family: var(--font-mono);
+  color: var(--accent-strong);
+}
+
+.email-verify-badge {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  font-size: 0.71rem;
+  font-weight: 600;
+  padding: 2px 8px;
+  border-radius: 999px;
+  margin-right: 6px;
+}
+
+.email-verify-badge.verified {
+  background: var(--emerald-soft);
+  color: var(--emerald);
+  border: 1px solid rgba(52, 211, 153, 0.36);
+}
+
+.email-verify-badge.manual {
+  background: var(--amber-soft);
+  color: var(--amber);
+  border: 1px solid var(--accent-border);
+}

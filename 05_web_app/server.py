@@ -230,6 +230,17 @@ class RedeemCodeRequest(BaseModel):
     code: str = Field(..., min_length=6, max_length=40)
 
 
+class RestoreProRequest(BaseModel):
+    identifier: str | None = Field(default=None, max_length=254)
+    code: str | None = Field(default=None, max_length=40)
+    email: str | None = Field(default=None, max_length=254)
+
+
+class CollegeVerifyEmailRequest(BaseModel):
+    email: str = Field(..., min_length=3, max_length=254)
+    college_name: str = Field(default="", max_length=200)
+
+
 class AdminLoginRequest(BaseModel):
     password: str = Field(..., min_length=1, max_length=200)
 
@@ -466,14 +477,33 @@ def _analyze_prompt_intent(message: str) -> dict[str, Any] | None:
     return None
 
 
-def _detect_exports(message: str) -> list[str]:
-    analysis = _analyze_prompt_intent(message)
+def _strip_attachment_filenames(
+    message: str,
+    ui_attachments: list[dict[str, Any]] | None = None,
+) -> str:
+    """Remove uploaded attachment filenames before export-intent detection so Free uploads of .docx/.csv/.pdf are never misclassified as export requests."""
+    cleaned = message or ""
+    if not ui_attachments:
+        return cleaned
+    for att in ui_attachments:
+        fname = str((att or {}).get("filename") or "").strip()
+        if fname:
+            cleaned = re.sub(re.escape(fname), " ", cleaned, flags=re.IGNORECASE)
+    return cleaned
+
+
+def _detect_exports(
+    message: str,
+    ui_attachments: list[dict[str, Any]] | None = None,
+) -> list[str]:
+    target_msg = _strip_attachment_filenames(message, ui_attachments)
+    analysis = _analyze_prompt_intent(target_msg)
     if analysis is not None and isinstance(analysis.get("requested_exports"), list):
         return [str(fmt) for fmt in analysis["requested_exports"] if fmt]
     router = _optional_import("01_explainer.model_router")
     if router is not None and hasattr(router, "detect_requested_exports"):
-        return list(router.detect_requested_exports(message))
-    return list(gemini_engine.detect_requested_exports(message))
+        return list(router.detect_requested_exports(target_msg))
+    return list(gemini_engine.detect_requested_exports(target_msg))
 
 
 def _is_export_only(message: str, formats: list[str]) -> bool:
@@ -1515,6 +1545,7 @@ def send_telegram_payment_alert(
     submission_id: str,
     admin_url: str,
     provisional_code: str | None = None,
+    college_name: str = "",
 ) -> bool:
     """Best-effort Telegram alert on new UPI payment submission (5s timeout, never raises)."""
     token = (os.getenv("TELEGRAM_BOT_TOKEN") or "").strip()
@@ -1527,8 +1558,10 @@ def send_telegram_payment_alert(
         "New RF Studio UPI Payment Request",
         f"Plan: {plan_label}",
         f"Email: {email}",
-        f"UTR: {utr}",
     ]
+    if college_name:
+        lines.append(f"College: {college_name}")
+    lines.append(f"UTR: {utr}")
     if provisional_code:
         lines.append(f"24h Provisional Code: {provisional_code}")
     lines.append(f"Submission: {submission_id}")
@@ -1553,6 +1586,153 @@ def send_telegram_payment_alert(
         return False
 
 
+def _set_pro_cookies(
+    resp: JSONResponse,
+    *,
+    code: str | None = None,
+    email: str | None = None,
+    max_age: int = plans.PRO_DURATION_DAYS * 86400,
+) -> None:
+    """Persist Pro code and paid email in SameSite=Lax cookies."""
+    clean_code = (code or "").strip().upper()
+    clean_email = (email or "").strip().lower()
+    if clean_code:
+        resp.set_cookie(
+            key="rf_pro_code",
+            value=clean_code,
+            max_age=max_age,
+            samesite="lax",
+            httponly=False,
+        )
+    if clean_email:
+        resp.set_cookie(
+            key="rf_pro_email",
+            value=clean_email,
+            max_age=max_age,
+            samesite="lax",
+            httponly=False,
+        )
+
+
+@app.get("/api/billing/status")
+def billing_status_endpoint(
+    request: Request,
+    code: str | None = Query(default=None),
+    email: str | None = Query(default=None),
+) -> JSONResponse:
+    resolved_code = (
+        (code or "").strip()
+        or (request.headers.get("X-Pro-Code") or "").strip()
+        or (request.cookies.get("rf_pro_code") or "").strip()
+        or None
+    )
+    resolved_email = (
+        (email or "").strip()
+        or (request.headers.get("X-Pro-Email") or "").strip()
+        or (request.cookies.get("rf_pro_email") or "").strip()
+        or None
+    )
+    status_info = billing_store.get_billing_status(code=resolved_code, email=resolved_email)
+    status_val = str(status_info.get("status") or "free")
+    pro_access = status_info.get("pro_access")
+    is_pro_active = status_val in ("active", "provisional") or bool(pro_access)
+    resolved_tier = plans.resolve_request_tier(
+        request.headers.get("X-Studio-Tier"),
+        pro_code_valid=is_pro_active,
+    )
+    payload: dict[str, Any] = {
+        "status": status_val,
+        "active_tier": status_info.get("active_tier") or resolved_tier,
+        "pro_access": pro_access,
+        "code": status_info.get("code"),
+        "email": status_info.get("email"),
+        "expires_at": status_info.get("expires_at"),
+        "expired_on": status_info.get("expired_on"),
+        "expired_message": status_info.get("expired_message"),
+        "days_remaining": status_info.get("days_remaining"),
+        "hours_remaining": status_info.get("hours_remaining"),
+        "is_provisional": bool(status_info.get("is_provisional")),
+    }
+    resp = JSONResponse(status_code=200, content=payload)
+    if is_pro_active and payload.get("code"):
+        cookie_age = (
+            billing_store.PROVISIONAL_HOURS * 3600
+            if payload["is_provisional"]
+            else plans.PRO_DURATION_DAYS * 86400
+        )
+        _set_pro_cookies(
+            resp,
+            code=str(payload["code"]),
+            email=str(payload.get("email") or resolved_email or ""),
+            max_age=cookie_age,
+        )
+    return resp
+
+
+@app.post("/api/billing/restore")
+def billing_restore_endpoint(req: RestoreProRequest) -> JSONResponse:
+    identifier = (
+        (req.identifier or "").strip()
+        or (req.code or "").strip()
+        or (req.email or "").strip()
+    )
+    if not identifier or "\x00" in identifier:
+        raise HTTPException(
+            status_code=400,
+            detail="Please enter your Pro Access Code (RFPRO-XXXX-XXXX) or paid email address.",
+        )
+
+    try:
+        result = billing_store.restore_pro_access(identifier)
+    except ValueError as exc:
+        msg = str(exc)
+        lower_msg = msg.lower()
+        status_code = 400 if ("revoked" in lower_msg or "invalid" in lower_msg or "enter" in lower_msg) else 404
+        raise HTTPException(status_code=status_code, detail=msg) from exc
+
+    status_val = str(result.get("status") or "").lower()
+
+    if result.get("restored"):
+        resp = JSONResponse(status_code=200, content=result)
+        _set_pro_cookies(
+            resp,
+            code=str(result.get("code") or ""),
+            email=str(result.get("email") or ""),
+            max_age=plans.PRO_DURATION_DAYS * 86400,
+        )
+        return resp
+
+    if status_val == "expired":
+        return JSONResponse(status_code=200, content=result)
+
+    detail_msg = (
+        result.get("detail")
+        or result.get("message")
+        or "No active Pro plan found for that code or email."
+    )
+    if status_val == "revoked":
+        raise HTTPException(status_code=400, detail=str(detail_msg))
+    raise HTTPException(status_code=404, detail=str(detail_msg))
+
+
+@app.get("/api/colleges/search")
+def colleges_search_endpoint(
+    q: str = Query(default="", max_length=120),
+    limit: int = Query(default=12, ge=1, le=50),
+) -> dict[str, Any]:
+    colleges_mod = _require_optional("05_web_app.indian_colleges", "Indian Colleges Directory")
+    matches = colleges_mod.search_colleges(q, limit=limit)
+    return {"query": q, "colleges": matches}
+
+
+@app.post("/api/colleges/verify-email")
+def colleges_verify_email_endpoint(req: CollegeVerifyEmailRequest) -> dict[str, Any]:
+    if "\x00" in req.email or "\x00" in req.college_name:
+        raise HTTPException(status_code=400, detail="Input must not contain null bytes.")
+    colleges_mod = _require_optional("05_web_app.indian_colleges", "Indian Colleges Directory")
+    return colleges_mod.verify_student_email(req.email, college_name=req.college_name)
+
+
 @app.post("/api/billing/submit-payment")
 async def billing_submit_payment(request: Request) -> JSONResponse:
     content_type = (request.headers.get("content-type") or "").lower()
@@ -1566,6 +1746,7 @@ async def billing_submit_payment(request: Request) -> JSONResponse:
     plan_type = "standard"
     email_val = ""
     utr_val = ""
+    college_name_val = ""
     proof_filename: str | None = None
     proof_bytes: bytes | None = None
 
@@ -1577,6 +1758,7 @@ async def billing_submit_payment(request: Request) -> JSONResponse:
         plan_type = fields.get("plan_type") or fields.get("plan") or "standard"
         email_val = fields.get("email") or ""
         utr_val = fields.get("utr") or ""
+        college_name_val = fields.get("college_name") or ""
     elif "application/json" in content_type:
         try:
             payload = json.loads(raw_body.decode("utf-8"))
@@ -1587,6 +1769,7 @@ async def billing_submit_payment(request: Request) -> JSONResponse:
         plan_type = str(payload.get("plan_type") or payload.get("plan") or "standard")
         email_val = str(payload.get("email") or "")
         utr_val = str(payload.get("utr") or "")
+        college_name_val = str(payload.get("college_name") or "")
         if payload.get("proof_base64") is not None and payload.get("proof_base64") != "":
             if not isinstance(payload.get("proof_base64"), str):
                 raise HTTPException(status_code=400, detail="proof_base64 must be a base64 string.")
@@ -1605,6 +1788,7 @@ async def billing_submit_payment(request: Request) -> JSONResponse:
             utr=utr_val,
             proof_filename=proof_filename,
             proof_bytes=proof_bytes,
+            college_name=college_name_val,
         )
     except ValueError as exc:
         raise HTTPException(status_code=400, detail=str(exc)) from exc
@@ -1624,19 +1808,18 @@ async def billing_submit_payment(request: Request) -> JSONResponse:
         submission_id=result["submission_id"],
         admin_url=admin_url,
         provisional_code=result.get("provisional_code"),
+        college_name=str(result.get("college_name") or college_name_val or ""),
     )
     result["telegram_notified"] = bool(telegram_sent)
 
     resp = JSONResponse(status_code=200, content=result)
     prov_code = result.get("provisional_code")
-    if prov_code:
-        resp.set_cookie(
-            key="rf_pro_code",
-            value=str(prov_code),
-            max_age=billing_store.PROVISIONAL_HOURS * 3600,
-            samesite="lax",
-            httponly=False,
-        )
+    _set_pro_cookies(
+        resp,
+        code=str(prov_code or ""),
+        email=str(result.get("email") or email_val or ""),
+        max_age=billing_store.PROVISIONAL_HOURS * 3600,
+    )
     return resp
 
 
@@ -1648,12 +1831,11 @@ def billing_redeem_code(req: RedeemCodeRequest) -> JSONResponse:
         raise HTTPException(status_code=400, detail=str(exc)) from exc
 
     resp = JSONResponse(status_code=200, content=result)
-    resp.set_cookie(
-        key="rf_pro_code",
-        value=result["code"],
+    _set_pro_cookies(
+        resp,
+        code=str(result.get("code") or ""),
+        email=str(result.get("email") or ""),
         max_age=plans.PRO_DURATION_DAYS * 86400,
-        samesite="lax",
-        httponly=False,
     )
     return resp
 
@@ -1779,7 +1961,7 @@ async def _handle_new_concept(
     topic_seed: str | None = None,
 ) -> dict[str, Any]:
     """Shared fast-chat-first pipeline for POST /api/generate, /api/chat, and /api/chat/upload."""
-    requested_exports = _detect_exports(message)
+    requested_exports = _detect_exports(message, ui_attachments)
     if requested_exports and not plans.has_feature(tier_id, "exports"):
         return JSONResponse(
             status_code=402,
@@ -2095,7 +2277,7 @@ async def _process_chat_turn(
     history = _load_chat_history(bundle_dir)
 
     prompt_analysis = _analyze_prompt_intent(msg)
-    requested_exports = _detect_exports(msg)
+    requested_exports = _detect_exports(msg, ui_attachments)
     if requested_exports and not plans.has_feature(tier, "exports"):
         return _upgrade_response(
             tier,

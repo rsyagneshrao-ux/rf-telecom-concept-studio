@@ -29,6 +29,7 @@ from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from typing import Any
 
+from . import indian_colleges
 from .plans import PRO_DURATION_DAYS, PRO_STANDARD_PRICE_INR, PRO_STUDENT_PRICE_INR
 
 PROVISIONAL_HOURS = 24
@@ -225,6 +226,22 @@ def _write_json_locked(path: Path, data: Any) -> None:
     tmp.replace(path)
 
 
+def _is_record_provisional(rec: dict[str, Any], remaining_sec: float) -> bool:
+    if "provisional" in rec and rec.get("provisional") is not None:
+        return bool(rec.get("provisional"))
+    note_l = str(rec.get("note") or "").lower()
+    try:
+        dur_days = int(rec.get("duration_days") or PRO_DURATION_DAYS)
+    except (TypeError, ValueError):
+        dur_days = PRO_DURATION_DAYS
+    code_u = str(rec.get("code") or "").strip().upper()
+    return (
+        ("provisional" in note_l)
+        or (dur_days <= 2)
+        or (code_u.startswith("RFPRO-PROV-") and remaining_sec <= 48 * 3600)
+    )
+
+
 def _build_active_code_info(rec: dict[str, Any], now: datetime) -> dict[str, Any] | None:
     if not rec or not rec.get("active"):
         return None
@@ -234,10 +251,7 @@ def _build_active_code_info(rec: dict[str, Any], now: datetime) -> dict[str, Any
     remaining_sec = (exp - now).total_seconds()
     days_left = max(1, int(remaining_sec // 86400) + 1)
     hours_left = max(1, int(math.ceil(remaining_sec / 3600.0)))
-    if "provisional" in rec:
-        is_provisional = bool(rec.get("provisional"))
-    else:
-        is_provisional = remaining_sec <= 48 * 3600
+    is_provisional = _is_record_provisional(rec, remaining_sec)
     return {
         "code": str(rec.get("code") or "").strip().upper(),
         "plan_type": rec.get("plan_type", "standard"),
@@ -251,16 +265,31 @@ def _build_active_code_info(rec: dict[str, Any], now: datetime) -> dict[str, Any
 
 def _enrich_submission_email_meta(sub: dict[str, Any]) -> dict[str, Any]:
     email_val = str(sub.get("email") or "").strip()
-    if email_val and (sub.get("is_college_email") is None or not sub.get("email_domain")):
-        check = validate_college_email(email_val)
+    college_val = str(sub.get("college_name") or "").strip() or None
+    if email_val:
+        ver = indian_colleges.verify_student_email(email_val, college_name=college_val)
         if sub.get("is_college_email") is None:
-            sub["is_college_email"] = check["is_college_email"]
+            sub["is_college_email"] = bool(ver["verified_domain"])
         if not sub.get("email_domain"):
-            sub["email_domain"] = check["domain"]
+            sub["email_domain"] = ver["domain"]
         if not sub.get("email_note"):
-            sub["email_note"] = check["note"]
+            sub["email_note"] = ver["message"]
+        if sub.get("college_verified") is None:
+            sub["college_verified"] = bool(ver["verified_domain"])
+        if not sub.get("verification_badge"):
+            sub["verification_badge"] = ver["badge"]
+        if not sub.get("college_name") and ver.get("matched_college"):
+            sub["college_name"] = ver["matched_college"]
     if sub.get("is_college_email") is None:
         sub["is_college_email"] = False
+    if sub.get("college_verified") is None:
+        sub["college_verified"] = bool(sub.get("is_college_email"))
+    if not sub.get("verification_badge"):
+        sub["verification_badge"] = (
+            "Verified College Domain" if sub.get("college_verified") else "Manual ID Review"
+        )
+    if sub.get("college_name") is None:
+        sub["college_name"] = ""
     return sub
 
 
@@ -397,18 +426,31 @@ def submit_payment(
     utr: str,
     proof_filename: str | None = None,
     proof_bytes: bytes | None = None,
+    college_name: str | None = None,
 ) -> dict[str, Any]:
     """Validate and record a direct UPI payment submission (Standard ₹299 or Student ₹49)."""
-    if "\x00" in (plan_type or "") or "\x00" in (email or "") or "\x00" in (utr or "") or "\x00" in (proof_filename or ""):
+    if (
+        "\x00" in (plan_type or "")
+        or "\x00" in (email or "")
+        or "\x00" in (utr or "")
+        or "\x00" in (proof_filename or "")
+        or "\x00" in (college_name or "")
+    ):
         raise ValueError("Input must not contain null bytes.")
     if len((email or "").strip()) > 254:
         raise ValueError("Email address exceeds maximum allowed length (254 characters).")
 
     norm_plan = normalize_plan_type(plan_type)
     email_clean = (email or "").strip()
+    college_clean = (college_name or "").strip()[:200]
     email_check = validate_college_email(email_clean)
     if not email_check["valid"]:
         raise ValueError(email_check["note"])
+    college_verify = indian_colleges.verify_student_email(email_clean, college_name=college_clean or None)
+    resolved_college_name = college_clean or str(college_verify.get("matched_college") or "")
+    college_verified = bool(college_verify.get("verified_domain"))
+    verification_badge = str(college_verify.get("badge") or ("Verified College Domain" if college_verified else "Manual ID Review"))
+    is_college_email = bool(college_verified or email_check["is_college_email"])
 
     utr_clean = re.sub(r"\s+", "", (utr or "").strip())
     if not _UTR_RE.match(utr_clean):
@@ -482,8 +524,11 @@ def submit_payment(
         "amount_inr": amount_inr,
         "email": email_clean,
         "email_domain": email_check["domain"],
-        "is_college_email": email_check["is_college_email"],
-        "email_note": email_check["note"],
+        "is_college_email": is_college_email,
+        "email_note": college_verify.get("message") or email_check["note"],
+        "college_name": resolved_college_name,
+        "college_verified": college_verified,
+        "verification_badge": verification_badge,
         "utr": utr_clean,
         "proof_stored_name": saved_proof_name,
         "proof_original_name": clean_orig_name or saved_proof_name,
@@ -556,8 +601,11 @@ def submit_payment(
         "plan_type": norm_plan,
         "amount_inr": amount_inr,
         "email": email_clean,
-        "is_college_email": email_check["is_college_email"],
-        "email_note": email_check["note"],
+        "is_college_email": is_college_email,
+        "email_note": college_verify.get("message") or email_check["note"],
+        "college_name": resolved_college_name,
+        "college_verified": college_verified,
+        "verification_badge": verification_badge,
         "utr": utr_clean,
         "proof_uploaded": bool(saved_proof_name),
         "storage_backend": "supabase" if synced_remote else "local",
@@ -1252,4 +1300,255 @@ def redeem_code(code: str) -> dict[str, Any]:
         "expires_at": rec.get("expires_at"),
         "days_remaining": days_left,
         "message": f"Pro Plan unlocked! Valid for {days_left} days.",
+    }
+
+
+# ---------------------------------------------------------------------------
+# Persistent Pro Status & Cross-Device Restore (Supabase Source-of-Truth)
+# ---------------------------------------------------------------------------
+
+
+def _evaluate_code_record(rec: dict[str, Any], now: datetime) -> dict[str, Any]:
+    """Evaluate a single ``pro_codes`` record into a normalized status payload."""
+    code_str = str(rec.get("code") or "").strip().upper() or None
+    email_str = str(rec.get("email") or "").strip() or None
+    expires_at_str = str(rec.get("expires_at") or "").strip() or None
+    exp = _parse_iso(expires_at_str)
+
+    if not rec.get("active"):
+        return {
+            "status": "revoked",
+            "active_tier": "free",
+            "pro_access": None,
+            "code": code_str,
+            "email": email_str,
+            "expires_at": expires_at_str,
+            "expired_on": None,
+            "expired_message": None,
+            "days_remaining": 0,
+            "hours_remaining": 0,
+            "is_provisional": False,
+        }
+
+    if exp is None or exp <= now:
+        expired_on = exp.strftime("%Y-%m-%d") if exp is not None else now.strftime("%Y-%m-%d")
+        return {
+            "status": "expired",
+            "active_tier": "free",
+            "pro_access": None,
+            "code": code_str,
+            "email": email_str,
+            "expires_at": expires_at_str,
+            "expired_on": expired_on,
+            "expired_message": f"Your 90-day Pro plan expired on {expired_on} — Renew",
+            "days_remaining": 0,
+            "hours_remaining": 0,
+            "is_provisional": False,
+        }
+
+    info = _build_active_code_info(rec, now)
+    is_provisional = bool(info["provisional"]) if info else False
+    days_left = int(info["days_remaining"]) if info else max(1, int((exp - now).total_seconds() // 86400) + 1)
+    hours_left = int(info["hours_remaining"]) if info else max(1, int(math.ceil((exp - now).total_seconds() / 3600.0)))
+    return {
+        "status": "provisional" if is_provisional else "active",
+        "active_tier": "pro",
+        "pro_access": info,
+        "code": code_str,
+        "email": email_str,
+        "expires_at": expires_at_str,
+        "expired_on": None,
+        "expired_message": None,
+        "days_remaining": days_left,
+        "hours_remaining": hours_left,
+        "is_provisional": is_provisional,
+    }
+
+
+def _select_best_code_record(records: list[dict[str, Any]], now: datetime) -> dict[str, Any] | None:
+    """Pick the highest-priority code record for an email (active > provisional > expired > revoked)."""
+    if not records:
+        return None
+
+    active_non_prov: list[tuple[datetime, dict[str, Any]]] = []
+    active_prov: list[tuple[datetime, dict[str, Any]]] = []
+    expired_recs: list[tuple[datetime, dict[str, Any]]] = []
+    revoked_recs: list[tuple[str, dict[str, Any]]] = []
+
+    for rec in records:
+        exp = _parse_iso(rec.get("expires_at"))
+        if not rec.get("active"):
+            revoked_recs.append((str(rec.get("created_at") or ""), rec))
+            continue
+        if exp is not None and exp > now:
+            rem = (exp - now).total_seconds()
+            if _is_record_provisional(rec, rem):
+                active_prov.append((exp, rec))
+            else:
+                active_non_prov.append((exp, rec))
+        else:
+            fallback_dt = exp or datetime(1970, 1, 1, tzinfo=timezone.utc)
+            expired_recs.append((fallback_dt, rec))
+
+    if active_non_prov:
+        active_non_prov.sort(key=lambda item: item[0], reverse=True)
+        return active_non_prov[0][1]
+    if active_prov:
+        active_prov.sort(key=lambda item: item[0], reverse=True)
+        return active_prov[0][1]
+    if expired_recs:
+        expired_recs.sort(key=lambda item: item[0], reverse=True)
+        return expired_recs[0][1]
+    if revoked_recs:
+        revoked_recs.sort(key=lambda item: item[0], reverse=True)
+        return revoked_recs[0][1]
+    return None
+
+
+def _lookup_code_record_source_of_truth(cleaned_code: str, cloud: Any | None) -> dict[str, Any] | None:
+    if cloud is not None:
+        reached, rec = cloud.lookup_pro_code(cleaned_code)
+        if reached and rec is not None:
+            return rec
+    with _STORE_LOCK:
+        codes = _read_json_list_locked(CODES_FILE)
+        return next((c for c in codes if str(c.get("code") or "").strip().upper() == cleaned_code), None)
+
+
+def _lookup_email_records_source_of_truth(cleaned_email: str, cloud: Any | None) -> list[dict[str, Any]]:
+    records: list[dict[str, Any]] = []
+    seen_codes: set[str] = set()
+    if cloud is not None and hasattr(cloud, "find_pro_codes_by_email"):
+        remote_recs = cloud.find_pro_codes_by_email(cleaned_email) or []
+        for rec in remote_recs:
+            c_key = str(rec.get("code") or "").strip().upper()
+            if c_key and c_key not in seen_codes:
+                seen_codes.add(c_key)
+                records.append(rec)
+    with _STORE_LOCK:
+        local_codes = _read_json_list_locked(CODES_FILE)
+    for rec in local_codes:
+        if str(rec.get("email") or "").strip().lower() != cleaned_email:
+            continue
+        c_key = str(rec.get("code") or "").strip().upper()
+        if c_key and c_key not in seen_codes:
+            seen_codes.add(c_key)
+            records.append(rec)
+    return records
+
+
+def get_billing_status(code: str | None = None, email: str | None = None) -> dict[str, Any]:
+    """Check persistent Pro status against Supabase ``pro_codes`` first, with local fallback."""
+    now = _utc_now()
+    cleaned_code = (code or "").strip().upper()
+    cleaned_email = (email or "").strip().lower()
+    cloud = _get_cloud_storage()
+
+    code_eval: dict[str, Any] | None = None
+    if cleaned_code and _CODE_RE.match(cleaned_code):
+        code_rec = _lookup_code_record_source_of_truth(cleaned_code, cloud)
+        if code_rec is not None:
+            code_eval = _evaluate_code_record(code_rec, now)
+            if code_eval["status"] in ("active", "provisional"):
+                if cloud is not None:
+                    _cache_active_code(cloud.supabase_url, cleaned_code, code_eval["pro_access"])
+                return code_eval
+            if cloud is not None:
+                _cache_active_code(cloud.supabase_url, cleaned_code, None)
+
+    if cleaned_email and _EMAIL_RE.match(cleaned_email):
+        email_recs = _lookup_email_records_source_of_truth(cleaned_email, cloud)
+        best_rec = _select_best_code_record(email_recs, now)
+        if best_rec is not None:
+            email_eval = _evaluate_code_record(best_rec, now)
+            if email_eval["status"] in ("active", "provisional"):
+                if cloud is not None and email_eval.get("code"):
+                    _cache_active_code(cloud.supabase_url, str(email_eval["code"]), email_eval["pro_access"])
+                return email_eval
+            if code_eval is None:
+                return email_eval
+
+    if code_eval is not None:
+        return code_eval
+
+    return {
+        "status": "free",
+        "active_tier": "free",
+        "pro_access": None,
+        "code": None,
+        "email": cleaned_email or None,
+        "expires_at": None,
+        "expired_on": None,
+        "expired_message": None,
+        "days_remaining": 0,
+        "hours_remaining": 0,
+        "is_provisional": False,
+    }
+
+
+def restore_pro_access(identifier: str) -> dict[str, Any]:
+    """Restore Pro membership using either an ``RFPRO-XXXX-XXXX`` code or paid email address."""
+    raw = (identifier or "").strip()
+    if not raw:
+        raise ValueError("Please enter your RFPRO-XXXX-XXXX access code or the email address used for payment.")
+    if "\x00" in raw:
+        raise ValueError("Input must not contain null bytes.")
+
+    now = _utc_now()
+    cloud = _get_cloud_storage()
+    rec: dict[str, Any] | None = None
+
+    upper_ident = raw.upper()
+    lower_ident = raw.lower()
+    if _CODE_RE.match(upper_ident):
+        rec = _lookup_code_record_source_of_truth(upper_ident, cloud)
+    elif _EMAIL_RE.match(lower_ident):
+        recs = _lookup_email_records_source_of_truth(lower_ident, cloud)
+        rec = _select_best_code_record(recs, now)
+    else:
+        raise ValueError("Enter a valid RFPRO-XXXX-XXXX access code or email address.")
+
+    if rec is None:
+        raise ValueError("No Pro membership found for that access code or email address.")
+
+    evaluated = _evaluate_code_record(rec, now)
+    status = evaluated["status"]
+
+    if status == "revoked":
+        raise ValueError("This Pro access code has been revoked and is no longer active.")
+
+    if status == "expired":
+        return {
+            "restored": False,
+            "status": "expired",
+            "code": evaluated["code"],
+            "email": evaluated["email"],
+            "expires_at": evaluated["expires_at"],
+            "expired_on": evaluated["expired_on"],
+            "expired_message": evaluated["expired_message"],
+        }
+
+    is_provisional = bool(evaluated["is_provisional"])
+    days_left = int(evaluated["days_remaining"])
+    hours_left = int(evaluated["hours_remaining"])
+    plan_type = str(rec.get("plan_type") or "standard")
+    if cloud is not None and evaluated.get("code"):
+        _cache_active_code(cloud.supabase_url, str(evaluated["code"]), evaluated["pro_access"])
+
+    message = (
+        f"Pro (24h Provisional) restored — {hours_left}h remaining while UPI verification completes."
+        if is_provisional
+        else f"Pro Plan restored! Valid for {days_left} days."
+    )
+    return {
+        "restored": True,
+        "status": status,
+        "code": evaluated["code"],
+        "email": evaluated["email"],
+        "expires_at": evaluated["expires_at"],
+        "days_remaining": days_left,
+        "hours_remaining": hours_left,
+        "is_provisional": is_provisional,
+        "plan_type": plan_type,
+        "message": message,
     }

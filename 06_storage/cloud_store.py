@@ -809,8 +809,9 @@ class StudioStorage:
                 accept="application/json",
                 prefer="return=representation",
             )
+            max_attempts = max(20, sum(len(cands) for cands, _ in field_specs) + 2)
             with httpx.Client(timeout=20.0) as client:
-                for _ in range(12):
+                for _ in range(max_attempts):
                     payload = self._build_row_for_table(table, field_specs, skip_none=skip_none)
                     if not payload:
                         return None
@@ -856,8 +857,9 @@ class StudioStorage:
                 accept="application/json",
                 prefer="return=representation",
             )
+            max_attempts = max(20, sum(len(cands) for cands, _ in field_specs) + 2)
             with httpx.Client(timeout=20.0) as client:
-                for _ in range(12):
+                for _ in range(max_attempts):
                     payload = self._build_row_for_table(table, field_specs, skip_none=skip_none)
                     if not payload:
                         return []
@@ -998,6 +1000,23 @@ class StudioStorage:
         if is_college is None:
             is_college = row.get("is_student_email")
 
+        college_name = str(
+            row.get("college_name")
+            or row.get("institution_name")
+            or row.get("college")
+            or ""
+        ).strip()
+        college_verified_raw = row.get("college_verified")
+        if college_verified_raw is None:
+            college_verified = bool(is_college) if is_college is not None else None
+        else:
+            college_verified = bool(college_verified_raw)
+        verification_badge = str(
+            row.get("verification_badge")
+            or row.get("college_badge")
+            or ""
+        ).strip()
+
         return {
             "id": raw_id,
             "submission_id": sub_id,
@@ -1008,6 +1027,9 @@ class StudioStorage:
             "email_domain": str(row.get("email_domain") or row.get("domain") or "").strip(),
             "is_college_email": bool(is_college) if is_college is not None else None,
             "email_note": str(row.get("email_note") or row.get("verification_note") or "").strip(),
+            "college_name": college_name,
+            "college_verified": college_verified,
+            "verification_badge": verification_badge,
             "utr": utr_str,
             "proof_stored_name": proof_stored_name,
             "proof_original_name": proof_orig,
@@ -1053,6 +1075,9 @@ class StudioStorage:
             (("is_college_email", "college_email", "is_student_email"), record.get("is_college_email")),
             (("email_domain", "domain"), record.get("email_domain")),
             (("email_note", "verification_note"), record.get("email_note")),
+            (("college_name", "institution_name", "college"), record.get("college_name") or None),
+            (("college_verified",), record.get("college_verified")),
+            (("verification_badge", "college_badge"), record.get("verification_badge") or None),
             (("created_at", "submitted_at"), record.get("created_at") or _utc_now_iso()),
         ]
 
@@ -1284,6 +1309,44 @@ class StudioStorage:
         """Fetch a single Pro Access Code row from ``pro_codes``."""
         _, rec = self.lookup_pro_code(code)
         return rec
+
+    def lookup_pro_codes_by_email(self, email: str) -> tuple[bool, list[dict[str, Any]]]:
+        """Look up ``pro_codes`` rows by email (case-insensitive, ordered by ``expires_at.desc``).
+
+        Returns ``(reached_remote, matching_records)``.
+        """
+        cleaned_email = (email or "").strip().lower()
+        if not self.configured or not cleaned_email:
+            return False, []
+        cols = self._introspect_table_columns("pro_codes")
+        email_col = (
+            self._resolve_column_name("pro_codes", ("email", "user_email", "assigned_email"), cols=cols)
+            or "email"
+        )
+        exp_col = self._resolve_column_name("pro_codes", ("expires_at", "expiry_at", "valid_until"), cols=cols)
+        params: dict[str, str] = {
+            email_col: f"ilike.{cleaned_email}",
+            "limit": "50",
+        }
+        if exp_col:
+            params["order"] = f"{exp_col}.desc"
+        rows = self._rest_select("pro_codes", params=params)
+        if rows is None:
+            return False, []
+        normalized = [self._normalize_pro_code_row(r) for r in rows]
+        exact_matches = [
+            rec for rec in normalized if str(rec.get("email") or "").strip().lower() == cleaned_email
+        ]
+        exact_matches.sort(
+            key=lambda item: (item.get("expires_at") or "", item.get("created_at") or ""),
+            reverse=True,
+        )
+        return True, exact_matches
+
+    def find_pro_codes_by_email(self, email: str) -> list[dict[str, Any]]:
+        """Query Supabase ``pro_codes`` by email (case-insensitive, ordered by ``expires_at.desc``)."""
+        _, matches = self.lookup_pro_codes_by_email(email)
+        return matches
 
     def mark_pro_code_redeemed(
         self,

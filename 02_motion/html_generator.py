@@ -1771,13 +1771,852 @@ def generate_interactive_html(concept: dict[str, Any]) -> str:
     ]);
   }}
 
+  // Engine 8: Dipole & Microstrip Patch Antenna Radiation
+  function drawDipolePatchRadiation(pal) {{
+    const lenLam = Math.max(0.1, Math.min(1.5, resolveParam(["electrical_length_lambda", "dipole_length_lambda"], 0, 0.5)));
+    const freqGhz = Math.max(0.2, Math.min(20.0, resolveParam(["frequency_ghz", "freq_ghz"], 1, 2.45)));
+    const isPatch = resolveParam(["antenna_mode", "patch_mode"], 2, 0) >= 0.5;
+
+    const omegaT = 2 * Math.PI * tNorm;
+    const lamMm = (C0 / (freqGhz * 1e9)) * 1e3;
+    const physLenMm = lenLam * lamMm;
+    const kL2 = Math.PI * lenLam;
+
+    function ePlanePattern(theta) {{
+      // theta measured from broadside (0 = broadside/zenith, +/-pi/2 = endfire)
+      if (isPatch) {{
+        // Broadside TM100 patch over ground plane: upper hemisphere radiates strongly
+        const cosT = Math.cos(theta);
+        if (cosT < 0) {{
+          return 0.08 * Math.abs(cosT);
+        }}
+        const sinT = Math.sin(theta);
+        const slotFactor = Math.abs(Math.cos(0.5 * Math.PI * Math.min(1.2, lenLam * 2.0) * sinT));
+        return Math.max(0, Math.min(1, slotFactor * Math.pow(cosT, 0.65)));
+      }}
+      // Thin-wire center-fed dipole: theta_axis = pi/2 - theta
+      const sinAxis = Math.cos(theta);
+      const cosAxis = Math.sin(theta);
+      if (Math.abs(sinAxis) < 1e-4) return 0;
+      const num = Math.cos(kL2 * cosAxis) - Math.cos(kL2);
+      return Math.abs(num / sinAxis);
+    }}
+
+    // Normalize dipole E-plane peak
+    let ePeak = 1e-6;
+    for (let i = 0; i <= 180; i += 1) {{
+      const th = -Math.PI + (2 * Math.PI * i) / 180;
+      const v = ePlanePattern(th);
+      if (v > ePeak) ePeak = v;
+    }}
+
+    const splitX = Math.floor(cssWidth * 0.52);
+    const padL = 20;
+    const padT = 34;
+    const padB = 28;
+    const wL = Math.max(150, splitX - padL - 12);
+    const hL = Math.max(140, cssHeight - padT - padB);
+    const cxL = padL + wL * 0.5;
+    const cyL = isPatch ? padT + hL * 0.72 : padT + hL * 0.5;
+    const maxR = Math.min(wL * 0.45, isPatch ? hL * 0.62 : hL * 0.44);
+
+    // Expanding electromagnetic wavefront rings weighted by pattern
+    const nRings = 5;
+    for (let rIdx = 0; rIdx < nRings; rIdx += 1) {{
+      const frac = ((rIdx / nRings) + tNorm) % 1.0;
+      const rr = 14 + frac * maxR;
+      const fade = Math.max(0.08, 1 - frac * 0.85);
+      const pol = Math.cos(2 * Math.PI * (frac * 2.0 - tNorm));
+      ctx.save();
+      ctx.strokeStyle = pol >= 0 ? pal.blue : pal.crimson;
+      ctx.globalAlpha = fade * 0.75;
+      ctx.lineWidth = 2.1;
+      ctx.beginPath();
+      const angStart = isPatch ? -Math.PI * 0.5 : -Math.PI;
+      const angEnd = isPatch ? Math.PI * 0.5 : Math.PI;
+      const steps = 96;
+      for (let i = 0; i <= steps; i += 1) {{
+        const th = angStart + ((angEnd - angStart) * i) / steps;
+        const gain = ePlanePattern(th) / ePeak;
+        const rMod = rr * (0.35 + 0.65 * gain);
+        const px = isPatch ? cxL + rMod * Math.sin(th) : cxL + rMod * Math.cos(th);
+        const py = isPatch ? cyL - rMod * Math.cos(th) : cyL - rMod * Math.sin(th);
+        if (i === 0) ctx.moveTo(px, py);
+        else ctx.lineTo(px, py);
+      }}
+      ctx.stroke();
+      ctx.restore();
+    }}
+
+    // Draw antenna geometry + oscillating current
+    const iPulse = Math.cos(omegaT);
+    if (isPatch) {{
+      const gndW = wL * 0.72;
+      const patW = wL * 0.42;
+      const subH = 18;
+      // Ground plane
+      ctx.fillStyle = pal.axis;
+      ctx.fillRect(cxL - gndW * 0.5, cyL + subH, gndW, 5);
+      // Dielectric substrate
+      ctx.fillStyle = pal.dark ? "rgba(56,189,248,0.18)" : "rgba(2,132,199,0.14)";
+      ctx.fillRect(cxL - gndW * 0.46, cyL, gndW * 0.92, subH);
+      // Copper patch
+      ctx.fillStyle = pal.amber;
+      ctx.fillRect(cxL - patW * 0.5, cyL - 4, patW, 5);
+      // Fringing E-field arcs at radiating edges
+      ctx.strokeStyle = iPulse >= 0 ? pal.crimson : pal.blue;
+      ctx.lineWidth = 2.2;
+      [-1, 1].forEach((side) => {{
+        const ex = cxL + side * patW * 0.5;
+        ctx.beginPath();
+        ctx.arc(ex, cyL + subH * 0.4, 12 + Math.abs(iPulse) * 6, -Math.PI * 0.85, Math.PI * 0.35);
+        ctx.stroke();
+      }});
+      // Oscillating surface current profile above patch
+      ctx.strokeStyle = pal.teal;
+      ctx.lineWidth = 2.4;
+      ctx.beginPath();
+      for (let i = 0; i <= 40; i += 1) {{
+        const u = i / 40;
+        const x = cxL - patW * 0.5 + u * patW;
+        const y = cyL - 10 - Math.sin(Math.PI * u) * iPulse * 24;
+        if (i === 0) ctx.moveTo(x, y);
+        else ctx.lineTo(x, y);
+      }}
+      ctx.stroke();
+      ctx.fillStyle = pal.text;
+      ctx.font = "600 11px sans-serif";
+      ctx.textAlign = "center";
+      ctx.fillText("Patch TM100 Fringing Slots & GND", cxL, cyL + subH + 20);
+    }} else {{
+      const rodHalf = Math.min(hL * 0.36, 48 + lenLam * 52);
+      // Dipole metallic arms
+      ctx.strokeStyle = pal.amber;
+      ctx.lineWidth = 5;
+      ctx.beginPath();
+      ctx.moveTo(cxL, cyL - rodHalf);
+      ctx.lineTo(cxL, cyL - 5);
+      ctx.moveTo(cxL, cyL + 5);
+      ctx.lineTo(cxL, cyL + rodHalf);
+      ctx.stroke();
+      // Feed point
+      ctx.fillStyle = pal.crimson;
+      ctx.beginPath();
+      ctx.arc(cxL, cyL, 4.5, 0, 2 * Math.PI);
+      ctx.fill();
+      // Standing-wave current distribution I(z,t) overlaid along dipole
+      ctx.strokeStyle = pal.teal;
+      ctx.lineWidth = 2.6;
+      ctx.beginPath();
+      for (let i = 0; i <= 60; i += 1) {{
+        const u = -1 + (2 * i) / 60; // -1..+1
+        const z = u * (lenLam * 0.5);
+        const curr = Math.sin(Math.PI * (lenLam - 2 * Math.abs(z))) * iPulse;
+        const x = cxL + curr * 32;
+        const y = cyL - u * rodHalf;
+        if (i === 0) ctx.moveTo(x, y);
+        else ctx.lineTo(x, y);
+      }}
+      ctx.stroke();
+      // Tip charge signs
+      ctx.fillStyle = iPulse >= 0 ? pal.crimson : pal.blue;
+      ctx.font = "700 13px sans-serif";
+      ctx.textAlign = "center";
+      ctx.fillText(iPulse >= 0 ? "+" : "\u2212", cxL, cyL - rodHalf - 8);
+      ctx.fillStyle = iPulse >= 0 ? pal.blue : pal.crimson;
+      ctx.fillText(iPulse >= 0 ? "\u2212" : "+", cxL, cyL + rodHalf + 16);
+    }}
+
+    // Right panel: Polar E-Plane & H-Plane Radiation Pattern
+    const pcx = splitX + (cssWidth - splitX) * 0.5;
+    const pcy = padT + hL * 0.52;
+    const prad = Math.min((cssWidth - splitX) * 0.40, hL * 0.44);
+
+    ctx.strokeStyle = pal.grid;
+    ctx.lineWidth = 1;
+    [0.33, 0.66, 1.0].forEach((rr) => {{
+      ctx.beginPath();
+      ctx.arc(pcx, pcy, prad * rr, 0, 2 * Math.PI);
+      ctx.stroke();
+    }});
+    ctx.beginPath();
+    ctx.moveTo(pcx - prad - 6, pcy);
+    ctx.lineTo(pcx + prad + 6, pcy);
+    ctx.moveTo(pcx, pcy - prad - 6);
+    ctx.lineTo(pcx, pcy + prad + 6);
+    ctx.stroke();
+
+    // H-plane pattern (dashed teal)
+    ctx.save();
+    ctx.strokeStyle = pal.teal;
+    ctx.lineWidth = 1.9;
+    ctx.setLineDash([5, 4]);
+    ctx.beginPath();
+    for (let i = 0; i <= 180; i += 1) {{
+      const th = -Math.PI + (2 * Math.PI * i) / 180;
+      const hGain = isPatch ? (Math.cos(th) > 0 ? Math.cos(th) : 0.08 * Math.abs(Math.cos(th))) : 0.88;
+      const r = prad * hGain;
+      const px = isPatch ? pcx + r * Math.sin(th) : pcx + r * Math.cos(th);
+      const py = isPatch ? pcy - r * Math.cos(th) : pcy - r * Math.sin(th);
+      if (i === 0) ctx.moveTo(px, py);
+      else ctx.lineTo(px, py);
+    }}
+    ctx.closePath();
+    ctx.stroke();
+    ctx.restore();
+
+    // E-plane pattern (solid crimson + soft fill)
+    ctx.save();
+    ctx.beginPath();
+    for (let i = 0; i <= 240; i += 1) {{
+      const th = -Math.PI + (2 * Math.PI * i) / 240;
+      const gain = ePlanePattern(th) / ePeak;
+      const r = prad * gain;
+      const px = isPatch ? pcx + r * Math.sin(th) : pcx + r * Math.cos(th);
+      const py = isPatch ? pcy - r * Math.cos(th) : pcy - r * Math.sin(th);
+      if (i === 0) ctx.moveTo(px, py);
+      else ctx.lineTo(px, py);
+    }}
+    ctx.closePath();
+    ctx.fillStyle = pal.dark ? "rgba(248,113,113,0.18)" : "rgba(220,38,38,0.12)";
+    ctx.fill();
+    ctx.strokeStyle = pal.crimson;
+    ctx.lineWidth = 2.4;
+    ctx.stroke();
+    ctx.restore();
+
+    // Rotating far-field probe ray
+    const probeTh = -Math.PI + 2 * Math.PI * tNorm;
+    const probeGain = ePlanePattern(probeTh) / ePeak;
+    const pr = prad * probeGain;
+    const ppx = isPatch ? pcx + pr * Math.sin(probeTh) : pcx + pr * Math.cos(probeTh);
+    const ppy = isPatch ? pcy - pr * Math.cos(probeTh) : pcy - pr * Math.sin(probeTh);
+    ctx.strokeStyle = pal.blue;
+    ctx.lineWidth = 2.0;
+    ctx.beginPath();
+    ctx.moveTo(pcx, pcy);
+    ctx.lineTo(ppx, ppy);
+    ctx.stroke();
+    ctx.fillStyle = pal.blue;
+    ctx.beginPath();
+    ctx.arc(ppx, ppy, 4.5, 0, 2 * Math.PI);
+    ctx.fill();
+
+    ctx.fillStyle = pal.text;
+    ctx.font = "700 12px sans-serif";
+    ctx.textAlign = "left";
+    ctx.fillText(isPatch ? "Microstrip Patch Current & Wavefronts" : "Oscillating Dipole I(z,t) & Wavefronts", padL, 20);
+    ctx.textAlign = "center";
+    ctx.fillText("E-Plane (solid) & H-Plane (dashed)", pcx, 20);
+
+    // Directivity & radiation resistance estimates
+    const dirDbi = isPatch
+      ? 6.6 + 0.8 * Math.min(1.0, lenLam)
+      : (lenLam <= 0.25 ? 1.76 : lenLam <= 0.65 ? 2.15 + (lenLam - 0.5) * 1.4 : lenLam <= 1.25 ? 2.36 + (lenLam - 0.65) * 4.5 : 3.2);
+    const rRad = isPatch
+      ? 50.0
+      : (lenLam < 0.25 ? 20 * Math.pow(Math.PI * lenLam, 2) : Math.abs(lenLam - 0.5) < 0.08 ? 73.1 : 73.1 * Math.pow(lenLam / 0.5, 1.45));
+    const hpbw = isPatch ? 68.0 : Math.max(32, 78.0 * (0.5 / Math.max(0.25, lenLam)));
+
+    renderTelemetry([
+      {{ label: "Radiator Mode", value: isPatch ? "Patch (TM100)" : "Dipole", sub: `L = ${{lenLam.toFixed(2)}} \u03bb` }},
+      {{ label: "Directivity D", value: `${{dirDbi.toFixed(2)}} dBi`, sub: isPatch ? "Broadside lobe" : "Omnidirectional H" }},
+      {{ label: "Rad. Resistance", value: `${{rRad.toFixed(1)}} \u03a9`, sub: isPatch ? "Inset-matched" : "Feedpoint R_rad" }},
+      {{ label: "E-Plane HPBW", value: `${{hpbw.toFixed(0)}}\u00b0`, sub: "-3 dB beamwidth" }},
+      {{ label: "Wavelength \u03bb0", value: `${{lamMm.toFixed(1)}} mm`, sub: `f=${{freqGhz.toFixed(2)}} GHz` }},
+      {{ label: "Physical Length", value: `${{physLenMm.toFixed(1)}} mm`, sub: `${{lenLam.toFixed(2)}} \u03bb0` }}
+    ]);
+  }}
+
+  // Engine 9: Circular Polarization (RHCP / LHCP) Helix & Lissajous Tip
+  function drawCircularPolarization(pal) {{
+    const phaseLagDeg = resolveParam(["phase_lag_deg", "delta_phi_deg"], 0, -90);
+    const ampRatio = Math.max(0.1, Math.min(2.0, resolveParam(["amp_ratio", "ey_over_ex"], 1, 1.0)));
+    const freqGhz = Math.max(0.2, Math.min(30.0, resolveParam(["frequency_ghz", "freq_ghz"], 2, 1.575)));
+
+    const dPhi = (phaseLagDeg * Math.PI) / 180;
+    const omegaT = 2 * Math.PI * tNorm;
+    const lamMm = (C0 / (freqGhz * 1e9)) * 1e3;
+
+    // Exact Axial Ratio from orthogonal amplitudes Ex=1, Ey=ampRatio, phase lag dPhi
+    const ex = 1.0;
+    const ey = ampRatio;
+    const s0 = ex * ex + ey * ey;
+    const disc = Math.sqrt(Math.pow(ex * ex - ey * ey, 2) + Math.pow(2 * ex * ey * Math.cos(dPhi), 2));
+    const majorSq = 0.5 * (s0 + disc);
+    const minorSq = Math.max(1e-8, 0.5 * (s0 - disc));
+    const arLin = Math.sqrt(majorSq / minorSq);
+    const arDb = Math.min(40, 20 * Math.log10(arLin));
+    const xpdDb = arLin > 1.005 ? Math.min(45, 20 * Math.log10((arLin + 1) / (arLin - 1))) : 45.0;
+
+    const sinPhi = Math.sin(dPhi);
+    let sense = "Linear";
+    if (Math.abs(sinPhi) >= 0.12 && arDb < 18) {{
+      if (arDb <= 1.5) {{
+        sense = sinPhi < 0 ? "RHCP (Pure)" : "LHCP (Pure)";
+      }} else {{
+        sense = sinPhi < 0 ? "RH Elliptical" : "LH Elliptical";
+      }}
+    }}
+
+    const splitX = Math.floor(cssWidth * 0.58);
+    const padL = 24;
+    const padT = 36;
+    const padB = 30;
+    const wH = Math.max(160, splitX - padL - 12);
+    const hH = Math.max(140, cssHeight - padT - padB);
+
+    // 3D Isometric projection along +z
+    const zStartX = padL + 22;
+    const zEndX = padL + wH - 18;
+    const zStartY = padT + hH * 0.58;
+    const zEndY = padT + hH * 0.44;
+    const scaleE = Math.min(wH * 0.16, hH * 0.28) / Math.max(1.0, ampRatio * 0.85);
+
+    function isoPt(zNorm, vx, vy) {{
+      const bx = zStartX + zNorm * (zEndX - zStartX);
+      const by = zStartY + zNorm * (zEndY - zStartY);
+      // vx -> vertical up, vy -> isometric oblique depth
+      return {{
+        x: bx + vy * scaleE * 0.55,
+        y: by - vx * scaleE + vy * scaleE * 0.32
+      }};
+    }}
+
+    // Propagation axis +z
+    ctx.strokeStyle = pal.axis;
+    ctx.lineWidth = 1.6;
+    ctx.beginPath();
+    ctx.moveTo(zStartX, zStartY);
+    ctx.lineTo(zEndX, zEndY);
+    ctx.stroke();
+
+    const nPts = 180;
+    const nWaves = 2.0;
+
+    // Ex(z,t) component (dashed blue)
+    ctx.save();
+    ctx.strokeStyle = pal.blue;
+    ctx.lineWidth = 1.5;
+    ctx.setLineDash([5, 4]);
+    ctx.beginPath();
+    for (let i = 0; i <= nPts; i += 1) {{
+      const zn = i / nPts;
+      const vx = ex * Math.cos(omegaT - 2 * Math.PI * nWaves * zn);
+      const pt = isoPt(zn, vx, 0);
+      if (i === 0) ctx.moveTo(pt.x, pt.y);
+      else ctx.lineTo(pt.x, pt.y);
+    }}
+    ctx.stroke();
+    ctx.restore();
+
+    // Ey(z,t) component (dashed teal)
+    ctx.save();
+    ctx.strokeStyle = pal.teal;
+    ctx.lineWidth = 1.5;
+    ctx.setLineDash([4, 4]);
+    ctx.beginPath();
+    for (let i = 0; i <= nPts; i += 1) {{
+      const zn = i / nPts;
+      const vy = ey * Math.cos(omegaT - 2 * Math.PI * nWaves * zn + dPhi);
+      const pt = isoPt(zn, 0, vy);
+      if (i === 0) ctx.moveTo(pt.x, pt.y);
+      else ctx.lineTo(pt.x, pt.y);
+    }}
+    ctx.stroke();
+    ctx.restore();
+
+    // Vector spokes from z-axis to rotating helix tip
+    ctx.strokeStyle = pal.amber;
+    ctx.lineWidth = 1.3;
+    const nSpokes = 24;
+    for (let i = 0; i <= nSpokes; i += 1) {{
+      const zn = i / nSpokes;
+      const ang = omegaT - 2 * Math.PI * nWaves * zn;
+      const vx = ex * Math.cos(ang);
+      const vy = ey * Math.cos(ang + dPhi);
+      const p0 = isoPt(zn, 0, 0);
+      const p1 = isoPt(zn, vx, vy);
+      ctx.beginPath();
+      ctx.moveTo(p0.x, p0.y);
+      ctx.lineTo(p1.x, p1.y);
+      ctx.stroke();
+    }}
+
+    // Total E-field helix curve (bold crimson)
+    ctx.strokeStyle = pal.crimson;
+    ctx.lineWidth = 2.8;
+    ctx.beginPath();
+    for (let i = 0; i <= nPts; i += 1) {{
+      const zn = i / nPts;
+      const ang = omegaT - 2 * Math.PI * nWaves * zn;
+      const vx = ex * Math.cos(ang);
+      const vy = ey * Math.cos(ang + dPhi);
+      const pt = isoPt(zn, vx, vy);
+      if (i === 0) ctx.moveTo(pt.x, pt.y);
+      else ctx.lineTo(pt.x, pt.y);
+    }}
+    ctx.stroke();
+
+    // Right panel: End-on Lissajous Polarization Ellipse at z=0
+    const lcx = splitX + (cssWidth - splitX) * 0.5;
+    const lcy = padT + hH * 0.52;
+    const lrad = Math.min((cssWidth - splitX) * 0.36, hH * 0.38) / Math.max(1.0, ampRatio);
+
+    ctx.strokeStyle = pal.grid;
+    ctx.lineWidth = 1;
+    ctx.beginPath();
+    ctx.arc(lcx, lcy, lrad, 0, 2 * Math.PI);
+    ctx.stroke();
+
+    ctx.strokeStyle = pal.axis;
+    ctx.beginPath();
+    ctx.moveTo(lcx - lrad * Math.max(1, ampRatio) - 10, lcy);
+    ctx.lineTo(lcx + lrad * Math.max(1, ampRatio) + 10, lcy);
+    ctx.moveTo(lcx, lcy - lrad - 10);
+    ctx.lineTo(lcx, lcy + lrad + 10);
+    ctx.stroke();
+
+    // Traced ellipse
+    ctx.strokeStyle = pal.crimson;
+    ctx.lineWidth = 2.2;
+    ctx.beginPath();
+    for (let i = 0; i <= 120; i += 1) {{
+      const a = (2 * Math.PI * i) / 120;
+      const px = lcx + ey * Math.cos(a + dPhi) * lrad;
+      const py = lcy - ex * Math.cos(a) * lrad;
+      if (i === 0) ctx.moveTo(px, py);
+      else ctx.lineTo(px, py);
+    }}
+    ctx.closePath();
+    ctx.stroke();
+
+    // Instantaneous rotating vector tip at z=0
+    const curEx = ex * Math.cos(omegaT);
+    const curEy = ey * Math.cos(omegaT + dPhi);
+    const tipX = lcx + curEy * lrad;
+    const tipY = lcy - curEx * lrad;
+
+    // Projection dashed lines
+    ctx.save();
+    ctx.setLineDash([3, 3]);
+    ctx.strokeStyle = pal.blue;
+    ctx.beginPath();
+    ctx.moveTo(lcx, tipY);
+    ctx.lineTo(tipX, tipY);
+    ctx.stroke();
+    ctx.strokeStyle = pal.teal;
+    ctx.beginPath();
+    ctx.moveTo(tipX, lcy);
+    ctx.lineTo(tipX, tipY);
+    ctx.stroke();
+    ctx.restore();
+
+    ctx.strokeStyle = pal.amber;
+    ctx.lineWidth = 2.8;
+    ctx.beginPath();
+    ctx.moveTo(lcx, lcy);
+    ctx.lineTo(tipX, tipY);
+    ctx.stroke();
+    ctx.fillStyle = pal.amber;
+    ctx.beginPath();
+    ctx.arc(tipX, tipY, 5.5, 0, 2 * Math.PI);
+    ctx.fill();
+
+    ctx.fillStyle = pal.text;
+    ctx.font = "700 12px sans-serif";
+    ctx.textAlign = "left";
+    ctx.fillText("3D Rotating E-Field Helix along +z", padL, 20);
+    ctx.textAlign = "center";
+    ctx.fillText(`Lissajous Tip (${{sense}})`, lcx, 20);
+    ctx.fillStyle = pal.axis;
+    ctx.font = "600 10.5px sans-serif";
+    ctx.fillText("Ey (horizontal) vs Ex (vertical)", lcx, cssHeight - 10);
+
+    renderTelemetry([
+      {{ label: "Polarization Sense", value: sense, sub: `\u0394\u03c6 = ${{phaseLagDeg.toFixed(0)}}\u00b0` }},
+      {{ label: "Axial Ratio (AR)", value: `${{arDb.toFixed(2)}} dB`, sub: "0 dB = pure CP" }},
+      {{ label: "Amplitude Ratio", value: `${{ampRatio.toFixed(2)}}`, sub: "Ey / Ex" }},
+      {{ label: "Cross-Pol XPD", value: `${{xpdDb.toFixed(1)}} dB`, sub: "Pol isolation" }},
+      {{ label: "Carrier Freq", value: `${{freqGhz.toFixed(3)}} GHz`, sub: "RF carrier" }},
+      {{ label: "Wavelength \u03bb0", value: `${{lamMm.toFixed(1)}} mm`, sub: "Helix pitch" }}
+    ]);
+  }}
+
+  // Engine 10: OFDM Orthogonal Sinc Subcarriers + Time-Domain IFFT & Cyclic Prefix
+  function drawOfdmSubcarriers(pal) {{
+    const nSc = Math.max(4, Math.min(16, Math.round(resolveParam(["num_subcarriers", "n_sc"], 0, 8))));
+    const dfKhz = Math.max(15, Math.min(120, resolveParam(["subcarrier_spacing_khz", "df_khz"], 1, 30)));
+    const cpPct = Math.max(0, Math.min(25, resolveParam(["cp_ratio_pct", "cp_pct"], 2, 7)));
+
+    const tuUs = 1000.0 / dfKhz;
+    const tcpUs = tuUs * (cpPct / 100.0);
+    const tsymUs = tuUs + tcpUs;
+    const bwKhz = nSc * dfKhz;
+
+    const padL = 46;
+    const padR = 20;
+    const padT = 30;
+    const gapY = 34;
+    const padB = 26;
+    const panelW = Math.max(180, cssWidth - padL - padR);
+    const panelH = Math.max(95, (cssHeight - padT - gapY - padB) * 0.5);
+
+    const topY = padT;
+    const botY = padT + panelH + gapY;
+
+    // Top Panel: Frequency-Domain Orthogonal Sinc Subcarriers
+    drawGrid(padL, topY, panelW, panelH, Math.min(12, nSc + 2), 3, pal);
+    const fMin = -1.5;
+    const fMax = nSc + 0.5;
+    const fToX = (f) => padL + ((f - fMin) / (fMax - fMin)) * panelW;
+    const sToY = (s) => topY + panelH - 8 - s * (panelH - 18);
+
+    const scColors = [pal.blue, pal.crimson, pal.teal, pal.amber, pal.violet];
+    const activeSc = Math.floor(tNorm * nSc) % nSc;
+
+    for (let k = 0; k < nSc; k += 1) {{
+      const isAct = k === activeSc;
+      ctx.save();
+      ctx.strokeStyle = scColors[k % scColors.length];
+      ctx.lineWidth = isAct ? 2.8 : 1.35;
+      ctx.globalAlpha = isAct ? 1.0 : 0.62;
+      ctx.beginPath();
+      const steps = 160;
+      for (let i = 0; i <= steps; i += 1) {{
+        const f = fMin + ((fMax - fMin) * i) / steps;
+        const xArg = Math.PI * (f - k);
+        const sincVal = Math.abs(xArg) < 1e-5 ? 1.0 : Math.abs(Math.sin(xArg) / xArg);
+        const px = fToX(f);
+        const py = sToY(sincVal);
+        if (i === 0) ctx.moveTo(px, py);
+        else ctx.lineTo(px, py);
+      }}
+      ctx.stroke();
+      ctx.restore();
+
+      // Orthogonality peak dot at f = k
+      const pkX = fToX(k);
+      ctx.fillStyle = isAct ? pal.crimson : pal.text;
+      ctx.beginPath();
+      ctx.arc(pkX, sToY(1.0), isAct ? 4.5 : 2.5, 0, 2 * Math.PI);
+      ctx.fill();
+    }}
+
+    // Zero-crossing highlight vertical line at active subcarrier
+    const actX = fToX(activeSc);
+    ctx.save();
+    ctx.strokeStyle = pal.crimson;
+    ctx.lineWidth = 1.4;
+    ctx.setLineDash([4, 3]);
+    ctx.beginPath();
+    ctx.moveTo(actX, topY);
+    ctx.lineTo(actX, topY + panelH);
+    ctx.stroke();
+    ctx.restore();
+
+    ctx.fillStyle = pal.text;
+    ctx.font = "700 12px sans-serif";
+    ctx.textAlign = "left";
+    ctx.fillText(`Frequency Domain: ${{nSc}} Orthogonal Sinc Subcarriers (\u0394f = ${{dfKhz.toFixed(0)}} kHz, Zero ICI at Peaks)`, padL, topY - 10);
+
+    // Bottom Panel: Time-Domain IFFT Composite Symbol + Cyclic Prefix
+    drawGrid(padL, botY, panelW, panelH, 8, 4, pal);
+    const cpFrac = cpPct / (100.0 + cpPct);
+    const cpW = panelW * cpFrac;
+    const tailX = padL + panelW - cpW;
+
+    // Shaded Cyclic Prefix (start) and Copied Tail (end)
+    if (cpW > 2) {{
+      ctx.fillStyle = pal.dark ? "rgba(251,191,36,0.18)" : "rgba(217,119,6,0.14)";
+      ctx.fillRect(padL, botY, cpW, panelH);
+      ctx.fillStyle = pal.dark ? "rgba(45,212,191,0.18)" : "rgba(13,148,136,0.14)";
+      ctx.fillRect(tailX, botY, cpW, panelH);
+
+      ctx.strokeStyle = pal.amber;
+      ctx.lineWidth = 1.5;
+      ctx.beginPath();
+      ctx.moveTo(padL + cpW, botY);
+      ctx.lineTo(padL + cpW, botY + panelH);
+      ctx.stroke();
+    }}
+
+    // Zero baseline
+    const yMidB = botY + panelH * 0.5;
+    ctx.strokeStyle = pal.axis;
+    ctx.lineWidth = 1;
+    ctx.beginPath();
+    ctx.moveTo(padL, yMidB);
+    ctx.lineTo(padL + panelW, yMidB);
+    ctx.stroke();
+
+    // Synthesize deterministic QPSK-modulated IFFT composite waveform with CP
+    const phaseShift = 2 * Math.PI * tNorm;
+    let peakSq = 0;
+    let sumSq = 0;
+    const nTime = 220;
+    const samples = [];
+    for (let i = 0; i <= nTime; i += 1) {{
+      const u = i / nTime; // 0..1 over Tsym = Tcp + Tu
+      // Map u in [0, cpFrac) to tail of useful symbol [1 - cpFrac/(1-cpFrac), 1)
+      const uUseful = u < cpFrac
+        ? 1.0 - (cpFrac - u) / Math.max(1e-6, 1.0 - cpFrac)
+        : (u - cpFrac) / Math.max(1e-6, 1.0 - cpFrac);
+      let sVal = 0;
+      for (let k = 0; k < nSc; k += 1) {{
+        const symPhi = ((k * 3 + 1) % 4) * (Math.PI * 0.5) + phaseShift;
+        sVal += Math.cos(2 * Math.PI * (k + 1) * uUseful + symPhi);
+      }}
+      sVal /= Math.sqrt(nSc);
+      samples.push(sVal);
+      const sq = sVal * sVal;
+      if (sq > peakSq) peakSq = sq;
+      sumSq += sq;
+    }}
+    const avgSq = Math.max(1e-6, sumSq / samples.length);
+    const paprDb = 10 * Math.log10(peakSq / avgSq);
+    const maxAbs = Math.max(1.5, Math.sqrt(peakSq));
+
+    ctx.strokeStyle = pal.blue;
+    ctx.lineWidth = 2.4;
+    ctx.beginPath();
+    for (let i = 0; i <= nTime; i += 1) {{
+      const px = padL + (i / nTime) * panelW;
+      const py = yMidB - (samples[i] / (maxAbs * 1.15)) * (panelH * 0.45);
+      if (i === 0) ctx.moveTo(px, py);
+      else ctx.lineTo(px, py);
+    }}
+    ctx.stroke();
+
+    // Animated time cursor
+    const tCurX = padL + tNorm * panelW;
+    ctx.strokeStyle = pal.crimson;
+    ctx.lineWidth = 1.8;
+    ctx.beginPath();
+    ctx.moveTo(tCurX, botY);
+    ctx.lineTo(tCurX, botY + panelH);
+    ctx.stroke();
+
+    ctx.fillStyle = pal.text;
+    ctx.font = "700 12px sans-serif";
+    ctx.textAlign = "left";
+    ctx.fillText("Time Domain: IFFT Composite Symbol s(t) + Cyclic Prefix Guard Interval", padL, botY - 10);
+    if (cpW > 24) {{
+      ctx.fillStyle = pal.amber;
+      ctx.font = "700 10.5px sans-serif";
+      ctx.fillText("CP", padL + 4, botY + 14);
+      ctx.fillStyle = pal.teal;
+      ctx.fillText("Tail", tailX + 4, botY + 14);
+    }}
+
+    renderTelemetry([
+      {{ label: "Subcarriers N_sc", value: `${{nSc}}`, sub: `BW = ${{bwKhz.toFixed(0)}} kHz` }},
+      {{ label: "Spacing \u0394f", value: `${{dfKhz.toFixed(0)}} kHz`, sub: "Orthogonal 1/Tu" }},
+      {{ label: "Useful Symbol Tu", value: `${{tuUs.toFixed(1)}} \u03bcs`, sub: "IFFT duration" }},
+      {{ label: "Cyclic Prefix Tcp", value: `${{tcpUs.toFixed(2)}} \u03bcs`, sub: `${{cpPct.toFixed(0)}}% guard` }},
+      {{ label: "Total Symbol Tsym", value: `${{tsymUs.toFixed(1)}} \u03bcs`, sub: "Tu + Tcp" }},
+      {{ label: "Instantaneous PAPR", value: `${{paprDb.toFixed(1)}} dB`, sub: "Peak / Avg power" }}
+    ]);
+  }}
+
+  // Engine 11: Radar, Doppler Shift & 1st Fresnel Zone Propagation
+  function drawRadarDopplerFresnel(pal) {{
+    const freqGhz = Math.max(0.3, Math.min(30.0, resolveParam(["frequency_ghz", "freq_ghz"], 0, 5.8)));
+    const velMps = Math.max(-200, Math.min(200, resolveParam(["target_velocity_mps", "velocity_mps"], 1, 45)));
+    const distKm = Math.max(0.1, Math.min(50.0, resolveParam(["link_distance_km", "distance_km"], 2, 4.0)));
+
+    const fHz = freqGhz * 1e9;
+    const lamM = C0 / fHz;
+    const lamMm = lamM * 1e3;
+    const distM = distKm * 1e3;
+    const fdHz = (2.0 * velMps * fHz) / C0;
+    const r1MaxM = 0.5 * Math.sqrt(lamM * distM);
+    const r60M = 0.6 * r1MaxM;
+    const fsplDb = 32.45 + 20 * Math.log10(freqGhz * 1000) + 20 * Math.log10(distKm);
+    const tauUs = ((2 * distM) / C0) * 1e6;
+
+    const splitX = Math.floor(cssWidth * 0.64);
+    const padL = 26;
+    const padT = 36;
+    const padB = 34;
+    const wM = Math.max(170, splitX - padL - 12);
+    const hM = Math.max(140, cssHeight - padT - padB);
+
+    const txX = padL + 24;
+    const rxX = padL + wM - 24;
+    const pathLenPx = rxX - txX;
+    const midY = padT + hM * 0.52;
+    const maxEllipseH = hM * 0.36;
+
+    drawGrid(padL, padT, wM, hM, 6, 4, pal);
+
+    // 1st Fresnel Zone ellipsoid (outer) and 60% clearance zone (inner dashed)
+    ctx.save();
+    ctx.beginPath();
+    ctx.ellipse(txX + pathLenPx * 0.5, midY, pathLenPx * 0.5, maxEllipseH, 0, 0, 2 * Math.PI);
+    ctx.fillStyle = pal.dark ? "rgba(45,212,191,0.12)" : "rgba(13,148,136,0.10)";
+    ctx.fill();
+    ctx.strokeStyle = pal.teal;
+    ctx.lineWidth = 2.0;
+    ctx.stroke();
+
+    ctx.setLineDash([5, 4]);
+    ctx.strokeStyle = pal.amber;
+    ctx.lineWidth = 1.5;
+    ctx.beginPath();
+    ctx.ellipse(txX + pathLenPx * 0.5, midY, pathLenPx * 0.5, maxEllipseH * 0.6, 0, 0, 2 * Math.PI);
+    ctx.stroke();
+    ctx.restore();
+
+    // Line-of-Sight ray
+    ctx.strokeStyle = pal.axis;
+    ctx.lineWidth = 1.2;
+    ctx.beginPath();
+    ctx.moveTo(txX, midY);
+    ctx.lineTo(rxX, midY);
+    ctx.stroke();
+
+    // Outbound Tx wavefront arcs (blue, constant spacing)
+    const nArcs = 6;
+    ctx.strokeStyle = pal.blue;
+    ctx.lineWidth = 2.0;
+    for (let i = 0; i < nArcs; i += 1) {{
+      const frac = ((i / nArcs) + tNorm) % 1.0;
+      const r = 10 + frac * pathLenPx * 0.92;
+      ctx.beginPath();
+      ctx.arc(txX, midY, r, -0.34, 0.34);
+      ctx.stroke();
+    }}
+
+    // Reflected Doppler-shifted wavefront arcs (crimson, compressed if vr > 0, stretched if vr < 0)
+    const dopplerScale = Math.max(0.55, Math.min(1.65, 1.0 - (velMps / 240.0)));
+    const nEcho = Math.round(6 / dopplerScale);
+    ctx.save();
+    ctx.strokeStyle = pal.crimson;
+    ctx.lineWidth = 1.9;
+    ctx.setLineDash([5, 3]);
+    for (let i = 0; i < nEcho; i += 1) {{
+      const frac = ((i / nEcho) + tNorm) % 1.0;
+      const r = 10 + frac * pathLenPx * 0.92;
+      ctx.beginPath();
+      ctx.arc(rxX, midY, r, Math.PI - 0.32, Math.PI + 0.32);
+      ctx.stroke();
+    }}
+    ctx.restore();
+
+    // Tx radar dish & Moving Target / Rx marker
+    ctx.fillStyle = pal.blue;
+    ctx.beginPath();
+    ctx.arc(txX, midY, 6, 0, 2 * Math.PI);
+    ctx.fill();
+    ctx.fillStyle = pal.crimson;
+    ctx.beginPath();
+    ctx.arc(rxX, midY, 6.5, 0, 2 * Math.PI);
+    ctx.fill();
+
+    // Velocity arrow on target
+    if (Math.abs(velMps) > 1) {{
+      const dir = velMps > 0 ? -1 : 1; // +vr approaches Tx (left)
+      const arrowLen = Math.min(34, 12 + Math.abs(velMps) * 0.18);
+      ctx.strokeStyle = pal.amber;
+      ctx.lineWidth = 2.4;
+      ctx.beginPath();
+      ctx.moveTo(rxX, midY - 16);
+      ctx.lineTo(rxX + dir * arrowLen, midY - 16);
+      ctx.stroke();
+      ctx.fillStyle = pal.amber;
+      ctx.font = "700 10.5px sans-serif";
+      ctx.textAlign = "center";
+      ctx.fillText(`${{velMps > 0 ? "+" : ""}}${{velMps.toFixed(0)}} m/s`, rxX - 8, midY - 24);
+    }}
+
+    // Midpoint Fresnel r1 bracket
+    const midX = txX + pathLenPx * 0.5;
+    ctx.strokeStyle = pal.teal;
+    ctx.lineWidth = 1.6;
+    ctx.beginPath();
+    ctx.moveTo(midX, midY);
+    ctx.lineTo(midX, midY - maxEllipseH);
+    ctx.stroke();
+    ctx.fillStyle = pal.teal;
+    ctx.font = "700 11px sans-serif";
+    ctx.textAlign = "left";
+    ctx.fillText(`r1=${{r1MaxM.toFixed(1)}} m`, midX + 5, midY - maxEllipseH * 0.55);
+
+    ctx.fillStyle = pal.text;
+    ctx.font = "700 12px sans-serif";
+    ctx.textAlign = "left";
+    ctx.fillText("1st Fresnel Zone & Doppler Wavefront Propagation", padL, 20);
+    ctx.font = "600 10.5px sans-serif";
+    ctx.fillText("Tx Radar", txX - 16, midY + 22);
+    ctx.textAlign = "right";
+    ctx.fillText("Target / Rx", rxX + 18, midY + 22);
+
+    // Right panel: Doppler Spectrum (f0 vs f0 + fd)
+    const sx0 = splitX + 18;
+    const sw = Math.max(110, cssWidth - sx0 - 18);
+    const sh = hM;
+    drawGrid(sx0, padT, sw, sh, 4, 4, pal);
+    const baseSpecY = padT + sh - 18;
+    const centerSpecX = sx0 + sw * 0.5;
+
+    // Carrier f0 reference spike
+    ctx.strokeStyle = pal.blue;
+    ctx.lineWidth = 2.6;
+    ctx.beginPath();
+    ctx.moveTo(centerSpecX, baseSpecY);
+    ctx.lineTo(centerSpecX, padT + sh * 0.25);
+    ctx.stroke();
+
+    // Doppler-shifted return spike
+    const maxFdDisp = Math.max(500, (2 * 160 * fHz) / C0);
+    const shiftFrac = Math.max(-0.44, Math.min(0.44, fdHz / maxFdDisp));
+    const dopX = centerSpecX + shiftFrac * sw;
+    const pulseH = sh * (0.58 + 0.08 * Math.sin(2 * Math.PI * tNorm));
+    ctx.strokeStyle = pal.crimson;
+    ctx.lineWidth = 3.0;
+    ctx.beginPath();
+    ctx.moveTo(dopX, baseSpecY);
+    ctx.lineTo(dopX, baseSpecY - pulseH);
+    ctx.stroke();
+    ctx.fillStyle = pal.crimson;
+    ctx.beginPath();
+    ctx.arc(dopX, baseSpecY - pulseH, 4.5, 0, 2 * Math.PI);
+    ctx.fill();
+
+    ctx.fillStyle = pal.text;
+    ctx.font = "700 12px sans-serif";
+    ctx.textAlign = "center";
+    ctx.fillText("Doppler Spectrum", centerSpecX, 20);
+    ctx.fillStyle = pal.axis;
+    ctx.font = "600 10.5px sans-serif";
+    ctx.fillText("f0", centerSpecX, baseSpecY + 13);
+    ctx.fillStyle = pal.crimson;
+    const fdKhz = fdHz / 1000.0;
+    ctx.fillText(`${{fdHz >= 0 ? "+" : ""}}${{Math.abs(fdHz) >= 1000 ? fdKhz.toFixed(2) + " kHz" : fdHz.toFixed(0) + " Hz"}}`, dopX, baseSpecY - pulseH - 8);
+
+    renderTelemetry([
+      {{ label: "Doppler Shift fd", value: Math.abs(fdHz) >= 1000 ? `${{fdKhz >= 0 ? "+" : ""}}${{fdKhz.toFixed(2)}} kHz` : `${{fdHz >= 0 ? "+" : ""}}${{fdHz.toFixed(0)}} Hz`, sub: "2 vr f0 / c" }},
+      {{ label: "1st Fresnel r1", value: `${{r1MaxM.toFixed(1)}} m`, sub: `Midpoint (${{(distKm * 0.5).toFixed(1)}} km)` }},
+      {{ label: "60% Clearance", value: `${{r60M.toFixed(1)}} m`, sub: "LOS obstacle rule" }},
+      {{ label: "Free-Space Loss", value: `${{fsplDb.toFixed(1)}} dB`, sub: `D=${{distKm.toFixed(1)}} km` }},
+      {{ label: "Round-Trip \u03c4", value: `${{tauUs.toFixed(1)}} \u03bcs`, sub: "2D / c radar delay" }},
+      {{ label: "Wavelength \u03bb0", value: `${{lamMm.toFixed(1)}} mm`, sub: `f=${{freqGhz.toFixed(2)}} GHz` }}
+    ]);
+  }}
+
   const ENGINE_HANDLERS = {{
     standing_wave_tline: drawStandingWave,
+    standing_wave_vswr: drawStandingWave,
     waveguide_te10: drawWaveguide,
     smith_stub_matching: drawSmithStub,
     phased_array_steering: drawPhasedArray,
     mimo_dgs_isolation: drawMimoDgs,
     gpr_monocycle_pulse: drawGprPulse,
+    dipole_patch_radiation: drawDipolePatchRadiation,
+    circular_polarization: drawCircularPolarization,
+    ofdm_subcarriers: drawOfdmSubcarriers,
+    radar_doppler_fresnel: drawRadarDopplerFresnel,
     generic_rf_wave: drawGenericWave
   }};
 

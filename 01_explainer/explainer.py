@@ -340,7 +340,7 @@ def render_cue_cards_csv(concept: dict[str, Any]) -> str:
 
 
 def _run_self_test() -> int:
-    """Validate all 6 canonical RF presets plus 1 custom RF topic end-to-end."""
+    """Validate all 10 canonical RF presets plus 1 custom RF topic end-to-end."""
     test_topics = [
         ("Standing Waves, Reflection Coefficient, and VSWR on a Transmission Line", "standing_wave_tline"),
         ("TE10 rectangular waveguide mode", "waveguide_te10"),
@@ -348,12 +348,17 @@ def _run_self_test() -> int:
         ("Phased array beam steering", "phased_array_steering"),
         ("5G MIMO DGS isolation", "mimo_dgs_isolation"),
         ("GPR Gaussian monocycle pulse", "gpr_monocycle_pulse"),
+        ("Dipole radiation animation", "dipole_patch_radiation"),
+        ("Circular polarization animation (RHCP / LHCP)", "circular_polarization"),
+        ("OFDM subcarriers animation", "ofdm_subcarriers"),
+        ("Radar Doppler shift and Fresnel zone", "radar_doppler_fresnel"),
         ("Microstrip Patch Antenna Impedance Bandwidth", "generic_rf_wave"),
     ]
 
     all_ok = True
+    total = len(test_topics)
     print("=" * 76)
-    print("01_explainer SELF-TEST (6 Canonical Presets + 1 Custom RF Topic)")
+    print(f"01_explainer SELF-TEST ({total} Canonical + Custom RF Topics)")
     print("=" * 76)
 
     for idx, (topic, expected_engine) in enumerate(test_topics, start=1):
@@ -385,7 +390,7 @@ def _run_self_test() -> int:
         refs = [p["name"] for p in concept["physical_parameters"] if not p["interactive_slider"]]
         status = "PASS" if not lint_errors else "FAIL"
         print(
-            f"[{idx}/7] {status} | engine={engine:21s} | eqs={len(concept['equations'])} "
+            f"[{idx}/{total}] {status} | engine={engine:22s} | eqs={len(concept['equations'])} "
             f"| cards={len(concept['cue_cards'])} | sliders={sliders} | refs={refs} "
             f"| md={len(md_text)}B | csv={len(parsed_rows)-1} rows"
         )
@@ -395,7 +400,7 @@ def _run_self_test() -> int:
                 print(f"       ERROR: {err}")
 
     print("=" * 76)
-    print("OVERALL RESULT:", "ALL 7 TOPICS PASSED WITH 0 ERRORS" if all_ok else "FAILED")
+    print("OVERALL RESULT:", f"ALL {total} TOPICS PASSED WITH 0 ERRORS" if all_ok else "FAILED")
     return 0 if all_ok else 1
 
 

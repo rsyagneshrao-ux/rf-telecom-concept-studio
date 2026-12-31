@@ -214,6 +214,22 @@
           </button>
         </div>
 
+        <!-- Graceful Pro Expiry Banner (shown only if a previous Pro plan expired) -->
+        <div id="proExpiryBanner" class="pro-expiry-banner hidden" role="status" aria-live="polite">
+          <div class="pro-expiry-body">
+            <span id="proExpiryText">Your 90-day Pro plan has expired &mdash; Renew to continue using all 32+ RF Super Models.</span>
+          </div>
+          <div class="pro-expiry-actions">
+            <button id="proExpiryRenewBtn" class="mini-btn pro-expiry-renew-btn" type="button">Renew Pro</button>
+            <button id="dismissProExpiryBtn" class="icon-btn sm" type="button" aria-label="Dismiss Pro expiry notice" title="Dismiss">
+              <svg viewBox="0 0 24 24" width="15" height="15" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round">
+                <line x1="18" y1="6" x2="6" y2="18" />
+                <line x1="6" y1="6" x2="18" y2="18" />
+              </svg>
+            </button>
+          </div>
+        </div>
+
         <!-- Scrollable Content Area -->
         <main class="chat-scroll" id="chatScroll">
           <!-- Centered Welcome Screen (Empty State for Studio Chat) -->
@@ -859,6 +875,23 @@
           </div>
 
           <form id="upiPaymentForm" class="upi-form">
+            <div id="studentCollegeGroup" class="field-label college-search-group hidden">
+              <span>Indian College / University Name</span>
+              <div class="college-autocomplete-wrap">
+                <input
+                  id="upiCollegeInput"
+                  type="text"
+                  class="field-input"
+                  placeholder="Search IIT, NIT, IIIT, BITS, VIT, Anna Univ, VTU, SRM..."
+                  autocomplete="off"
+                  aria-autocomplete="list"
+                  aria-controls="collegeAutocompleteList"
+                >
+                <div id="collegeAutocompleteList" class="college-autocomplete-list hidden" role="listbox" aria-label="Matching Indian colleges"></div>
+              </div>
+              <span class="student-note">Select your college for instant domain matching (optional if not listed).</span>
+            </div>
+
             <label class="field-label">
               <span id="upiEmailLabel">Email Address</span>
               <input id="upiEmailInput" type="email" class="field-input" placeholder="you@college.ac.in" required autocomplete="email">
@@ -883,15 +916,34 @@
         </div>
       </div>
 
+      <!-- Cross-Device Pro Restore Box ("Already Paid? Restore My Pro Plan") -->
+      <div class="restore-pro-box" id="restoreProBox">
+        <div class="redeem-head">
+          <strong>Already Paid? Restore My Pro Plan</strong>
+          <span class="redeem-note">Switched browser or device? Enter your paid email address OR <code>RFPRO-XXXX-XXXX</code> code to restore Pro instantly.</span>
+        </div>
+        <form id="restoreProForm" class="redeem-form" autocomplete="off">
+          <input
+            id="restoreProInput"
+            type="text"
+            class="field-input restore-pro-input"
+            placeholder="you@college.ac.in or RFPRO-XXXX-XXXX"
+            maxlength="254"
+            aria-label="Enter paid email or Pro Access Code to restore"
+          >
+          <button id="restoreProBtn" type="submit" class="canvas-chip primary-chip">Restore Pro</button>
+        </form>
+      </div>
+
       <!-- Already Have a Pro Access Code? -->
       <div class="redeem-strip">
         <div class="redeem-head">
-          <strong>Already have a Pro Access Code?</strong>
+          <strong>Have a new Pro Access Code?</strong>
           <span id="redeemActiveNote" class="redeem-note">Enter your 90-day <code>RFPRO-XXXX-XXXX</code> code to unlock Pro in this browser.</span>
         </div>
         <form id="redeemCodeForm" class="redeem-form" autocomplete="off">
           <input id="redeemCodeInput" type="text" class="field-input redeem-input" placeholder="RFPRO-XXXX-XXXX" maxlength="16" aria-label="Enter Pro Access Code">
-          <button id="redeemCodeBtn" type="submit" class="canvas-chip primary-chip">Unlock Pro</button>
+          <button id="redeemCodeBtn" type="submit" class="canvas-chip">Unlock Pro</button>
         </form>
       </div>
     </div>

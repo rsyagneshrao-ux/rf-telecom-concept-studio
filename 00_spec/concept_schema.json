@@ -279,6 +279,10 @@
             "phased_array_steering",
             "mimo_dgs_isolation",
             "gpr_monocycle_pulse",
+            "dipole_patch_radiation",
+            "circular_polarization",
+            "ofdm_subcarriers",
+            "radar_doppler_fresnel",
             "generic_rf_wave"
           ]
         },

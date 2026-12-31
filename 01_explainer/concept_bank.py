@@ -67,6 +67,56 @@ def classify_topic(topic: str) -> str:
     ):
         return "standing_wave_tline"
 
+    if (
+        _has_word("rhcp")
+        or _has_word("lhcp")
+        or any(
+            k in t
+            for k in (
+                "circular polarization",
+                "circularly polarized",
+                "axial ratio",
+                "elliptical polarization",
+                "lissajous",
+                "polarization animation",
+            )
+        )
+    ):
+        return "circular_polarization"
+
+    if (
+        _has_word("ofdm")
+        or _has_word("ifft")
+        or any(k in t for k in ("subcarrier", "cyclic prefix", "orthogonal frequency"))
+    ):
+        return "ofdm_subcarriers"
+
+    if (
+        _has_word("doppler")
+        or _has_word("fresnel")
+        or _has_word("radar")
+        or any(k in t for k in ("fresnel zone", "radar range", "doppler shift"))
+    ):
+        return "radar_doppler_fresnel"
+
+    if (
+        _has_word("dipole")
+        or any(
+            k in t
+            for k in (
+                "radiation pattern",
+                "patch radiation",
+                "microstrip patch radiation",
+                "antenna radiation",
+                "dipole radiation",
+                "monopole radiation",
+                "e-plane",
+                "h-plane",
+            )
+        )
+    ):
+        return "dipole_patch_radiation"
+
     return "generic_rf_wave"
 
 
@@ -2386,9 +2436,28 @@ _Z0_RE = re.compile(r"(?<![a-zA-Z0-9_.-])(\d+(?:\.\d+)?)\s*(?:Ω|ohms?)\b", re.I
 
 def _freq_bounds(center_ghz: float, *, floor_min: float = 0.1) -> tuple[float, float, float]:
     """Compute schema-valid slider (min, max, step) bracketing any carrier frequency in GHz."""
-    f = max(floor_min, float(center_ghz))
-    f_min = round(max(floor_min, f * 0.4), 3)
-    f_max = round(max(f_min + 1.0, f * 1.6), 3)
+    c = float(center_ghz)
+    if c <= 0.0:
+        c = floor_min
+    if c < floor_min:
+        prec = 9 if c < 1e-4 else (6 if c < 1e-2 else 4)
+        f_min = round(c * 0.25, prec)
+        if f_min > c:
+            f_min = c
+        f_max = round(max(c * 2.5, c + 10.0 ** (-prec)), prec)
+        if f_max <= f_min:
+            f_max = f_min + max(c, 1e-6)
+        step = round((f_max - f_min) / 60.0, prec)
+        if step <= 0.0:
+            step = max(1e-9, (f_max - f_min) / 60.0)
+        return f_min, f_max, step
+
+    f_min = round(max(floor_min, c * 0.4), 3)
+    if f_min > c:
+        f_min = round(c, 6)
+    f_max = round(max(f_min + 1.0, c * 1.6), 3)
+    if f_max < c:
+        f_max = round(c * 1.2, 6)
     step = round(max(0.01, (f_max - f_min) / 60.0), 3)
     return f_min, f_max, step
 
@@ -4459,6 +4528,1414 @@ def _build_generic_rf_wave(topic_title: str, topic_slug: str) -> dict[str, Any]:
     }
 
 
+def _build_dipole_patch_radiation(topic_title: str, topic_slug: str) -> dict[str, Any]:
+    """Dedicated preset: Dipole & Microstrip Patch Antenna Radiation Patterns and Oscillating Current."""
+    parsed = extract_rf_query_params(topic_title)
+    freq_ghz = parsed["frequency_ghz"] or 2.45
+    is_patch_prompt = "patch" in topic_title.lower()
+    default_mode = 1 if is_patch_prompt else 0
+    f_min, f_max, f_step = _freq_bounds(freq_ghz, floor_min=0.3)
+    c0 = 2.99792458e8
+    lam_mm = (c0 / (freq_ghz * 1e9)) * 1e3
+
+    return {
+        "schema_version": "1.0.0",
+        "topic_title": topic_title,
+        "topic_slug": topic_slug,
+        "domain_category": "antennas_arrays",
+        "difficulty_level": "graduate",
+        "keywords": [
+            "dipole radiation",
+            "microstrip patch radiation",
+            "E-plane pattern",
+            "H-plane pattern",
+            "radiation resistance",
+            "directivity dBi",
+            "far-field",
+        ],
+        "intuition": {
+            "summary_30s": (
+                "An antenna launches electromagnetic waves into free space whenever time-varying electric "
+                "currents accelerate along a conducting structure. On a half-wave dipole (L = λ/2), sinusoidal "
+                "current peaks at the center feed and vanishes at the open tips, carving a figure-eight E-plane "
+                "pattern with an omnidirectional H-plane ring (2.15 dBi). Placing a half-wave microstrip patch "
+                "over a ground plane turns its two fringing edges into in-phase radiating slots that focus "
+                "energy into a single broadside hemisphere (~7 dBi)."
+            ),
+            "physical_analogy": (
+                "Imagine oscillating a vertical wooden dowel up and down in a calm pond: ripples radiate "
+                "strongest outward along the water surface (broadside) and zero straight up along the dowel "
+                "axis. Backing the radiator with a solid wall (the patch ground plane) reflects backward "
+                "ripples forward to double broadside intensity."
+            ),
+            "key_takeaways": [
+                "A resonant half-wave dipole (L = λ/2) exhibits 2.15 dBi directivity, 78° E-plane HPBW, and 73.1 + j42.5 Ω feedpoint impedance (trimmed to ~0.48 λ for pure resonance).",
+                "Lengthening a dipole past 1.0 λ creates phase reversals along the wire that split the E-plane main beam into multiple lobes.",
+                "A TM_100 microstrip patch radiates from two λ/2-spaced fringing slots above a ground plane, achieving ~6.5–7.5 dBi broadside directivity.",
+                "E-plane contains the electric field vector and maximum radiation direction; H-plane is orthogonal and contains the magnetic field vector.",
+            ],
+            "common_misconceptions": [
+                {
+                    "misconception": "A vertical dipole radiates strongest straight off its top and bottom tips.",
+                    "correction": (
+                        "A linear dipole has exact radiation nulls along its wire axis (θ = 0° and 180°) because "
+                        "far-field E_θ is proportional to sin(θ) and projected current vanishes end-on."
+                    ),
+                },
+                {
+                    "misconception": "A microstrip patch antenna radiates primarily from the copper center of the patch.",
+                    "correction": (
+                        "The patch center is a voltage node (current maximum); radiation actually originates from "
+                        "the fringing electric fields at the two open-circuited radiating edges."
+                    ),
+                },
+            ],
+        },
+        "equations": [
+            {
+                "id": "eq1",
+                "step_number": 1,
+                "title": "Sinusoidal Standing-Wave Current on a Center-Fed Dipole",
+                "latex": r"I(z, t) = I_0 \sin\left(k \left(\frac{L}{2} - |z|\right)\right) \cos(\omega t)",
+                "derivation_notes": (
+                    "Open-circuit boundary conditions force current to zero at the dipole tips z = ±L/2, "
+                    "creating a standing-wave current envelope with wavenumber k = 2π / λ."
+                ),
+                "variables": [
+                    {"symbol": "I(z,t)", "meaning": "Instantaneous wire current at axial position z", "unit": "A"},
+                    {"symbol": "I_0", "meaning": "Peak sinusoidal current amplitude", "unit": "A"},
+                    {"symbol": "L", "meaning": "Total physical dipole length", "unit": "m"},
+                    {"symbol": "k", "meaning": "Free-space wavenumber 2π / λ", "unit": "rad/m"},
+                ],
+                "typical_value_example": (
+                    f"At f = {freq_ghz:.2f} GHz, λ_0 = {lam_mm:.1f} mm so a half-wave dipole has L = {lam_mm * 0.5:.1f} mm "
+                    "with peak current at the center feed (z = 0)."
+                ),
+            },
+            {
+                "id": "eq2",
+                "step_number": 2,
+                "title": "Normalized Far-Field Dipole E-Plane Pattern",
+                "latex": r"F(\theta) = \left| \frac{\cos\left(\frac{k L}{2} \cos\theta\right) - \cos\left(\frac{k L}{2}\right)}{\sin\theta} \right|",
+                "derivation_notes": (
+                    "Integrating the vector magnetic potential A_z over the sinusoidal wire current yields "
+                    "the exact thin-wire elevation pattern. For L = λ/2, F(θ) simplifies to |cos((π/2) cosθ) / sinθ|."
+                ),
+                "variables": [
+                    {"symbol": "F(θ)", "meaning": "Normalized far-field electric field amplitude pattern", "unit": "dimensionless"},
+                    {"symbol": "θ", "meaning": "Polar elevation angle measured from the dipole axis", "unit": "°"},
+                ],
+                "typical_value_example": (
+                    "For L = 0.5 λ, F(90°) = 1.0 (broadside peak), F(0°) = 0 (axial null), and F(51°) = 0.707 (-3 dB HPBW = 78°)."
+                ),
+            },
+            {
+                "id": "eq3",
+                "step_number": 3,
+                "title": "Radiation Resistance, Directivity & Realized Gain",
+                "latex": r"P_{\mathrm{rad}} = \frac{1}{2} |I_0|^2 R_{\mathrm{rad}}, \quad G_{\mathrm{dBi}} = 10 \log_{10}\left(\eta_{\mathrm{rad}} D\right)",
+                "derivation_notes": (
+                    "Radiation resistance R_rad represents the equivalent resistance that would dissipate the "
+                    "total radiated power P_rad. Realized gain scales directivity D by radiation efficiency η_rad."
+                ),
+                "variables": [
+                    {"symbol": "R_rad", "meaning": "Antenna radiation resistance", "unit": "Ω"},
+                    {"symbol": "D", "meaning": "Peak linear directivity", "unit": "dimensionless"},
+                    {"symbol": "G_dBi", "meaning": "Antenna gain relative to isotropic radiator", "unit": "dBi"},
+                ],
+                "typical_value_example": (
+                    "A lossless half-wave dipole has R_rad = 73.1 Ω and D = 1.643 (2.15 dBi); a microstrip patch "
+                    "with D = 5.0 and η_rad = 0.90 achieves G = 6.53 dBi."
+                ),
+            },
+            {
+                "id": "eq4",
+                "step_number": 4,
+                "title": "Fraunhofer Far-Field Distance Boundary",
+                "latex": r"R_{\mathrm{ff}} = \frac{2 D_{\mathrm{max}}^2}{\lambda_0}",
+                "derivation_notes": (
+                    "Far-field E-plane and H-plane radiation patterns stabilize once spherical wavefront phase "
+                    "error across maximum antenna aperture D_max drops below π/8 (22.5°)."
+                ),
+                "variables": [
+                    {"symbol": "R_ff", "meaning": "Minimum Fraunhofer far-field measurement distance", "unit": "m"},
+                    {"symbol": "D_max", "meaning": "Largest physical dimension of the radiator", "unit": "m"},
+                    {"symbol": "λ_0", "meaning": "Free-space operating wavelength", "unit": "m"},
+                ],
+                "typical_value_example": (
+                    f"At {freq_ghz:.2f} GHz (λ_0 = {lam_mm:.1f} mm), a 0.5 λ dipole has D_max = {lam_mm * 0.5:.1f} mm "
+                    f"and transitions into the far field beyond R_ff ≈ {max(lam_mm, 2 * (lam_mm * 0.5)**2 / lam_mm):.1f} mm."
+                ),
+            },
+        ],
+        "physical_parameters": [
+            {
+                "name": "electrical_length_lambda",
+                "label": "Electrical Length",
+                "symbol": "L/λ",
+                "unit": "λ",
+                "min": 0.1,
+                "max": 1.5,
+                "default": 0.5,
+                "step": 0.05,
+                "description": "Normalized radiator length (0.5 λ = half-wave dipole; > 1.0 λ creates multi-lobe patterns).",
+                "interactive_slider": True,
+            },
+            {
+                "name": "frequency_ghz",
+                "label": "Operating Frequency",
+                "symbol": "f",
+                "unit": "GHz",
+                "min": f_min,
+                "max": f_max,
+                "default": freq_ghz,
+                "step": f_step,
+                "description": "Carrier frequency determining free-space wavelength λ_0 and physical radiator length.",
+                "interactive_slider": True,
+            },
+            {
+                "name": "antenna_mode",
+                "label": "Radiator Mode (0=Dipole, 1=Patch)",
+                "symbol": "Mode",
+                "unit": "dimensionless",
+                "min": 0,
+                "max": 1,
+                "default": default_mode,
+                "step": 1,
+                "description": "Toggle between Free-Space Center-Fed Dipole (0) and Microstrip Patch over GND (1).",
+                "interactive_slider": True,
+            },
+            {
+                "name": "z0_ohm",
+                "label": "Feed Impedance",
+                "symbol": "Z_0",
+                "unit": "Ω",
+                "min": 25,
+                "max": 100,
+                "default": 50,
+                "step": 1,
+                "description": "Reference transmission-line impedance at the feed port.",
+                "interactive_slider": False,
+            },
+        ],
+        "summary_table": {
+            "caption": "Canonical Dipole vs. Microstrip Patch Radiation Metrics",
+            "headers": ["Radiator Type", "Electrical Length", "Directivity (dBi)", "E-Plane HPBW", "Feed R_rad (Ω)", "H-Plane Shape"],
+            "rows": [
+                ["Hertzian Short Dipole", "L << 0.1 λ", "1.76 dBi", "90°", "< 2 Ω", "Omnidirectional circle"],
+                ["Half-Wave Dipole", "L = 0.50 λ", "2.15 dBi", "78°", "73.1 Ω", "Omnidirectional circle"],
+                ["Full-Wave Dipole", "L = 1.00 λ", "3.82 dBi", "47°", "199 Ω", "Omnidirectional circle"],
+                ["Microstrip Patch (TM_100)", "L ≈ 0.49 λ_g", "6.8–7.4 dBi", "65°–72°", "50 Ω (inset)", "Broadside cos(θ) lobe"],
+            ],
+        },
+        "hfss_lab_insights": {
+            "ansys_hfss_setup": [
+                "Surround the dipole or patch with a Radiation or PML airbox spaced at least λ_0/4 from every radiating surface so far-field integration stays accurate.",
+                "Define an Infinite Sphere setup with φ = 0° (E-plane) and φ = 90° (H-plane) at 2° θ increments to plot clean 2D polar gain cuts.",
+                "For a center-fed dipole in HFSS, size the lumped-port gap <= λ_0/50 and verify that shortening L to ~0.475 λ cancels the +j42.5 Ω reactance.",
+            ],
+            "hardware_vna_tips": [
+                "Always insert a quarter-wave sleeve balun or ferrite choke on the coax feeding a balanced dipole; otherwise outer-shield currents tilt the radiation pattern.",
+                "In an anechoic chamber, verify far-field separation R >= 2 D_max^2 / λ_0 and align Tx/Rx polarizations carefully before recording E-plane and H-plane cuts.",
+                "Keep metallic tripods and cables behind the ground plane of a microstrip patch to prevent back-lobe ripple.",
+            ],
+            "debugging_checklist": [
+                {
+                    "symptom": "Measured dipole E-plane pattern is severely asymmetric (squinted lobe)",
+                    "likely_cause": "Unbalanced coaxial feed cable carrying common-mode sheath current that radiates alongside the dipole.",
+                    "fix": "Add a bazooka/sleeve balun or RF choke beads right at the feedpoint and route the coax perpendicular to the dipole arms.",
+                },
+                {
+                    "symptom": "Patch antenna shows unexpectedly large back-lobe radiation (< 8 dB front-to-back ratio)",
+                    "likely_cause": "Finite ground plane is too small (< λ_0/2 beyond patch edges), causing edge diffraction.",
+                    "fix": "Extend the ground plane by at least 0.25 λ_0 past the patch edges on all sides or add an EBG choke.",
+                },
+                {
+                    "symptom": "Dipole resonant frequency is lower than f = c / (2L)",
+                    "likely_cause": "Finite wire diameter creates capacitive end-fringing effect that electrically lengthens the dipole.",
+                    "fix": "Trim physical dipole length to roughly 0.47–0.48 λ_0 and re-verify Im(Z_in) = 0 on the Smith chart.",
+                },
+            ],
+        },
+        "motion_storyboard": {
+            "engine_type": "dipole_patch_radiation",
+            "render_mode": "canvas_2d",
+            "title": f"{topic_title} — Oscillating Current & E/H-Plane Radiation",
+            "subtitle": "Live sinusoidal current I(z,t), expanding wavefronts, and polar E-plane / H-plane radiation cuts",
+            "duration_sec": 2.0,
+            "fps": 50,
+            "total_frames": 100,
+            "visual_elements": [
+                {
+                    "id": "e_plane",
+                    "label": "E-Plane Pattern",
+                    "color_hex": "#DC2626",
+                    "description": "Elevation far-field electric field radiation cut showing main lobes and nulls.",
+                },
+                {
+                    "id": "h_plane",
+                    "label": "H-Plane Pattern",
+                    "color_hex": "#0D9488",
+                    "description": "Orthogonal magnetic-plane radiation cut (omnidirectional for dipole, broadside for patch).",
+                },
+                {
+                    "id": "wavefronts",
+                    "label": "Radiated Wavefronts",
+                    "color_hex": "#2563EB",
+                    "description": "Expanding electromagnetic wavefronts weighted by angular radiation gain.",
+                },
+                {
+                    "id": "current",
+                    "label": "Surface/Wire Current I(z,t)",
+                    "color_hex": "#D97706",
+                    "description": "Time-harmonic oscillating current distribution driving far-field radiation.",
+                },
+            ],
+            "readout_metrics": [
+                {"key": "directivity_dbi", "label": "Directivity", "unit": "dBi", "formula_note": "Peak broadside gain"},
+                {"key": "r_rad_ohm", "label": "Rad. Resistance", "unit": "Ω", "formula_note": "2 P_rad / |I_0|^2"},
+                {"key": "hpbw_deg", "label": "E-Plane HPBW", "unit": "°", "formula_note": "-3 dB beamwidth"},
+                {"key": "wavelength_mm", "label": "Wavelength λ_0", "unit": "mm", "formula_note": "c / f"},
+            ],
+            "keyframe_timestamps": {
+                "frame_start": {
+                    "filename": "frame_start.png",
+                    "t_norm": 0.0,
+                    "caption": "Peak positive current cycle (ωt = 0): dipole/patch current reaches maximum and launches a positive E-field wavefront.",
+                    "annotation": "ωt = 0° | Peak Current & Broadside Wavefront Launch",
+                },
+                "frame_mid": {
+                    "filename": "frame_mid.png",
+                    "t_norm": 0.25,
+                    "caption": "Quarter-cycle (ωt = 90°): current passes zero while charge accumulates at the tips/edges and wavefronts expand outward.",
+                    "annotation": "ωt = 90° | Charge Reversal & Wavefront Expansion",
+                },
+                "frame_peak": {
+                    "filename": "frame_peak.png",
+                    "t_norm": 0.5,
+                    "caption": "Half-cycle (ωt = 180°): reversed current launches opposite-polarity wavefronts tracing the E-plane and H-plane lobes.",
+                    "annotation": "ωt = 180° | Polarity Reversal & Full E/H-Plane Cut",
+                },
+            },
+            "beats": [
+                {
+                    "t_start": 0.0,
+                    "t_end": 0.34,
+                    "narration": "Sinusoidal current I(z,t) oscillates along the conductor, launching outward-expanding electromagnetic wavefronts.",
+                    "highlight": "Oscillating radiator current and wavefront launch",
+                },
+                {
+                    "t_start": 0.34,
+                    "t_end": 0.67,
+                    "narration": "Sweep electrical length L/λ from 0.5 λ to 1.25 λ to see the E-plane pattern narrow and split into sidelobes.",
+                    "highlight": "Electrical length L/λ vs. E-plane lobe formation",
+                },
+                {
+                    "t_start": 0.67,
+                    "t_end": 1.0,
+                    "narration": "Toggle Radiator Mode to compare the omnidirectional dipole (2.15 dBi) against the ground-backed microstrip patch (~7 dBi).",
+                    "highlight": "Dipole vs. Microstrip Patch directivity and H-plane cut",
+                },
+            ],
+        },
+        "cue_cards": [
+            {
+                "id": "Q1",
+                "question": "What are the theoretical directivity, E-plane HPBW, and feedpoint impedance of an ideal thin half-wave (0.5 λ) dipole?",
+                "answer": "Directivity = 2.15 dBi (1.643 linear), E-plane HPBW = 78°, and Z_in = 73.1 + j42.5 Ω.",
+                "tags": ["dipole", "directivity", "radiation_resistance"],
+                "difficulty": "core",
+            },
+            {
+                "id": "Q2",
+                "question": "Where are the radiation nulls of a vertical center-fed half-wave dipole located?",
+                "answer": "Directly along the wire axis (θ = 0° and θ = 180°), forming a donut-shaped 3D radiation pattern.",
+                "tags": ["dipole", "radiation_pattern"],
+                "difficulty": "core",
+            },
+            {
+                "id": "Q3",
+                "question": "Why does a microstrip patch antenna achieve ~7 dBi directivity compared to a dipole's 2.15 dBi?",
+                "answer": "Its ground plane reflects backward radiation into the upper hemisphere (+3 dB) and its two radiating edges form a two-element broadside array (+1.5–2 dB).",
+                "tags": ["microstrip_patch", "directivity"],
+                "difficulty": "applied",
+            },
+            {
+                "id": "Q4",
+                "question": "What happens to a center-fed dipole's E-plane radiation pattern when its electrical length increases to L = 1.5 λ?",
+                "answer": "Out-of-phase current segments appear along the wire, splitting the single broadside beam into multiple angled lobes with deeper nulls.",
+                "tags": ["dipole", "sidelobes"],
+                "difficulty": "applied",
+            },
+            {
+                "id": "Q5",
+                "question": "Why must a balun be placed at the feedpoint of a coax-fed half-wave dipole during VNA and chamber measurements?",
+                "answer": "A coaxial cable is unbalanced while a dipole is balanced; without a balun, common-mode current flows down the outer coax braid and distorts both S11 and the radiation pattern.",
+                "tags": ["balun", "lab_debug", "vna"],
+                "difficulty": "lab_debug",
+            },
+        ],
+        "units_glossary": [
+            {"symbol": "dBi", "name": "Decibels Isotropic", "convention": "Antenna gain or directivity relative to an ideal isotropic radiator."},
+            {"symbol": "λ", "name": "Wavelength", "convention": "Free-space wavelength λ_0 = c / f normalizing radiator length L/λ."},
+            {"symbol": "Ω", "name": "Ohm", "convention": "Radiation resistance R_rad and feedpoint impedance Z_in."},
+            {"symbol": "°", "name": "Degree", "convention": "Angular coordinate θ and half-power beamwidth HPBW."},
+        ],
+    }
+
+
+def _build_circular_polarization(topic_title: str, topic_slug: str) -> dict[str, Any]:
+    """Dedicated preset: Circular Polarization (RHCP / LHCP), Rotating E-Field Helix & Axial Ratio."""
+    parsed = extract_rf_query_params(topic_title)
+    freq_ghz = parsed["frequency_ghz"] or 1.575
+    is_lhcp = "lhcp" in topic_title.lower() or "left-hand" in topic_title.lower() or "left hand" in topic_title.lower()
+    default_lag = 90 if is_lhcp else -90
+    f_min, f_max, f_step = _freq_bounds(freq_ghz, floor_min=0.5)
+    c0 = 2.99792458e8
+    lam_mm = (c0 / (freq_ghz * 1e9)) * 1e3
+
+    return {
+        "schema_version": "1.0.0",
+        "topic_title": topic_title,
+        "topic_slug": topic_slug,
+        "domain_category": "antennas_arrays",
+        "difficulty_level": "graduate",
+        "keywords": [
+            "circular polarization",
+            "RHCP",
+            "LHCP",
+            "axial ratio",
+            "Lissajous ellipse",
+            "cross-polarization discrimination",
+            "GPS antenna",
+        ],
+        "intuition": {
+            "summary_30s": (
+                "Circular polarization occurs when two orthogonal linear electric field components E_x and E_y "
+                "have equal amplitude (E_y / E_x = 1) and an exact 90° phase quadrature offset (Δφ = ±90°). "
+                "Instead of oscillating in a single plane, the resultant E-field vector maintains constant "
+                "magnitude while rotating smoothly in a 3D corkscrew helix along the propagation axis +z. "
+                "IEEE right-hand circular polarization (RHCP) rotates clockwise when receding from the viewer "
+                "(Δφ = -90°), making satellite and GNSS links immune to Faraday rotation and roll alignment."
+            ),
+            "physical_analogy": (
+                "Think of turning a corkscrew forward into a bottle: the tip traces a circular loop in the "
+                "cross-sectional plane while advancing linearly along +z. If the vertical and horizontal "
+                "strokes become unequal or shift off 90°, the circle flattens into an ellipse (nonzero Axial Ratio)."
+            ),
+            "key_takeaways": [
+                "Pure circular polarization requires BOTH |E_y| = |E_x| and Δφ = ±90°, yielding an ideal Axial Ratio AR = 0 dB (1:1).",
+                "Standard GNSS/satellite specifications define circularly polarized bandwidth as the frequency span where AR <= 3 dB.",
+                "A single reflection off a conducting plane reverses handedness (RHCP reflects as LHCP), providing natural multipath rejection for GPS receivers.",
+                "Cross-Polarization Discrimination XPD = 20 log10((AR_lin + 1) / (AR_lin - 1)) directly translates Axial Ratio into RHCP/LHCP isolation in dB.",
+            ],
+            "common_misconceptions": [
+                {
+                    "misconception": "An Axial Ratio of 3 dB means half the power is lost to cross-polarization.",
+                    "correction": (
+                        "AR = 3 dB corresponds to a linear axis ratio of 1.41:1 and XPD = 15.3 dB, meaning "
+                        "cross-polar power is still 15.3 dB below the co-polar component (< 3% polarization mismatch)."
+                    ),
+                },
+                {
+                    "misconception": "Receiving an RHCP wave with a linear dipole incurs infinite polarization loss.",
+                    "correction": (
+                        "A linear antenna captures exactly half the power of a circularly polarized wave "
+                        "(3.01 dB Polarization Loss Factor) regardless of its roll angle."
+                    ),
+                },
+            ],
+        },
+        "equations": [
+            {
+                "id": "eq1",
+                "step_number": 1,
+                "title": "Orthogonal Traveling-Wave Electric Field Vector",
+                "latex": r"\vec{E}(z, t) = \hat{x} E_{x0} \cos(\omega t - k z) + \hat{y} E_{y0} \cos(\omega t - k z + \Delta\phi)",
+                "derivation_notes": (
+                    "Superposing two orthogonal linearly polarized plane waves traveling along +z with relative "
+                    "phase Δφ produces linear (Δφ = 0°, 180°), elliptical, or circular (E_x0 = E_y0, Δφ = ±90°) polarization."
+                ),
+                "variables": [
+                    {"symbol": "E_x0", "meaning": "Amplitude of x-polarized field component", "unit": "V/m"},
+                    {"symbol": "E_y0", "meaning": "Amplitude of y-polarized field component", "unit": "V/m"},
+                    {"symbol": "Δφ", "meaning": "Phase offset of E_y relative to E_x (-90° = RHCP, +90° = LHCP)", "unit": "°"},
+                    {"symbol": "k", "meaning": "Free-space wavenumber 2π / λ_0", "unit": "rad/m"},
+                ],
+                "typical_value_example": (
+                    f"At GPS L1 (f = {freq_ghz:.3f} GHz, λ_0 = {lam_mm:.1f} mm), E_x0 = E_y0 = 1 V/m with Δφ = -90° "
+                    "produces pure RHCP whose tip rotates 360° every λ_0 along +z."
+                ),
+            },
+            {
+                "id": "eq2",
+                "step_number": 2,
+                "title": "Axial Ratio (AR) in Linear and Decibel Forms",
+                "latex": r"\mathrm{AR}_{\mathrm{dB}} = 20 \log_{10}\left(\frac{E_{\mathrm{major}}}{E_{\mathrm{minor}}}\right) \geq 0 \, \mathrm{dB}",
+                "derivation_notes": (
+                    "The ratio of the polarization ellipse's major axis to minor axis quantifies circular purity: "
+                    "0 dB is a perfect circle, 3 dB is the standard CP spec limit, and ∞ dB is linear polarization."
+                ),
+                "variables": [
+                    {"symbol": "AR_dB", "meaning": "Axial Ratio expressed in decibels", "unit": "dB"},
+                    {"symbol": "E_major", "meaning": "Semi-major axis of the polarization ellipse", "unit": "V/m"},
+                    {"symbol": "E_minor", "meaning": "Semi-minor axis of the polarization ellipse", "unit": "V/m"},
+                ],
+                "typical_value_example": (
+                    "When E_y / E_x = 1.0 and Δφ = -75°, AR_lin = 1.30 and AR_dB = 2.30 dB (within the 3 dB CP spec)."
+                ),
+            },
+            {
+                "id": "eq3",
+                "step_number": 3,
+                "title": "Cross-Polarization Discrimination (XPD) from Axial Ratio",
+                "latex": r"\mathrm{XPD}_{\mathrm{dB}} = 20 \log_{10}\left(\frac{\mathrm{AR}_{\mathrm{lin}} + 1}{\mathrm{AR}_{\mathrm{lin}} - 1}\right)",
+                "derivation_notes": (
+                    "Decomposing an elliptical wave into co-polarized (RHCP) and cross-polarized (LHCP) circular "
+                    "components directly yields the isolation ratio XPD in dB."
+                ),
+                "variables": [
+                    {"symbol": "XPD_dB", "meaning": "Co-pol to cross-pol isolation ratio", "unit": "dB"},
+                    {"symbol": "AR_lin", "meaning": "Linear Axial Ratio E_major / E_minor", "unit": "dimensionless"},
+                ],
+                "typical_value_example": (
+                    "An antenna with AR = 1.0 dB (AR_lin = 1.122) achieves XPD = 24.8 dB; at AR = 3.0 dB, XPD = 15.3 dB."
+                ),
+            },
+            {
+                "id": "eq4",
+                "step_number": 4,
+                "title": "Polarization Loss Factor (PLF)",
+                "latex": r"\mathrm{PLF} = |\hat{\rho}_w \cdot \hat{\rho}_a^*|^2, \quad \mathrm{PLF}_{\mathrm{dB}} = 10 \log_{10}(\mathrm{PLF})",
+                "derivation_notes": (
+                    "The inner product of the incoming wave unit polarization vector and the receiving antenna "
+                    "polarization vector sets received power efficiency: 0 dB for matched RHCP-to-RHCP, -3 dB "
+                    "for CP-to-linear, and -∞ dB for ideal RHCP-to-LHCP."
+                ),
+                "variables": [
+                    {"symbol": "PLF", "meaning": "Polarization Loss Factor (0 to 1)", "unit": "dimensionless"},
+                    {"symbol": "PLF_dB", "meaning": "Polarization mismatch loss in dB", "unit": "dB"},
+                ],
+                "typical_value_example": (
+                    "An ideal RHCP GPS satellite signal received by a linear dipole suffers PLF = 0.5 (-3.01 dB)."
+                ),
+            },
+        ],
+        "physical_parameters": [
+            {
+                "name": "phase_lag_deg",
+                "label": "Phase Lag Δφ (Ey vs Ex)",
+                "symbol": "Δφ",
+                "unit": "°",
+                "min": -180,
+                "max": 180,
+                "default": default_lag,
+                "step": 5,
+                "description": "Relative phase between Ey and Ex (-90° = RHCP, +90° = LHCP, 0°/180° = Linear).",
+                "interactive_slider": True,
+            },
+            {
+                "name": "amp_ratio",
+                "label": "Amplitude Ratio Ey / Ex",
+                "symbol": "Ey/Ex",
+                "unit": "dimensionless",
+                "min": 0.1,
+                "max": 2.0,
+                "default": 1.0,
+                "step": 0.05,
+                "description": "Ratio of orthogonal electric field amplitudes (1.0 gives pure circular at Δφ = ±90°).",
+                "interactive_slider": True,
+            },
+            {
+                "name": "frequency_ghz",
+                "label": "Carrier Frequency",
+                "symbol": "f",
+                "unit": "GHz",
+                "min": f_min,
+                "max": f_max,
+                "default": freq_ghz,
+                "step": f_step,
+                "description": "RF carrier frequency setting free-space helix pitch wavelength λ_0.",
+                "interactive_slider": True,
+            },
+            {
+                "name": "z0_ohm",
+                "label": "System Impedance",
+                "symbol": "Z_0",
+                "unit": "Ω",
+                "min": 25,
+                "max": 100,
+                "default": 50,
+                "step": 1,
+                "description": "Reference 50 Ω port impedance for 90° hybrid feed networks.",
+                "interactive_slider": False,
+            },
+        ],
+        "summary_table": {
+            "caption": "Polarization State, Axial Ratio, and Cross-Polarization Isolation Benchmarks",
+            "headers": ["Δφ (°)", "Ey / Ex", "Polarization State", "Axial Ratio (dB)", "XPD (dB)", "Typical Application"],
+            "rows": [
+                ["-90°", "1.00", "Pure RHCP", "0.00 dB", "∞ dB", "GPS L1/L2, Satcom downlink"],
+                ["+90°", "1.00", "Pure LHCP", "0.00 dB", "∞ dB", "Dual-pol satcom, RFID"],
+                ["-75°", "1.00", "RH Elliptical", "2.30 dB", "17.6 dB", "Within 3 dB CP spec"],
+                ["-90°", "1.41", "RH Elliptical", "3.00 dB", "15.3 dB", "Standard CP band-edge limit"],
+                ["0°", "1.00", "Linear (45°)", "∞ dB", "0.0 dB", "Slant-45 cellular MIMO"],
+            ],
+        },
+        "hfss_lab_insights": {
+            "ansys_hfss_setup": [
+                "Plot `dB(AxialRatioValue)` at broadside (θ = 0°, φ = 0°) versus frequency in HFSS Far-Field Reports to directly read your 3 dB AR bandwidth.",
+                "Verify handedness by comparing `dB(GainRHCP)` against `dB(GainLHCP)` at θ = 0°; a clean CP patch should show >= 15 dB separation.",
+                "For dual-feed CP patches, excite Ports 1 and 2 with equal amplitude and ±90° phase via Edit Sources, or model the 90° branch-line hybrid explicitly.",
+            ],
+            "hardware_vna_tips": [
+                "Measure Axial Ratio in an anechoic chamber using a spinning linear horn antenna: the peak-to-trough ripple in dB on the polar plot equals AR directly.",
+                "Check phase balance (90° ± 3°) and amplitude balance (±0.3 dB) of your 90° quadrature hybrid on a 4-port VNA before soldering it to the patch.",
+                "Verify that corner-truncated single-feed CP patches are measured on their final enclosure ground plane because housing proximity shifts the two degenerate modes.",
+            ],
+            "debugging_checklist": [
+                {
+                    "symptom": "Single-feed truncated-corner patch has great S11 (-20 dB) but poor Axial Ratio (AR > 6 dB)",
+                    "likely_cause": "Corner truncation area ΔS is over- or under-perturbing the two orthogonal TM_100 / TM_010 modes so their phase split is not 90°.",
+                    "fix": "Sweep truncation length in HFSS while watching the Smith chart cusp and minimum Axial Ratio frequency.",
+                },
+                {
+                    "symptom": "Simulated GainLHCP is stronger than GainRHCP when RHCP was intended",
+                    "likely_cause": "The +90° and -90° feed ports (or truncated corners) were placed on the opposite diagonal.",
+                    "fix": "Swap the 90° phase lag between the x- and y-feed ports or mirror the corner truncation diagonal.",
+                },
+                {
+                    "symptom": "Axial Ratio degrades rapidly off-broadside (|θ| > 40°)",
+                    "likely_cause": "E-plane and H-plane beamwidths of the radiator differ at wide elevation angles.",
+                    "fix": "Use a symmetric 4-feed sequential-rotation array or choke-ring ground plane to equalize wide-angle E/H patterns.",
+                },
+            ],
+        },
+        "motion_storyboard": {
+            "engine_type": "circular_polarization",
+            "render_mode": "canvas_2d",
+            "title": f"{topic_title} — Rotating E-Field Helix & Lissajous Tip",
+            "subtitle": "3D corkscrew E-field vector helix, orthogonal Ex/Ey components, and end-on Lissajous ellipse",
+            "duration_sec": 2.0,
+            "fps": 50,
+            "total_frames": 100,
+            "visual_elements": [
+                {
+                    "id": "helix",
+                    "label": "Total E-Field Helix",
+                    "color_hex": "#DC2626",
+                    "description": "3D corkscrew locus traced by the resultant electric field vector along +z.",
+                },
+                {
+                    "id": "ex_comp",
+                    "label": "Vertical Ex(z,t)",
+                    "color_hex": "#2563EB",
+                    "description": "Reference vertical electric field component.",
+                },
+                {
+                    "id": "ey_comp",
+                    "label": "Horizontal Ey(z,t)",
+                    "color_hex": "#0D9488",
+                    "description": "Orthogonal electric field component shifted by Δφ and scaled by Ey/Ex.",
+                },
+                {
+                    "id": "tip_vec",
+                    "label": "Rotating Vector Tip",
+                    "color_hex": "#D97706",
+                    "description": "Instantaneous E(0,t) vector sweeping the Lissajous polarization ellipse.",
+                },
+            ],
+            "readout_metrics": [
+                {"key": "sense", "label": "Sense", "unit": "dimensionless", "formula_note": "RHCP / LHCP / Linear"},
+                {"key": "ar_db", "label": "Axial Ratio", "unit": "dB", "formula_note": "20 log10(E_major / E_minor)"},
+                {"key": "xpd_db", "label": "XPD", "unit": "dB", "formula_note": "20 log10((AR+1)/(AR-1))"},
+                {"key": "wavelength_mm", "label": "Helix Pitch λ_0", "unit": "mm", "formula_note": "c / f"},
+            ],
+            "keyframe_timestamps": {
+                "frame_start": {
+                    "filename": "frame_start.png",
+                    "t_norm": 0.0,
+                    "caption": "Cycle start (ωt = 0°): E_x peaks while quadrature E_y crosses zero, launching the rotating helix.",
+                    "annotation": "ωt = 0° | Ex Peak & Quadrature Helix Start",
+                },
+                "frame_mid": {
+                    "filename": "frame_mid.png",
+                    "t_norm": 0.25,
+                    "caption": "Quarter-cycle (ωt = 90°): vector tip rotates 90° along the Lissajous circle as E_y reaches peak amplitude.",
+                    "annotation": "ωt = 90° | 90° Vector Tip Rotation",
+                },
+                "frame_peak": {
+                    "filename": "frame_peak.png",
+                    "t_norm": 0.5,
+                    "caption": "Half-cycle (ωt = 180°): vector rotates 180° with constant magnitude, confirming 0 dB Axial Ratio.",
+                    "annotation": "ωt = 180° | Constant-Magnitude Circular Locus",
+                },
+            },
+            "beats": [
+                {
+                    "t_start": 0.0,
+                    "t_end": 0.34,
+                    "narration": "Orthogonal Ex and Ey waves in 90° quadrature combine into a constant-amplitude corkscrew helix along +z.",
+                    "highlight": "3D rotating E-field helix propagation",
+                },
+                {
+                    "t_start": 0.34,
+                    "t_end": 0.67,
+                    "narration": "Sweep Phase Lag Δφ from -90° (RHCP) through 0° (Linear) to +90° (LHCP) to watch the Lissajous tip flip handedness.",
+                    "highlight": "RHCP to Linear to LHCP phase transition",
+                },
+                {
+                    "t_start": 0.67,
+                    "t_end": 1.0,
+                    "narration": "Adjust Ey/Ex amplitude ratio away from 1.0 to see Axial Ratio rise above 0 dB and XPD isolation drop.",
+                    "highlight": "Axial Ratio (dB) and XPD telemetry",
+                },
+            ],
+        },
+        "cue_cards": [
+            {
+                "id": "Q1",
+                "question": "What two conditions must orthogonal Ex and Ey plane waves satisfy to produce pure circular polarization (AR = 0 dB)?",
+                "answer": "Equal amplitudes (|Ey| = |Ex|) and an exact ±90° phase difference (Δφ = -90° for IEEE RHCP, +90° for LHCP).",
+                "tags": ["circular_polarization", "axial_ratio"],
+                "difficulty": "core",
+            },
+            {
+                "id": "Q2",
+                "question": "What happens to the handedness of an RHCP wave after a single reflection off a smooth metallic building or ground?",
+                "answer": "It reverses handedness from RHCP to LHCP, allowing an RHCP GPS receiver antenna to naturally reject single-bounce multipath.",
+                "tags": ["rhcp", "lhcp", "multipath"],
+                "difficulty": "applied",
+            },
+            {
+                "id": "Q3",
+                "question": "How much Polarization Loss Factor (PLF) occurs when a linear dipole receives an ideal RHCP satellite signal?",
+                "answer": "3.01 dB (50% power loss), independent of the dipole's rotational orientation in the plane transverse to propagation.",
+                "tags": ["plf", "polarization"],
+                "difficulty": "core",
+            },
+            {
+                "id": "Q4",
+                "question": "What Cross-Polarization Discrimination (XPD) in dB corresponds to the standard 3.0 dB Axial Ratio specification?",
+                "answer": "AR_lin = 10^(3/20) = 1.413, giving XPD = 20 log10((1.413 + 1)/(1.413 - 1)) = 15.3 dB.",
+                "tags": ["axial_ratio", "xpd"],
+                "difficulty": "applied",
+            },
+            {
+                "id": "Q5",
+                "question": "How is Axial Ratio measured in an anechoic chamber using a linearly polarized transmit horn?",
+                "answer": "Spin the linear horn through 360° around the boresight axis while recording received power; the peak-to-minimum ripple in dB equals the Axial Ratio.",
+                "tags": ["anechoic_chamber", "lab_debug"],
+                "difficulty": "lab_debug",
+            },
+        ],
+        "units_glossary": [
+            {"symbol": "dB", "name": "Decibel", "convention": "Used for Axial Ratio (AR_dB >= 0 dB) and Cross-Pol Discrimination (XPD)."},
+            {"symbol": "°", "name": "Degree", "convention": "Phase offset Δφ between orthogonal Ex and Ey field components."},
+            {"symbol": "GHz", "name": "Gigahertz", "convention": "RF carrier frequency unit (e.g., 1.575 GHz GPS L1)."},
+            {"symbol": "mm", "name": "Millimeter", "convention": "Free-space wavelength λ_0 setting one full 360° helix turn."},
+        ],
+    }
+
+
+def _build_ofdm_subcarriers(topic_title: str, topic_slug: str) -> dict[str, Any]:
+    """Dedicated preset: OFDM Orthogonal Sinc Subcarriers, IFFT Time-Domain Symbol & Cyclic Prefix."""
+    return {
+        "schema_version": "1.0.0",
+        "topic_title": topic_title,
+        "topic_slug": topic_slug,
+        "domain_category": "rf_systems_general",
+        "difficulty_level": "graduate",
+        "keywords": [
+            "OFDM",
+            "orthogonal subcarriers",
+            "sinc spectrum",
+            "IFFT",
+            "cyclic prefix",
+            "PAPR",
+            "5G NR numerology",
+        ],
+        "intuition": {
+            "summary_30s": (
+                "Orthogonal Frequency-Division Multiplexing (OFDM) packs dozens to thousands of narrowband "
+                "subcarriers tightly together by spacing them at exact Δf = 1 / T_u, where T_u is the useful "
+                "IFFT symbol duration. Although each subcarrier's sinc spectrum overlaps its neighbors heavily, "
+                "every neighbor crosses exact zero at the peak of every other subcarrier—eliminating inter-carrier "
+                "interference (ICI). Prepending a Cyclic Prefix (CP) copied from the symbol's tail absorbs "
+                "multipath delay spread and turns linear channel convolution into simple per-subcarrier equalization."
+            ),
+            "physical_analogy": (
+                "Imagine an orchestra where every instrument plays an exact integer harmonic over a fixed "
+                "musical measure T_u: when you integrate over the full measure with an FFT, each note isolates "
+                "cleanly with zero bleed from the others, and adding a short guard repeat (CP) absorbs room echoes."
+            ),
+            "key_takeaways": [
+                "Subcarrier orthogonality requires Δf = 1 / T_u (e.g., 5G NR Δf = 30 kHz yields T_u = 33.33 μs).",
+                "At the center frequency of subcarrier k, all other sinc subcarriers have exact zero amplitude, giving zero ICI in an ideal channel.",
+                "The Cyclic Prefix copies the last T_CP microseconds of the IFFT output to the front, preventing ISI whenever T_CP >= channel maximum delay spread τ_max.",
+                "Summing N_sc independent subcarriers in the IFFT creates occasional constructive voltage spikes (high PAPR, often 8–11 dB), requiring RF power amplifier backoff.",
+            ],
+            "common_misconceptions": [
+                {
+                    "misconception": "OFDM subcarriers do not overlap in frequency because they have guard bands between them.",
+                    "correction": (
+                        "OFDM subcarriers DO overlap extensively in frequency! Orthogonality relies on exact "
+                        "sinc zero-crossings spaced by Δf = 1/T_u, achieving nearly 2x higher spectral efficiency than FDM."
+                    ),
+                },
+                {
+                    "misconception": "The Cyclic Prefix is just dead silence (zero padding) between OFDM symbols.",
+                    "correction": (
+                        "The CP is an exact copy of the symbol's tail, not silence; copying the tail preserves "
+                        "circular convolution so the receiver FFT sees a clean single-tap frequency response H(k)."
+                    ),
+                },
+            ],
+        },
+        "equations": [
+            {
+                "id": "eq1",
+                "step_number": 1,
+                "title": "OFDM Orthogonality Condition & Useful Symbol Duration",
+                "latex": r"\Delta f = \frac{1}{T_u}, \quad \int_0^{T_u} e^{j 2\pi k \Delta f t} e^{-j 2\pi m \Delta f t} \, dt = T_u \, \delta_{km}",
+                "derivation_notes": (
+                    "Integrating the product of two subcarriers over one useful symbol period T_u = 1/Δf "
+                    "vanishes whenever k != m, guaranteeing zero inter-carrier interference after FFT demodulation."
+                ),
+                "variables": [
+                    {"symbol": "Δf", "meaning": "Subcarrier spacing in frequency", "unit": "kHz"},
+                    {"symbol": "T_u", "meaning": "Useful OFDM IFFT symbol duration", "unit": "μs"},
+                    {"symbol": "δ_km", "meaning": "Kronecker delta (1 if k = m, else 0)", "unit": "dimensionless"},
+                ],
+                "typical_value_example": (
+                    "In 5G NR numerology μ = 1 (n78 mid-band), Δf = 30 kHz yields T_u = 33.33 μs; with 7% normal CP, "
+                    "T_CP = 2.34 μs and total symbol duration T_sym = 35.67 μs."
+                ),
+            },
+            {
+                "id": "eq2",
+                "step_number": 2,
+                "title": "Time-Domain IFFT Baseband OFDM Symbol Synthesis",
+                "latex": r"s[n] = \frac{1}{\sqrt{N}} \sum_{k=0}^{N-1} X[k] \, e^{j \frac{2\pi k n}{N}}, \quad n = 0, 1, \ldots, N-1",
+                "derivation_notes": (
+                    "Instead of N hardware oscillators, an N-point Inverse FFT synthesizes all orthogonal "
+                    "modulated QAM/QPSK subcarriers X[k] simultaneously in digital baseband."
+                ),
+                "variables": [
+                    {"symbol": "s[n]", "meaning": "Discrete time-domain IFFT baseband sample", "unit": "V"},
+                    {"symbol": "X[k]", "meaning": "Complex QAM/QPSK symbol on subcarrier k", "unit": "V"},
+                    {"symbol": "N", "meaning": "FFT/IFFT transform size", "unit": "dimensionless"},
+                ],
+                "typical_value_example": (
+                    "An 8-subcarrier OFDM burst with Δf = 30 kHz occupies B = 8 × 30 kHz = 240 kHz."
+                ),
+            },
+            {
+                "id": "eq3",
+                "step_number": 3,
+                "title": "Frequency-Domain Sinc Subcarrier Spectrum",
+                "latex": r"S_k(f) = T_u \, \mathrm{sinc}\left((f - k \Delta f) T_u\right) = T_u \frac{\sin\left(\pi (f - k \Delta f) T_u\right)}{\pi (f - k \Delta f) T_u}",
+                "derivation_notes": (
+                    "Windowing each continuous sinusoid to duration T_u produces a sinc(x) spectrum whose "
+                    "zeros fall on every integer multiple m Δf (m != k)."
+                ),
+                "variables": [
+                    {"symbol": "S_k(f)", "meaning": "Frequency spectrum of subcarrier k", "unit": "V/Hz"},
+                    {"symbol": "f", "meaning": "Baseband frequency offset", "unit": "kHz"},
+                ],
+                "typical_value_example": (
+                    "Subcarrier k = 0 peaks at 0 kHz and crosses exact zero at ±30 kHz, ±60 kHz, ±90 kHz, etc."
+                ),
+            },
+            {
+                "id": "eq4",
+                "step_number": 4,
+                "title": "Peak-to-Average Power Ratio (PAPR)",
+                "latex": r"\mathrm{PAPR}_{\mathrm{dB}} = 10 \log_{10}\left( \frac{\max_t |s(t)|^2}{\mathrm{E}[|s(t)|^2]} \right)",
+                "derivation_notes": (
+                    "When many subcarriers momentarily align in phase, instantaneous envelope power spikes "
+                    "far above average power, driving RF power amplifiers into nonlinear compression and ACLR regrowth."
+                ),
+                "variables": [
+                    {"symbol": "PAPR_dB", "meaning": "Peak-to-Average Power Ratio in dB", "unit": "dB"},
+                    {"symbol": "s(t)", "meaning": "Composite time-domain OFDM baseband waveform", "unit": "V"},
+                ],
+                "typical_value_example": (
+                    "An 8-subcarrier OFDM waveform typically exhibits 6–9 dB PAPR, requiring 6+ dB PA output backoff or CFR/DPD."
+                ),
+            },
+        ],
+        "physical_parameters": [
+            {
+                "name": "num_subcarriers",
+                "label": "Subcarrier Count",
+                "symbol": "N_sc",
+                "unit": "dimensionless",
+                "min": 4,
+                "max": 16,
+                "default": 8,
+                "step": 1,
+                "description": "Number of orthogonal sinc subcarriers summed in the IFFT symbol.",
+                "interactive_slider": True,
+            },
+            {
+                "name": "subcarrier_spacing_khz",
+                "label": "Subcarrier Spacing",
+                "symbol": "Δf",
+                "unit": "kHz",
+                "min": 15,
+                "max": 120,
+                "default": 30,
+                "step": 15,
+                "description": "5G NR numerology subcarrier spacing (15, 30, 60, 120 kHz) setting T_u = 1/Δf.",
+                "interactive_slider": True,
+            },
+            {
+                "name": "cp_ratio_pct",
+                "label": "Cyclic Prefix Ratio",
+                "symbol": "CP",
+                "unit": "%",
+                "min": 0,
+                "max": 25,
+                "default": 7,
+                "step": 1,
+                "description": "Guard interval percentage copied from symbol tail to absorb multipath delay spread.",
+                "interactive_slider": True,
+            },
+            {
+                "name": "z0_ohm",
+                "label": "RF Port Impedance",
+                "symbol": "Z_0",
+                "unit": "Ω",
+                "min": 25,
+                "max": 100,
+                "default": 50,
+                "step": 1,
+                "description": "Reference 50 Ω impedance for RF transmitter EVM and ACLR testing.",
+                "interactive_slider": False,
+            },
+        ],
+        "summary_table": {
+            "caption": "5G NR OFDM Numerology Scaling (μ = 0 to 3)",
+            "headers": ["Numerology μ", "Spacing Δf (kHz)", "Useful T_u (μs)", "Normal CP (~7%)", "Max Cell Delay", "Typical Band"],
+            "rows": [
+                ["μ = 0", "15 kHz", "66.67 μs", "4.69 μs", "Large macro cells", "Sub-1 GHz / LTE"],
+                ["μ = 1", "30 kHz", "33.33 μs", "2.34 μs", "Urban macro/micro", "3.5 GHz n78 5G"],
+                ["μ = 2", "60 kHz", "16.67 μs", "1.17 μs", "Small cells / indoor", "C-band / FR1"],
+                ["μ = 3", "120 kHz", "8.33 μs", "0.59 μs", "Short-range LOS", "28 GHz mmWave FR2"],
+            ],
+        },
+        "hfss_lab_insights": {
+            "ansys_hfss_setup": [
+                "Ensure antenna and filter group delay ripple stays flat across the full OFDM channel bandwidth (e.g., 100 MHz in n78) so edge subcarriers do not experience phase distortion.",
+                "Check wideband S11 <= -10 dB across all active subcarriers; a narrowband antenna notch selectively attenuates subcarriers near the band edge and degrades EVM.",
+                "Export touchstone `.s2p` files into Ansys Circuit / SystemVue to run co-simulation of OFDM PAPR, PA compression, and ACLR spectral regrowth.",
+            ],
+            "hardware_vna_tips": [
+                "Measure RF power amplifier AM-AM and AM-PM compression with a VNA/VSA at least 8–10 dB below P1dB to accommodate OFDM PAPR peaks without failing 3GPP ACLR.",
+                "Verify local oscillator (LO) phase noise closely around Δf offsets (15–120 kHz), because close-in phase noise smears subcarrier orthogonality and raises common phase error (CPE).",
+                "Check EVM vs. subcarrier index on a Vector Signal Analyzer: a U-shaped EVM curve points to RF filter/antenna roll-off or IQ imbalance.",
+            ],
+            "debugging_checklist": [
+                {
+                    "symptom": "OFDM constellation blurs evenly across all subcarriers even at high SNR",
+                    "likely_cause": "Carrier frequency offset (CFO) or LO phase noise breaking exact Δf = 1/T_u orthogonality (ICI).",
+                    "fix": "Lock Tx/Rx to a shared 10 MHz reference, widen Δf numerology, or lower VCO close-in phase noise.",
+                },
+                {
+                    "symptom": "Adjacent Channel Leakage Ratio (ACLR) fails mask when transmitting 64-QAM OFDM",
+                    "likely_cause": "High OFDM PAPR peaks clipping inside the RF power amplifier.",
+                    "fix": "Apply Crest Factor Reduction (CFR), Digital Pre-Distortion (DPD), or increase PA output backoff by 2–3 dB.",
+                },
+                {
+                    "symptom": "Severe ISI occurs in a long-range outdoor multipath channel",
+                    "likely_cause": "Channel delay spread τ_max exceeds the Cyclic Prefix duration T_CP.",
+                    "fix": "Switch to extended CP (25%) or select a smaller subcarrier spacing Δf to lengthen T_CP.",
+                },
+            ],
+        },
+        "motion_storyboard": {
+            "engine_type": "ofdm_subcarriers",
+            "render_mode": "canvas_2d",
+            "title": f"{topic_title} — Orthogonal Sinc Subcarriers & IFFT + CP",
+            "subtitle": "Overlapping frequency-domain sinc subcarriers with zero-ICI peaks and time-domain IFFT symbol with Cyclic Prefix",
+            "duration_sec": 2.0,
+            "fps": 50,
+            "total_frames": 100,
+            "visual_elements": [
+                {
+                    "id": "sinc_sc",
+                    "label": "Orthogonal Sinc Subcarriers",
+                    "color_hex": "#2563EB",
+                    "description": "Individual sinc spectra spaced by Δf = 1/T_u with zero crossings at all neighbor peaks.",
+                },
+                {
+                    "id": "active_peak",
+                    "label": "Zero-ICI Sample Peak",
+                    "color_hex": "#DC2626",
+                    "description": "Active subcarrier sampling line showing zero interference from neighboring carriers.",
+                },
+                {
+                    "id": "cp_guard",
+                    "label": "Cyclic Prefix (CP)",
+                    "color_hex": "#D97706",
+                    "description": "Guard interval at symbol start copied from the symbol tail.",
+                },
+                {
+                    "id": "cp_tail",
+                    "label": "Copied Symbol Tail",
+                    "color_hex": "#0D9488",
+                    "description": "End segment of the useful IFFT symbol duplicated into the CP.",
+                },
+            ],
+            "readout_metrics": [
+                {"key": "bw_khz", "label": "Channel BW", "unit": "kHz", "formula_note": "N_sc * Δf"},
+                {"key": "tu_us", "label": "Useful T_u", "unit": "μs", "formula_note": "1 / Δf"},
+                {"key": "tcp_us", "label": "Cyclic Prefix", "unit": "μs", "formula_note": "CP% * T_u"},
+                {"key": "papr_db", "label": "PAPR", "unit": "dB", "formula_note": "10 log10(Peak / Avg)"},
+            ],
+            "keyframe_timestamps": {
+                "frame_start": {
+                    "filename": "frame_start.png",
+                    "t_norm": 0.0,
+                    "caption": "Symbol start: Cyclic Prefix guard interval transmits the copied tail while subcarrier 0 highlights zero-ICI alignment.",
+                    "annotation": "t = 0 | Cyclic Prefix & Subcarrier 0 Peak",
+                },
+                "frame_mid": {
+                    "filename": "frame_mid.png",
+                    "t_norm": 0.25,
+                    "caption": "Mid-symbol: composite IFFT waveform sums all N_sc carriers while the active probe steps across orthogonal sinc peaks.",
+                    "annotation": "t = T/4 | Composite IFFT Superposition & PAPR",
+                },
+                "frame_peak": {
+                    "filename": "frame_peak.png",
+                    "t_norm": 0.5,
+                    "caption": "Second half of symbol: tail segment matches the prepended CP, preserving circular convolution in multipath.",
+                    "annotation": "t = T/2 | Tail-to-CP Continuity & Orthogonality",
+                },
+            },
+            "beats": [
+                {
+                    "t_start": 0.0,
+                    "t_end": 0.34,
+                    "narration": "Each subcarrier has a sinc spectrum peaking at kΔf while crossing exact zero at every other subcarrier center.",
+                    "highlight": "Orthogonal sinc zero-crossings (zero ICI)",
+                },
+                {
+                    "t_start": 0.34,
+                    "t_end": 0.67,
+                    "narration": "The IFFT combines all subcarriers into a single time-domain burst s(t) with high instantaneous PAPR peaks.",
+                    "highlight": "Time-domain IFFT waveform and PAPR",
+                },
+                {
+                    "t_start": 0.67,
+                    "t_end": 1.0,
+                    "narration": "The shaded Cyclic Prefix copies the symbol tail to the front, absorbing multipath echoes without ISI.",
+                    "highlight": "Cyclic Prefix guard interval vs. Δf numerology",
+                },
+            ],
+        },
+        "cue_cards": [
+            {
+                "id": "Q1",
+                "question": "Why does an OFDM receiver experience zero Inter-Carrier Interference (ICI) even though adjacent sinc subcarriers overlap?",
+                "answer": "Because subcarriers are spaced at Δf = 1/T_u, placing the peak of subcarrier k directly on the exact zero-crossings of every other subcarrier's sinc spectrum.",
+                "tags": ["ofdm", "orthogonality", "sinc"],
+                "difficulty": "core",
+            },
+            {
+                "id": "Q2",
+                "question": "Calculate the useful symbol duration T_u for 5G NR numerology μ = 1 (Δf = 30 kHz).",
+                "answer": "T_u = 1 / Δf = 1 / 30,000 Hz = 33.33 μs.",
+                "tags": ["5g_nr", "ofdm", "numerology"],
+                "difficulty": "core",
+            },
+            {
+                "id": "Q3",
+                "question": "What are the two main roles of the Cyclic Prefix (CP) in an OFDM symbol?",
+                "answer": "1) Prevents Inter-Symbol Interference (ISI) when T_CP >= multipath delay spread; 2) converts linear channel convolution into circular convolution for simple 1-tap FFT equalization.",
+                "tags": ["cyclic_prefix", "multipath"],
+                "difficulty": "core",
+            },
+            {
+                "id": "Q4",
+                "question": "Why do OFDM transmitters require significant RF power amplifier backoff or DPD compared to constant-envelope FM/GMSK?",
+                "answer": "Constructive summation of many independent subcarriers creates high PAPR (8–11 dB); driving a PA near saturation clips peaks and causes severe ACLR and EVM degradation.",
+                "tags": ["papr", "pa_linearity", "aclr"],
+                "difficulty": "applied",
+            },
+            {
+                "id": "Q5",
+                "question": "Why does 28 GHz mmWave 5G NR use wider subcarrier spacing (120 kHz) instead of 15 kHz?",
+                "answer": "Higher carrier frequencies have stronger oscillator phase noise and larger Doppler shifts; wider Δf = 120 kHz reduces sensitivity to both phase noise and Doppler-induced ICI.",
+                "tags": ["mmwave", "phase_noise", "lab_debug"],
+                "difficulty": "lab_debug",
+            },
+        ],
+        "units_glossary": [
+            {"symbol": "kHz", "name": "Kilohertz", "convention": "Subcarrier spacing Δf and narrowband channel width."},
+            {"symbol": "μs", "name": "Microsecond", "convention": "Useful symbol time T_u = 1/Δf and Cyclic Prefix T_CP."},
+            {"symbol": "dB", "name": "Decibel", "convention": "PAPR, ACLR, and EVM power ratio metrics."},
+            {"symbol": "%", "name": "Percent", "convention": "Cyclic Prefix overhead ratio T_CP / T_u."},
+        ],
+    }
+
+
+def _build_radar_doppler_fresnel(topic_title: str, topic_slug: str) -> dict[str, Any]:
+    """Dedicated preset: Radar Doppler Shift & 1st Fresnel Zone Line-of-Sight Propagation."""
+    parsed = extract_rf_query_params(topic_title)
+    freq_ghz = parsed["frequency_ghz"] or 5.8
+    dist_km = parsed["distance_km"] or 4.0
+    f_min, f_max, f_step = _freq_bounds(freq_ghz, floor_min=0.5)
+    c0 = 2.99792458e8
+    lam_m = c0 / (freq_ghz * 1e9)
+    r1_m = 0.5 * math.sqrt(lam_m * dist_km * 1000.0)
+    fd_45_hz = (2.0 * 45.0 * freq_ghz * 1e9) / c0
+
+    return {
+        "schema_version": "1.0.0",
+        "topic_title": topic_title,
+        "topic_slug": topic_slug,
+        "domain_category": "radar_gpr_pulses",
+        "difficulty_level": "graduate",
+        "keywords": [
+            "Doppler shift",
+            "Fresnel zone",
+            "radar propagation",
+            "free-space path loss",
+            "radial velocity",
+            "60% clearance",
+        ],
+        "intuition": {
+            "summary_30s": (
+                "In wireless links and radar systems, electromagnetic energy does not travel along an "
+                "infinitely thin laser line—it fills a prolate ellipsoid around the line of sight called the "
+                "1st Fresnel Zone, whose radius peaks at r_1 = 0.5 sqrt(λ D) at midpoint. Keeping at least "
+                "60% of the 1st Fresnel zone clear of terrain prevents severe diffraction fading. When a "
+                "radar target moves at radial velocity v_r, the reflected wavefronts compress (approaching) "
+                "or stretch (receding), shifting the return echo frequency by f_d = 2 v_r f_0 / c."
+            ),
+            "physical_analogy": (
+                "Think of an ambulance siren echoing off a moving car inside a canyon: the car's motion "
+                "raises or lowers the echo pitch (Doppler shift), while trees jutting too close to the sound "
+                "corridor (the Fresnel ellipsoid) cast acoustic shadows even if you can still visually see the car."
+            ),
+            "key_takeaways": [
+                "Monostatic radar Doppler shift carries a factor of 2 (f_d = 2 v_r f_0 / c) because the wave experiences Doppler compression both arriving at and reflecting from the target.",
+                "The 1st Fresnel zone midpoint radius r_1 = 0.5 sqrt(λ D) shrinks at higher frequencies and expands on longer links.",
+                "Clearing >= 60% of the 1st Fresnel zone (0.6 r_1) ensures near free-space path loss with < 1 dB diffraction penalty.",
+                "Radar received power falls as 1 / R^4 (two-way spherical spreading), whereas one-way communication FSPL falls as 1 / D^2.",
+            ],
+            "common_misconceptions": [
+                {
+                    "misconception": "Visual line of sight (seeing the distant tower) guarantees zero Fresnel diffraction loss.",
+                    "correction": (
+                        "Even with an unobstructed optical line of sight, an obstacle grazing the LOS axis blocks "
+                        "half the 1st Fresnel zone and introduces ~6 dB of knife-edge diffraction loss."
+                    ),
+                },
+                {
+                    "misconception": "Radar Doppler shift is f_d = v_r / λ, the same as one-way communications.",
+                    "correction": (
+                        "Monostatic radar is a two-way path, so Doppler shift is doubled: f_d = 2 v_r / λ = 2 v_r f_0 / c."
+                    ),
+                },
+            ],
+        },
+        "equations": [
+            {
+                "id": "eq1",
+                "step_number": 1,
+                "title": "Two-Way Monostatic Radar Doppler Frequency Shift",
+                "latex": r"f_d = \frac{2 v_r f_0}{c} = \frac{2 v_r}{\lambda_0}",
+                "derivation_notes": (
+                    "For a target moving at radial velocity v_r << c toward (+v_r) or away from (-v_r) the radar, "
+                    "the two-way phase rate d(2kR)/dt produces a frequency shift proportional to carrier f_0."
+                ),
+                "variables": [
+                    {"symbol": "f_d", "meaning": "Two-way Doppler frequency shift", "unit": "Hz"},
+                    {"symbol": "v_r", "meaning": "Radial target velocity (+ approaching, - receding)", "unit": "m/s"},
+                    {"symbol": "f_0", "meaning": "Transmitted carrier frequency", "unit": "Hz"},
+                    {"symbol": "λ_0", "meaning": "Free-space carrier wavelength", "unit": "m"},
+                ],
+                "typical_value_example": (
+                    f"At f_0 = {freq_ghz:.1f} GHz and v_r = +45 m/s, f_d = +{fd_45_hz:.1f} Hz ({fd_45_hz/1000.0:.2f} kHz)."
+                ),
+            },
+            {
+                "id": "eq2",
+                "step_number": 2,
+                "title": "1st Fresnel Zone Radius Along a Line-of-Sight Path",
+                "latex": r"r_1(d_1, d_2) = \sqrt{\frac{\lambda_0 d_1 d_2}{d_1 + d_2}}, \quad r_{1,\mathrm{max}} = \frac{1}{2}\sqrt{\lambda_0 D}",
+                "derivation_notes": (
+                    "Points on the 1st Fresnel ellipsoid have total path length d_1 + d_2 = D + λ_0/2, so "
+                    "reflections inside this boundary add constructively while grazing obstructions cause destructive interference."
+                ),
+                "variables": [
+                    {"symbol": "r_1", "meaning": "1st Fresnel zone radius at position d_1", "unit": "m"},
+                    {"symbol": "D", "meaning": "Total link distance d_1 + d_2", "unit": "m"},
+                    {"symbol": "λ_0", "meaning": "Free-space wavelength c / f_0", "unit": "m"},
+                ],
+                "typical_value_example": (
+                    f"At {freq_ghz:.1f} GHz over D = {dist_km:.1f} km, midpoint r_1 = {r1_m:.1f} m and 60% clearance = {0.6 * r1_m:.1f} m."
+                ),
+            },
+            {
+                "id": "eq3",
+                "step_number": 3,
+                "title": "Free-Space Path Loss (FSPL) & Round-Trip Radar Delay",
+                "latex": r"\mathrm{FSPL}_{\mathrm{dB}} = 32.45 + 20 \log_{10}(f_{\mathrm{MHz}}) + 20 \log_{10}(D_{\mathrm{km}}), \quad \tau = \frac{2 D}{c}",
+                "derivation_notes": (
+                    "One-way free-space attenuation grows by 6 dB per doubling of distance or frequency, while "
+                    "two-way radar pulse echo delay τ = 2D/c gives ~6.67 μs per km of range."
+                ),
+                "variables": [
+                    {"symbol": "FSPL_dB", "meaning": "One-way Free-Space Path Loss", "unit": "dB"},
+                    {"symbol": "D_km", "meaning": "Path length in kilometers", "unit": "km"},
+                    {"symbol": "τ", "meaning": "Two-way radar echo round-trip delay", "unit": "s"},
+                ],
+                "typical_value_example": (
+                    f"At {freq_ghz:.1f} GHz and D = {dist_km:.1f} km, FSPL = {32.45 + 20*math.log10(freq_ghz*1000) + 20*math.log10(dist_km):.1f} dB "
+                    f"and radar round-trip delay τ = {(2 * dist_km * 1000 / c0) * 1e6:.1f} μs."
+                ),
+            },
+            {
+                "id": "eq4",
+                "step_number": 4,
+                "title": "Monostatic Radar Range Equation",
+                "latex": r"P_r = \frac{P_t G^2 \lambda_0^2 \sigma}{(4\pi)^3 R^4}",
+                "derivation_notes": (
+                    "Combining outbound spreading (1 / 4πR^2), target radar cross-section σ, and return "
+                    "spreading (1 / 4πR^2) yields the classic R^4 radar power falloff."
+                ),
+                "variables": [
+                    {"symbol": "P_r", "meaning": "Received echo power", "unit": "W"},
+                    {"symbol": "σ", "meaning": "Target Radar Cross-Section (RCS)", "unit": "m^2"},
+                    {"symbol": "R", "meaning": "Slant range to target", "unit": "m"},
+                ],
+                "typical_value_example": (
+                    "Doubling radar range R drops received echo power by 16x (-12.04 dB) due to 1/R^4 spreading."
+                ),
+            },
+        ],
+        "physical_parameters": [
+            {
+                "name": "frequency_ghz",
+                "label": "Carrier / Radar Frequency",
+                "symbol": "f_0",
+                "unit": "GHz",
+                "min": f_min,
+                "max": max(f_max, 24.0),
+                "default": freq_ghz,
+                "step": f_step,
+                "description": "Operating frequency scaling Doppler shift f_d, FSPL, and Fresnel zone radius r_1.",
+                "interactive_slider": True,
+            },
+            {
+                "name": "target_velocity_mps",
+                "label": "Radial Target Velocity",
+                "symbol": "v_r",
+                "unit": "m/s",
+                "min": -150,
+                "max": 150,
+                "default": 45,
+                "step": 5,
+                "description": "Target radial speed (+ approaching compresses wavefronts, - receding stretches them).",
+                "interactive_slider": True,
+            },
+            {
+                "name": "link_distance_km",
+                "label": "Range / Link Distance",
+                "symbol": "D",
+                "unit": "km",
+                "min": 0.2,
+                "max": 20.0,
+                "default": min(20.0, max(0.2, dist_km)),
+                "step": 0.2,
+                "description": "Distance from Tx to Target/Rx controlling Fresnel radius r_1, FSPL, and echo delay τ.",
+                "interactive_slider": True,
+            },
+            {
+                "name": "z0_ohm",
+                "label": "RF Port Impedance",
+                "symbol": "Z_0",
+                "unit": "Ω",
+                "min": 25,
+                "max": 100,
+                "default": 50,
+                "step": 1,
+                "description": "Reference 50 Ω RF transceiver front-end impedance.",
+                "interactive_slider": False,
+            },
+        ],
+        "summary_table": {
+            "caption": "Doppler Shift (at v_r = 45 m/s) and Midpoint 1st Fresnel Radius (at D = 4 km) Across Bands",
+            "headers": ["Frequency (GHz)", "Wavelength λ_0", "Doppler f_d (45 m/s)", "1st Fresnel r_1 (4 km)", "60% Clearance", "FSPL (4 km)"],
+            "rows": [
+                ["0.9 GHz", "333.1 mm", "+270 Hz", "18.3 m", "11.0 m", "103.6 dB"],
+                ["2.4 GHz", "124.9 mm", "+720 Hz", "11.2 m", "6.7 m", "112.1 dB"],
+                ["5.8 GHz", "51.7 mm", "+1.74 kHz", "7.2 m", "4.3 m", "119.8 dB"],
+                ["10.0 GHz", "30.0 mm", "+3.00 kHz", "5.5 m", "3.3 m", "124.5 dB"],
+                ["24.0 GHz", "12.5 mm", "+7.20 kHz", "3.5 m", "2.1 m", "132.1 dB"],
+            ],
+        },
+        "hfss_lab_insights": {
+            "ansys_hfss_setup": [
+                "Use HFSS SBR+ (Shooting and Bouncing Rays) for electrically large radar cross-section (RCS) and urban Fresnel obstruction studies where full FEM meshes are impractical.",
+                "Verify narrow-beam antenna sidelobe levels (<= -20 dB) in HFSS Far-Field plots to suppress ground clutter returns at zero Doppler.",
+                "Include radome dielectric thickness (~λ_g/2) in HFSS when modeling 24 GHz or 77 GHz automotive Doppler radars to avoid beam squint and loss.",
+            ],
+            "hardware_vna_tips": [
+                "In CW Doppler radar testing, keep Tx-to-Rx isolation high (>= 35 dB) so direct leakage does not saturate the LNA or mixer before weak target echoes arrive.",
+                "Measure link path clearance accounting for earth curvature bulge (k = 4/3 effective earth radius) plus 60% of r_1 plus tree/building height.",
+                "Check receiver phase noise at the expected Doppler offset f_d (hundreds of Hz to tens of kHz) because LO phase noise sets the minimum detectable moving target.",
+            ],
+            "debugging_checklist": [
+                {
+                    "symptom": "Microwave backhaul link experiences 8–12 dB unexplained fade despite clear visual LOS",
+                    "likely_cause": "Terrain ridge or building intrudes inside 60% of the 1st Fresnel zone, causing knife-edge diffraction.",
+                    "fix": "Raise antenna mast heights to clear >= 0.6 r_1 or move to a higher frequency band with a narrower Fresnel ellipsoid.",
+                },
+                {
+                    "symptom": "Doppler radar reports wrong speed sign or aliased velocities",
+                    "likely_cause": "Single-channel (real) mixer cannot distinguish +f_d from -f_d, or PRF is below 2 f_d,max.",
+                    "fix": "Use a quadrature I/Q receiver to resolve approach vs. recede sign and raise PRF above Nyquist 2 f_d,max.",
+                },
+                {
+                    "symptom": "Moving target echo is buried under stationary clutter near 0 Hz",
+                    "likely_cause": "Strong static reflections (walls/ground) leak phase noise into low-Doppler bins.",
+                    "fix": "Apply a Moving Target Indicator (MTI) high-pass clutter filter and lower transmitter LO phase noise.",
+                },
+            ],
+        },
+        "motion_storyboard": {
+            "engine_type": "radar_doppler_fresnel",
+            "render_mode": "canvas_2d",
+            "title": f"{topic_title} — Doppler Wavefronts & 1st Fresnel Ellipsoid",
+            "subtitle": "Outbound vs. Doppler-shifted echo wavefronts, 1st Fresnel 60% clearance zone, and live Doppler spectrum",
+            "duration_sec": 2.0,
+            "fps": 50,
+            "total_frames": 100,
+            "visual_elements": [
+                {
+                    "id": "tx_wave",
+                    "label": "Outbound Tx Wavefronts",
+                    "color_hex": "#2563EB",
+                    "description": "Constant-wavelength wavefronts radiated from the transmitter at carrier f_0.",
+                },
+                {
+                    "id": "rx_echo",
+                    "label": "Doppler Echo Wavefronts",
+                    "color_hex": "#DC2626",
+                    "description": "Reflected wavefronts compressed (+v_r) or stretched (-v_r) by target motion.",
+                },
+                {
+                    "id": "fresnel_zone",
+                    "label": "1st Fresnel Ellipsoid (r_1)",
+                    "color_hex": "#0D9488",
+                    "description": "Primary electromagnetic clearance corridor around the line of sight.",
+                },
+                {
+                    "id": "clearance_60",
+                    "label": "60% Clearance Boundary",
+                    "color_hex": "#D97706",
+                    "description": "Minimum obstacle-free zone (0.6 r_1) for near free-space propagation.",
+                },
+            ],
+            "readout_metrics": [
+                {"key": "fd_hz", "label": "Doppler Shift f_d", "unit": "Hz", "formula_note": "2 v_r f_0 / c"},
+                {"key": "r1_m", "label": "1st Fresnel r_1", "unit": "m", "formula_note": "0.5 sqrt(λ_0 D)"},
+                {"key": "fspl_db", "label": "Free-Space Loss", "unit": "dB", "formula_note": "32.45 + 20 log10(f_MHz D_km)"},
+                {"key": "tau_us", "label": "Echo Delay τ", "unit": "μs", "formula_note": "2 D / c"},
+            ],
+            "keyframe_timestamps": {
+                "frame_start": {
+                    "filename": "frame_start.png",
+                    "t_norm": 0.0,
+                    "caption": "Wavefront launch: outbound Tx arcs fill the 1st Fresnel ellipsoid toward the moving target.",
+                    "annotation": "t = 0 | Outbound Wavefronts & 1st Fresnel Ellipsoid",
+                },
+                "frame_mid": {
+                    "filename": "frame_mid.png",
+                    "t_norm": 0.25,
+                    "caption": "Mid-cycle: reflected wavefronts compress/stretch with radial velocity v_r while the Doppler peak offsets from f_0.",
+                    "annotation": "t = T/4 | Doppler Wavefront Compression & Spectrum",
+                },
+                "frame_peak": {
+                    "filename": "frame_peak.png",
+                    "t_norm": 0.5,
+                    "caption": "Half-cycle: full 60% Fresnel clearance and round-trip radar delay readouts stabilize.",
+                    "annotation": "t = T/2 | Fresnel Clearance & Live Radar Telemetry",
+                },
+            },
+            "beats": [
+                {
+                    "t_start": 0.0,
+                    "t_end": 0.34,
+                    "narration": "Outbound wavefronts propagate within the 1st Fresnel zone ellipsoid whose radius peaks at 0.5 sqrt(λ D).",
+                    "highlight": "1st Fresnel zone and 60% clearance corridor",
+                },
+                {
+                    "t_start": 0.34,
+                    "t_end": 0.67,
+                    "narration": "Sweep Radial Target Velocity v_r positive or negative to watch reflected wavefronts compress (+f_d) or stretch (-f_d).",
+                    "highlight": "Doppler wavefront compression and spectrum shift",
+                },
+                {
+                    "t_start": 0.67,
+                    "t_end": 1.0,
+                    "narration": "Increasing frequency f_0 narrows the Fresnel ellipsoid while raising both Doppler sensitivity and FSPL.",
+                    "highlight": "Frequency scaling of Fresnel radius, f_d, and FSPL",
+                },
+            ],
+        },
+        "cue_cards": [
+            {
+                "id": "Q1",
+                "question": "Write the two-way monostatic radar Doppler frequency shift equation and explain the factor of 2.",
+                "answer": "f_d = 2 v_r f_0 / c = 2 v_r / λ_0. The factor of 2 arises because target motion shifts both the wave arriving at the target and the wave reflected back to the radar.",
+                "tags": ["doppler", "radar"],
+                "difficulty": "core",
+            },
+            {
+                "id": "Q2",
+                "question": "What is the midpoint radius r_1 of the 1st Fresnel zone for a 5.8 GHz link over D = 4 km?",
+                "answer": "λ_0 = 0.0517 m, so r_1 = 0.5 * sqrt(0.0517 * 4000) = 7.19 m (60% clearance = 4.31 m).",
+                "tags": ["fresnel_zone", "propagation"],
+                "difficulty": "core",
+            },
+            {
+                "id": "Q3",
+                "question": "Why do microwave link engineers require at least 60% clearance of the 1st Fresnel zone?",
+                "answer": "Keeping obstacles outside 0.6 r_1 limits diffraction loss to roughly 0 dB (free-space behavior); grazing the LOS axis (0% clearance) adds ~6 dB diffraction loss.",
+                "tags": ["fresnel_zone", "diffraction"],
+                "difficulty": "applied",
+            },
+            {
+                "id": "Q4",
+                "question": "By how many dB does received monostatic radar echo power drop when target range R doubles?",
+                "answer": "12.04 dB (a factor of 16), because radar power follows an inverse fourth-power 1/R^4 law.",
+                "tags": ["radar_equation", "path_loss"],
+                "difficulty": "core",
+            },
+            {
+                "id": "Q5",
+                "question": "Why does a coherent Doppler radar use an I/Q quadrature receiver instead of a single real mixer?",
+                "answer": "A single real mixer folds +f_d and -f_d onto the same baseband frequency, whereas an I/Q receiver preserves phase sign to distinguish approaching from receding targets.",
+                "tags": ["doppler", "iq_receiver", "lab_debug"],
+                "difficulty": "lab_debug",
+            },
+        ],
+        "units_glossary": [
+            {"symbol": "Hz", "name": "Hertz", "convention": "Doppler frequency shift f_d (or kHz for fast/high-frequency targets)."},
+            {"symbol": "m/s", "name": "Meters per Second", "convention": "Target radial velocity v_r (+ approaching, - receding)."},
+            {"symbol": "m", "name": "Meter", "convention": "1st Fresnel zone radius r_1 and 60% clearance height."},
+            {"symbol": "dB", "name": "Decibel", "convention": "Free-Space Path Loss (FSPL) and diffraction loss."},
+            {"symbol": "μs", "name": "Microsecond", "convention": "Two-way radar echo delay τ = 2D/c (~6.67 μs per km)."},
+        ],
+    }
+
+
 PRESET_BUILDERS = {
     "standing_wave_tline": _build_standing_wave_tline,
     "waveguide_te10": _build_waveguide_te10,
@@ -4466,6 +5943,10 @@ PRESET_BUILDERS = {
     "phased_array_steering": _build_phased_array_steering,
     "mimo_dgs_isolation": _build_mimo_dgs_isolation,
     "gpr_monocycle_pulse": _build_gpr_monocycle_pulse,
+    "dipole_patch_radiation": _build_dipole_patch_radiation,
+    "circular_polarization": _build_circular_polarization,
+    "ofdm_subcarriers": _build_ofdm_subcarriers,
+    "radar_doppler_fresnel": _build_radar_doppler_fresnel,
     "generic_rf_wave": _build_generic_rf_wave,
 }
 

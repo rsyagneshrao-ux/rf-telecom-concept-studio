@@ -688,9 +688,12 @@
               s.plan_type === "student"
                 ? '<span class="pill pill-student">Student ₹49 / 3 mo</span>'
                 : '<span class="pill">Standard ₹299 / 3 mo</span>';
-            const emailBadge = s.is_college_email
-              ? '<span class="pill pill-approved">College Email</span>'
-              : '<span class="pill pill-pending">Non-Institutional Email</span>';
+            const hasVerifiedDomain = Boolean(s.college_verified || s.verified_college_domain || s.is_college_email);
+            const badgeText = String(s.verification_badge || (hasVerifiedDomain ? "Verified College Domain" : "Manual ID Review"));
+            const emailBadge = hasVerifiedDomain
+              ? `<span class="pill pill-approved">${esc(badgeText)}</span>`
+              : `<span class="pill pill-pending">${esc(badgeText)}</span>`;
+            const collegeName = String(s.college_name || s.matched_college || "").trim();
             const dateStr = (s.created_at || "").slice(0, 19).replace("T", " ");
 
             card.innerHTML = `
@@ -702,6 +705,7 @@
                   ${s.plan_type === "student" ? emailBadge : ""}
                 </div>
                 <div class="sub-meta">
+                  ${collegeName ? `<span>College: <strong>${esc(collegeName)}</strong></span>` : ""}
                   <span>UTR: <code>${esc(s.utr)}</code></span>
                   <span>Submitted: ${esc(dateStr)} UTC</span>
                   ${s.access_code ? `<span>${s.status === "rejected" ? "Revoked code" : (s.status === "pending" ? "24h provisional" : "Code")}: <code>${esc(s.access_code)}</code></span>` : ""}

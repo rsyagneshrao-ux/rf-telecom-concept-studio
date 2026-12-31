@@ -120,7 +120,15 @@ _EXPORT_PATTERNS: tuple[tuple[str, re.Pattern[str]], ...] = (
     ),
     (
         "gif",
-        re.compile(r"\b(?:gif|animated\s+gif)\b|\.gif\b", re.IGNORECASE),
+        re.compile(
+            r"\b(?:export|save|build|make|create|generate|render|download|convert|produce|prepare|output|give(?:\s+me)?|send(?:\s+me)?)\s+"
+            r"(?:a\s+|an\s+|the\s+|this\s+|it\s+|my\s+)?(?:[\w-]+\s+){0,3}?(?:to\s+|as\s+|into\s+)?(?:animated\s+)?gif(?!-like)\b"
+            r"|\b(?:animated\s+gif|gif\s+(?:export|file|clip|animation|download))\b"
+            r"|\b(?:in|as|to|into)\s+(?:a\s+|an\s+)?(?:animated\s+)?gif(?!-like)\b"
+            r"|\.gif\b"
+            r"|^\s*(?:please\s+)?(?:animated\s+)?gif(?:\s+please)?\s*[.!?]?\s*$",
+            re.IGNORECASE,
+        ),
     ),
     (
         "csv",

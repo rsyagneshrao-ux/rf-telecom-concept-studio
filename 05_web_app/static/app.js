@@ -8,6 +8,10 @@
   const BYOK_STORAGE_KEY = "rf_studio_byok_keys";
   const CANVAS_WIDTH_STORAGE_KEY = "rf_studio_canvas_width_pct";
   const PRO_CODE_STORAGE_KEY = "rf_studio_pro_code";
+  const PRO_CODE_COOKIE_KEY = "rf_pro_code";
+  const PRO_EMAIL_STORAGE_KEY = "rf_pro_email";
+  const PRO_COOKIE_MAX_AGE_90D = 90 * 86400;
+  const PRO_COOKIE_MAX_AGE_24H = 24 * 3600;
   const PROVIDER_STORAGE_KEY = "rf_studio_ai_provider";
   const MODEL_STORAGE_KEY = "rf_studio_ai_model";
   const ACTIVE_PROJECT_STORAGE_KEY = "rf_studio_active_project";
@@ -154,7 +158,13 @@
     activeTier: "pro",
     proAccess: null,
     proCode: "",
+    proEmail: "",
+    billingStatus: null,
+    expiryToastShown: false,
     proPlanOption: "standard",
+    selectedCollegeName: "",
+    collegeSearchTimer: null,
+    emailVerifyTimer: null,
     ownerUpiId: "",
     upiConfigured: false,
     tiers: {},
@@ -240,6 +250,10 @@
     dismissMobileBannerBtn: document.getElementById("dismissMobileBannerBtn"),
     apiFallbackBanner: document.getElementById("apiFallbackBanner"),
     dismissApiNoticeBtn: document.getElementById("dismissApiNoticeBtn"),
+    proExpiryBanner: document.getElementById("proExpiryBanner"),
+    proExpiryText: document.getElementById("proExpiryText"),
+    proExpiryRenewBtn: document.getElementById("proExpiryRenewBtn"),
+    dismissProExpiryBtn: document.getElementById("dismissProExpiryBtn"),
     chatScroll: document.getElementById("chatScroll"),
     welcomeScreen: document.getElementById("welcomeScreen"),
     suggestionGrid: document.getElementById("suggestionGrid"),
@@ -365,6 +379,9 @@
     copyUpiIdBtn: document.getElementById("copyUpiIdBtn"),
     upiDeepLinkBtn: document.getElementById("upiDeepLinkBtn"),
     upiPaymentForm: document.getElementById("upiPaymentForm"),
+    studentCollegeGroup: document.getElementById("studentCollegeGroup"),
+    upiCollegeInput: document.getElementById("upiCollegeInput"),
+    collegeAutocompleteList: document.getElementById("collegeAutocompleteList"),
     upiEmailLabel: document.getElementById("upiEmailLabel"),
     upiEmailInput: document.getElementById("upiEmailInput"),
     upiEmailHint: document.getElementById("upiEmailHint"),
@@ -372,6 +389,10 @@
     studentProofGroup: document.getElementById("studentProofGroup"),
     upiProofInput: document.getElementById("upiProofInput"),
     upiSubmitBtn: document.getElementById("upiSubmitBtn"),
+    restoreProBox: document.getElementById("restoreProBox"),
+    restoreProForm: document.getElementById("restoreProForm"),
+    restoreProInput: document.getElementById("restoreProInput"),
+    restoreProBtn: document.getElementById("restoreProBtn"),
     redeemCodeForm: document.getElementById("redeemCodeForm"),
     redeemCodeInput: document.getElementById("redeemCodeInput"),
     redeemCodeBtn: document.getElementById("redeemCodeBtn"),
@@ -836,21 +857,94 @@
     el.byokOpenRouterInput.value = state.byokKeys.openrouter;
   }
 
-  function loadProCode() {
+  function getCookieValue(name) {
     try {
-      state.proCode = (window.localStorage.getItem(PRO_CODE_STORAGE_KEY) || "").trim().toUpperCase();
+      const prefix = `${name}=`;
+      const parts = (document.cookie || "").split(";");
+      for (let i = 0; i < parts.length; i += 1) {
+        const part = parts[i].trim();
+        if (part.startsWith(prefix)) {
+          return decodeURIComponent(part.slice(prefix.length)).trim();
+        }
+      }
     } catch (_err) {
-      state.proCode = "";
+      // Ignore
+    }
+    return "";
+  }
+
+  function setPersistentCookie(name, value, maxAgeSeconds) {
+    try {
+      const age = Math.max(0, Number(maxAgeSeconds) || PRO_COOKIE_MAX_AGE_90D);
+      document.cookie = `${name}=${encodeURIComponent(value)}; Path=/; Max-Age=${age}; SameSite=Lax`;
+    } catch (_err) {
+      // Ignore
     }
   }
 
-  function saveProCode(code) {
-    state.proCode = (code || "").trim().toUpperCase();
+  function clearPersistentCookie(name) {
+    try {
+      document.cookie = `${name}=; Path=/; Max-Age=0; SameSite=Lax`;
+    } catch (_err) {
+      // Ignore
+    }
+  }
+
+  function loadProCode() {
+    let savedCode = "";
+    let savedEmail = "";
+    try {
+      savedCode = (
+        window.localStorage.getItem(PRO_CODE_COOKIE_KEY) ||
+        window.localStorage.getItem(PRO_CODE_STORAGE_KEY) ||
+        ""
+      )
+        .trim()
+        .toUpperCase();
+      savedEmail = (window.localStorage.getItem(PRO_EMAIL_STORAGE_KEY) || "").trim().toLowerCase();
+    } catch (_err) {
+      savedCode = "";
+      savedEmail = "";
+    }
+    if (!savedCode) {
+      savedCode = getCookieValue(PRO_CODE_COOKIE_KEY).toUpperCase();
+    }
+    if (!savedEmail) {
+      savedEmail = getCookieValue(PRO_EMAIL_STORAGE_KEY).toLowerCase();
+    }
+    state.proCode = savedCode;
+    state.proEmail = savedEmail;
+  }
+
+  function saveProCode(code, email, opts) {
+    const cleanCode = (code || "").trim().toUpperCase();
+    const hasEmailArg = typeof email === "string";
+    const cleanEmail = hasEmailArg ? email.trim().toLowerCase() : state.proEmail;
+    const isProv = Boolean(opts && opts.provisional);
+    const maxAge = isProv ? PRO_COOKIE_MAX_AGE_24H : PRO_COOKIE_MAX_AGE_90D;
+
+    state.proCode = cleanCode;
+    if (hasEmailArg) {
+      state.proEmail = cleanEmail;
+    }
+
     try {
       if (state.proCode) {
         window.localStorage.setItem(PRO_CODE_STORAGE_KEY, state.proCode);
+        window.localStorage.setItem(PRO_CODE_COOKIE_KEY, state.proCode);
+        setPersistentCookie(PRO_CODE_COOKIE_KEY, state.proCode, maxAge);
       } else {
         window.localStorage.removeItem(PRO_CODE_STORAGE_KEY);
+        window.localStorage.removeItem(PRO_CODE_COOKIE_KEY);
+        clearPersistentCookie(PRO_CODE_COOKIE_KEY);
+      }
+
+      if (state.proEmail) {
+        window.localStorage.setItem(PRO_EMAIL_STORAGE_KEY, state.proEmail);
+        setPersistentCookie(PRO_EMAIL_STORAGE_KEY, state.proEmail, PRO_COOKIE_MAX_AGE_90D);
+      } else if (opts && opts.clearEmail) {
+        window.localStorage.removeItem(PRO_EMAIL_STORAGE_KEY);
+        clearPersistentCookie(PRO_EMAIL_STORAGE_KEY);
       }
     } catch (_err) {
       // Ignore
@@ -885,6 +979,7 @@
     if (state.byokKeys.groq) hdrs["X-Groq-Key"] = state.byokKeys.groq;
     if (state.byokKeys.openrouter) hdrs["X-OpenRouter-Key"] = state.byokKeys.openrouter;
     if (state.proCode) hdrs["X-Pro-Code"] = state.proCode;
+    if (state.proEmail) hdrs["X-Pro-Email"] = state.proEmail;
     if (state.devMode && state.activeTier) hdrs["X-Studio-Tier"] = state.activeTier;
     return hdrs;
   }
@@ -1068,6 +1163,135 @@
   // ---------------------------------------------------------------------------
   // Status, Tiers, Quota & Plans Modal
   // ---------------------------------------------------------------------------
+  function updateTierPillsUi() {
+    if (el.devTierSelect) {
+      el.devTierSelect.value = state.activeTier === "free" ? "free" : "pro";
+    }
+    const isPro = state.activeTier === "pro";
+    const access = state.proAccess;
+    const isProv = Boolean(access && (access.is_provisional || access.provisional));
+    const daysLeft = access && typeof access.days_remaining === "number" ? access.days_remaining : null;
+
+    if (isPro) {
+      if (isProv) {
+        el.headerTierText.textContent = "Pro (24h Provisional)";
+        el.sidebarTierPill.textContent = "Pro (24h)";
+        if (el.headerPlansBtn) {
+          el.headerPlansBtn.classList.add("pro-provisional");
+          el.headerPlansBtn.classList.remove("pro-active");
+        }
+      } else if (daysLeft !== null && daysLeft > 0) {
+        el.headerTierText.textContent = `Pro · ${daysLeft} days left`;
+        el.sidebarTierPill.textContent = `Pro · ${daysLeft}d`;
+        if (el.headerPlansBtn) {
+          el.headerPlansBtn.classList.add("pro-active");
+          el.headerPlansBtn.classList.remove("pro-provisional");
+        }
+      } else {
+        el.headerTierText.textContent = "Pro";
+        el.sidebarTierPill.textContent = "Pro";
+        if (el.headerPlansBtn) {
+          el.headerPlansBtn.classList.add("pro-active");
+          el.headerPlansBtn.classList.remove("pro-provisional");
+        }
+      }
+    } else {
+      const lbl = TIER_LABELS[state.activeTier] || "Free";
+      el.headerTierText.textContent = lbl;
+      el.sidebarTierPill.textContent = lbl;
+      if (el.headerPlansBtn) {
+        el.headerPlansBtn.classList.remove("pro-active", "pro-provisional");
+      }
+    }
+  }
+
+  function showProExpiryBanner(message) {
+    const cleanMsg =
+      String(message || "").trim() ||
+      "Your 90-day Pro plan has expired — Renew to continue using all 32+ RF Super Models.";
+    if (el.proExpiryText) {
+      el.proExpiryText.textContent = cleanMsg;
+    }
+    if (el.proExpiryBanner) {
+      el.proExpiryBanner.classList.remove("hidden");
+    }
+    if (!state.expiryToastShown) {
+      state.expiryToastShown = true;
+      showToast(cleanMsg, "info");
+    }
+  }
+
+  function hideProExpiryBanner() {
+    if (el.proExpiryBanner) {
+      el.proExpiryBanner.classList.add("hidden");
+    }
+  }
+
+  function applyBillingStatusPayload(billing) {
+    if (!billing || typeof billing !== "object") return;
+    state.billingStatus = billing;
+    const st = String(billing.status || "free").toLowerCase();
+
+    if (st === "active" || st === "provisional") {
+      const isProv = st === "provisional" || Boolean(billing.is_provisional);
+      state.activeTier = "pro";
+      state.proAccess = billing.pro_access || {
+        code: billing.code || state.proCode,
+        email: billing.email || state.proEmail,
+        expires_at: billing.expires_at,
+        days_remaining: billing.days_remaining,
+        hours_remaining: billing.hours_remaining,
+        provisional: isProv,
+        is_provisional: isProv,
+      };
+      state.proAccess.is_provisional = isProv;
+      state.proAccess.provisional = isProv;
+
+      const resolvedCode = String(billing.code || state.proAccess.code || state.proCode || "").trim().toUpperCase();
+      const resolvedEmail = String(billing.email || state.proAccess.email || state.proEmail || "").trim().toLowerCase();
+      if (resolvedCode || resolvedEmail) {
+        saveProCode(resolvedCode, resolvedEmail, { provisional: isProv });
+      }
+      hideProExpiryBanner();
+      updateTierPillsUi();
+      renderRedeemStripNote();
+      return;
+    }
+
+    if (st === "expired") {
+      saveProCode("", state.proEmail || "", { clearEmail: false });
+      state.activeTier = billing.active_tier || "free";
+      state.proAccess = null;
+      updateTierPillsUi();
+      renderRedeemStripNote();
+      const expMsg =
+        billing.expired_message ||
+        (billing.expired_on
+          ? `Your 90-day Pro plan expired on ${billing.expired_on} — Renew`
+          : "Your 90-day Pro plan has expired — Renew");
+      showProExpiryBanner(expMsg);
+      return;
+    }
+
+    if (st === "revoked") {
+      saveProCode("", state.proEmail || "", { clearEmail: false });
+      state.activeTier = billing.active_tier || "free";
+      state.proAccess = null;
+      hideProExpiryBanner();
+      updateTierPillsUi();
+      renderRedeemStripNote();
+      return;
+    }
+
+    if (billing.active_tier) {
+      state.activeTier = billing.active_tier;
+    }
+    state.proAccess = billing.pro_access || null;
+    hideProExpiryBanner();
+    updateTierPillsUi();
+    renderRedeemStripNote();
+  }
+
   function applyStatusPayload(status) {
     if (!status) return;
     state.geminiStatus = Object.assign({}, state.geminiStatus, status);
@@ -1086,16 +1310,13 @@
       state.devMode = status.dev_mode;
       el.devTierSwitcher.classList.toggle("hidden", !state.devMode);
     }
-    if (status.active_tier) {
-      state.activeTier = status.active_tier;
-      el.devTierSelect.value = state.activeTier === "free" ? "free" : "pro";
-      const lbl = TIER_LABELS[state.activeTier] || state.activeTier;
-      el.sidebarTierPill.textContent = lbl;
-      el.headerTierText.textContent = lbl;
-    }
     if (status.pro_access !== undefined) {
       state.proAccess = status.pro_access;
     }
+    if (status.active_tier) {
+      state.activeTier = status.active_tier;
+    }
+    updateTierPillsUi();
     if (status.owner_upi_id) {
       state.ownerUpiId = status.owner_upi_id;
       state.upiConfigured = Boolean(status.upi_configured);
@@ -1153,24 +1374,166 @@
     return !personal.includes(domain) && (domain.includes("college") || domain.includes("univ") || domain.includes("iit") || domain.includes("nit"));
   }
 
-  function updateEmailHint() {
+  function hideCollegeAutocomplete() {
+    if (el.collegeAutocompleteList) {
+      el.collegeAutocompleteList.classList.add("hidden");
+      el.collegeAutocompleteList.innerHTML = "";
+    }
+  }
+
+  function renderCollegeAutocomplete(colleges) {
+    if (!el.collegeAutocompleteList) return;
+    if (!Array.isArray(colleges) || colleges.length === 0) {
+      hideCollegeAutocomplete();
+      return;
+    }
+    el.collegeAutocompleteList.innerHTML = "";
+    colleges.forEach((col) => {
+      const name = String(col.name || "").trim();
+      if (!name) return;
+      const btn = document.createElement("button");
+      btn.type = "button";
+      btn.className = "college-option-btn";
+      btn.setAttribute("role", "option");
+      const locParts = [col.short_name, col.state, col.category].filter(Boolean).join(" · ");
+      const domains = Array.isArray(col.domains) ? col.domains.slice(0, 2).join(", ") : (col.domain || "");
+      btn.innerHTML = `
+        <span class="college-option-name">${escapeHtml(name)}</span>
+        <span class="college-option-meta">
+          ${locParts ? `<span>${escapeHtml(locParts)}</span>` : ""}
+          ${domains ? `<span class="college-option-domain">${escapeHtml(domains)}</span>` : ""}
+        </span>
+      `;
+      btn.addEventListener("mousedown", (evt) => {
+        evt.preventDefault();
+        if (el.upiCollegeInput) el.upiCollegeInput.value = name;
+        state.selectedCollegeName = name;
+        hideCollegeAutocomplete();
+        scheduleVerifyStudentEmail();
+      });
+      el.collegeAutocompleteList.appendChild(btn);
+    });
+    el.collegeAutocompleteList.classList.remove("hidden");
+  }
+
+  function scheduleCollegeSearch() {
+    if (state.collegeSearchTimer) {
+      window.clearTimeout(state.collegeSearchTimer);
+      state.collegeSearchTimer = null;
+    }
+    const q = el.upiCollegeInput ? el.upiCollegeInput.value.trim() : "";
+    state.selectedCollegeName = q;
+    if (q.length < 2) {
+      hideCollegeAutocomplete();
+      return;
+    }
+    state.collegeSearchTimer = window.setTimeout(async () => {
+      state.collegeSearchTimer = null;
+      try {
+        const resp = await apiFetch(`/api/colleges/search?q=${encodeURIComponent(q)}`);
+        if (!resp.ok) {
+          hideCollegeAutocomplete();
+          return;
+        }
+        const data = await resp.json();
+        renderCollegeAutocomplete(data.colleges || []);
+      } catch (_err) {
+        hideCollegeAutocomplete();
+      }
+    }, 180);
+  }
+
+  function renderEmailVerificationHint(res) {
+    if (!el.upiEmailHint) return;
+    if (!res || typeof res !== "object") {
+      updateEmailHintFallback();
+      return;
+    }
+    const isVerified = Boolean(
+      res.verified_domain || res.is_verified_college_domain || res.is_college_email || res.verified
+    );
+    const matchedName = String(res.matched_college || res.college_name || "").trim();
+    const badgeLabel = String(res.badge || (isVerified ? "Verified College Domain" : "Manual ID Review")).trim();
+    const note = String(res.message || res.note || "").trim();
+
+    if (isVerified) {
+      el.upiEmailHint.className = "email-hint good";
+      el.upiEmailHint.innerHTML =
+        `<span class="email-verify-badge verified">${escapeHtml(badgeLabel)}</span>` +
+        `<span>${escapeHtml(matchedName && !note.includes(matchedName) ? `${matchedName} — ${note || "official college domain recognized."}` : (note || "Official college email domain recognized."))}</span>`;
+    } else {
+      el.upiEmailHint.className = "email-hint warn";
+      el.upiEmailHint.innerHTML =
+        `<span class="email-verify-badge manual">${escapeHtml(badgeLabel)}</span>` +
+        `<span>${escapeHtml(note || "Personal/Gmail address — please upload your College ID Card or Fee Receipt below for ₹49 verification.")}</span>`;
+    }
+  }
+
+  function updateEmailHintFallback() {
     if (state.proPlanOption !== "student") {
       el.upiEmailHint.classList.add("hidden");
       return;
     }
     const val = el.upiEmailInput.value.trim();
     if (!val || !val.includes("@")) {
-      el.upiEmailHint.textContent = "Use your institutional college email (.edu, .ac.in, .edu.in) if available.";
+      el.upiEmailHint.textContent = "Use your institutional college email (.edu, .ac.in, .edu.in) or Gmail + College ID/fee receipt.";
       el.upiEmailHint.className = "email-hint";
       return;
     }
     if (isInstitutionalEmail(val)) {
-      el.upiEmailHint.textContent = "College / institutional email domain recognized.";
       el.upiEmailHint.className = "email-hint good";
+      el.upiEmailHint.innerHTML =
+        '<span class="email-verify-badge verified">Verified College Domain</span>' +
+        "<span>College / institutional email domain recognized.</span>";
     } else {
-      el.upiEmailHint.textContent = "Non-institutional domain — admin will verify using your uploaded College ID / Fee Receipt.";
       el.upiEmailHint.className = "email-hint warn";
+      el.upiEmailHint.innerHTML =
+        '<span class="email-verify-badge manual">Manual ID Review</span>' +
+        "<span>Personal/Gmail domain — admin will verify using your uploaded College ID / Fee Receipt.</span>";
     }
+  }
+
+  function scheduleVerifyStudentEmail() {
+    if (state.emailVerifyTimer) {
+      window.clearTimeout(state.emailVerifyTimer);
+      state.emailVerifyTimer = null;
+    }
+    if (state.proPlanOption !== "student") {
+      el.upiEmailHint.classList.add("hidden");
+      return;
+    }
+    const emailVal = el.upiEmailInput ? el.upiEmailInput.value.trim() : "";
+    if (!emailVal || !emailVal.includes("@") || !emailVal.split("@")[1].includes(".")) {
+      updateEmailHintFallback();
+      return;
+    }
+    const collegeVal = el.upiCollegeInput ? el.upiCollegeInput.value.trim() : "";
+    state.emailVerifyTimer = window.setTimeout(async () => {
+      state.emailVerifyTimer = null;
+      try {
+        const resp = await apiFetch("/api/colleges/verify-email", {
+          method: "POST",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify({ email: emailVal, college_name: collegeVal }),
+        });
+        if (!resp.ok) {
+          updateEmailHintFallback();
+          return;
+        }
+        const data = await resp.json();
+        renderEmailVerificationHint(data);
+      } catch (_err) {
+        updateEmailHintFallback();
+      }
+    }, 220);
+  }
+
+  function updateEmailHint() {
+    if (state.proPlanOption !== "student") {
+      el.upiEmailHint.classList.add("hidden");
+      return;
+    }
+    scheduleVerifyStudentEmail();
   }
 
   async function openUpiPaymentFlow(planOption) {
@@ -1185,13 +1548,17 @@
       ? "College Student Pro — Direct UPI (₹49 / 3 months)"
       : "Pro Plan — Direct UPI (₹299 / 3 months)";
     el.upiPanelSub.textContent = isStudent
-      ? "Scan QR to pay ₹49, then enter your college email, 12-digit UTR, and upload College ID or Fee Receipt."
+      ? "Scan QR to pay ₹49, select your Indian college, enter your email + 12-digit UTR, and upload College ID or Fee Receipt."
       : "Scan QR to pay ₹299, then enter your email and 12-digit UPI UTR below for approval.";
     el.upiAmountBadge.textContent = isStudent ? "₹49 / 3 months (Student)" : "₹299 / 3 months";
     el.upiEmailLabel.textContent = isStudent
-      ? "College Email Address (.edu / .ac.in / .edu.in)"
+      ? "College Email Address (.ac.in / .edu.in / .edu) or Gmail"
       : "Email Address (for receiving your 90-day Pro code)";
     el.upiEmailInput.placeholder = isStudent ? "student@college.ac.in" : "you@example.com";
+    if (el.studentCollegeGroup) {
+      el.studentCollegeGroup.classList.toggle("hidden", !isStudent);
+    }
+    hideCollegeAutocomplete();
     el.studentProofGroup.classList.toggle("hidden", !isStudent);
     el.upiProofInput.required = isStudent;
     updateEmailHint();
@@ -4785,6 +5152,24 @@
   // ---------------------------------------------------------------------------
   // API Calls (Fast Chat First + Multi-Turn Follow-Ups + Dual AI Routing)
   // ---------------------------------------------------------------------------
+  async function fetchBillingStatus() {
+    try {
+      const params = new URLSearchParams();
+      if (state.proCode) params.set("code", state.proCode);
+      if (state.proEmail) params.set("email", state.proEmail);
+      const qs = params.toString() ? `?${params.toString()}` : "";
+      const resp = await apiFetch(`/api/billing/status${qs}`);
+      if (resp.ok) {
+        const billing = await resp.json();
+        applyBillingStatusPayload(billing);
+        return billing;
+      }
+    } catch (_err) {
+      // Non-fatal
+    }
+    return null;
+  }
+
   async function fetchStatus() {
     try {
       const qs = `?provider=${encodeURIComponent(state.aiProvider)}&model=${encodeURIComponent(state.aiModel)}`;
@@ -5223,10 +5608,97 @@
 
     el.upiEmailInput.addEventListener("input", updateEmailHint);
 
+    if (el.upiCollegeInput) {
+      el.upiCollegeInput.addEventListener("input", scheduleCollegeSearch);
+      el.upiCollegeInput.addEventListener("focus", () => {
+        if (el.upiCollegeInput.value.trim().length >= 2) {
+          scheduleCollegeSearch();
+        }
+      });
+      el.upiCollegeInput.addEventListener("blur", () => {
+        window.setTimeout(hideCollegeAutocomplete, 160);
+      });
+    }
+
+    if (el.proExpiryRenewBtn) {
+      el.proExpiryRenewBtn.addEventListener("click", () => {
+        openPlansModal("Renew your 90-day Pro Plan via Direct UPI (₹299 Standard / ₹49 Student) for instant 24h provisional unlock.");
+      });
+    }
+
+    if (el.dismissProExpiryBtn) {
+      el.dismissProExpiryBtn.addEventListener("click", hideProExpiryBanner);
+    }
+
+    if (el.restoreProForm) {
+      el.restoreProForm.addEventListener("submit", async (evt) => {
+        evt.preventDefault();
+        const identifier = el.restoreProInput ? el.restoreProInput.value.trim() : "";
+        if (!identifier) {
+          showToast("Enter your paid email address or RFPRO-XXXX-XXXX code.", "error");
+          return;
+        }
+        if (el.restoreProBtn) {
+          el.restoreProBtn.disabled = true;
+          el.restoreProBtn.textContent = "Restoring...";
+        }
+        el.checkoutStatusBox.classList.add("hidden");
+        try {
+          const resp = await apiFetch("/api/billing/restore", {
+            method: "POST",
+            headers: { "Content-Type": "application/json" },
+            body: JSON.stringify({ identifier }),
+          });
+          const data = await resp.json().catch(() => ({}));
+          if (!resp.ok) {
+            throw new Error(data.detail || "No active Pro plan found for that email or code.");
+          }
+          if (data.restored) {
+            const restoredCode = String(data.code || "").trim().toUpperCase();
+            const restoredEmail = String(data.email || (identifier.includes("@") ? identifier : "")).trim().toLowerCase();
+            saveProCode(restoredCode, restoredEmail, { provisional: Boolean(data.is_provisional) });
+            if (el.restoreProInput) el.restoreProInput.value = "";
+            await fetchBillingStatus();
+            await fetchStatus();
+            fetchSuperModels();
+            fetchSkills();
+            renderPlansModal();
+            showToast(data.message || "Pro plan restored on this device!", "success");
+            closePlansModal();
+          } else if (data.status === "expired") {
+            const expMsg =
+              data.expired_message ||
+              (data.expired_on
+                ? `Your 90-day Pro plan expired on ${data.expired_on} — Renew`
+                : "Your 90-day Pro plan has expired — Renew below.");
+            el.checkoutStatusBox.textContent = expMsg;
+            el.checkoutStatusBox.classList.remove("hidden");
+            showToast(expMsg, "info");
+          } else {
+            const msg = data.detail || data.message || "Could not restore Pro plan.";
+            el.checkoutStatusBox.textContent = msg;
+            el.checkoutStatusBox.classList.remove("hidden");
+            showToast(msg, "error");
+          }
+        } catch (err) {
+          const msg = err.message || "Could not restore Pro plan.";
+          el.checkoutStatusBox.textContent = msg;
+          el.checkoutStatusBox.classList.remove("hidden");
+          showToast(msg, "error");
+        } finally {
+          if (el.restoreProBtn) {
+            el.restoreProBtn.disabled = false;
+            el.restoreProBtn.textContent = "Restore Pro";
+          }
+        }
+      });
+    }
+
     el.upiPaymentForm.addEventListener("submit", async (evt) => {
       evt.preventDefault();
       const email = el.upiEmailInput.value.trim();
       const utr = el.upiUtrInput.value.replace(/\s+/g, "");
+      const collegeName = el.upiCollegeInput ? el.upiCollegeInput.value.trim() : "";
       if (!/^\d{12}$/.test(utr)) {
         showToast("Please enter a valid 12-digit UPI UTR / Transaction Reference ID.", "error");
         return;
@@ -5247,6 +5719,7 @@
       formData.append("plan_type", state.proPlanOption);
       formData.append("email", email);
       formData.append("utr", utr);
+      if (isStudent && collegeName) formData.append("college_name", collegeName);
       if (file) formData.append("proof", file, file.name);
 
       el.upiSubmitBtn.disabled = true;
@@ -5261,15 +5734,19 @@
         if (!resp.ok) throw new Error(data.detail || "Submission failed");
 
         el.upiPaymentForm.reset();
+        hideCollegeAutocomplete();
         el.upiPaymentSection.classList.add("hidden");
         el.plansGrid.classList.remove("hidden");
         const provCode = data.provisional_code || data.access_code || "";
         if (provCode) {
-          saveProCode(provCode);
+          saveProCode(provCode, email, { provisional: true });
+          await fetchBillingStatus();
           await fetchStatus();
           fetchSuperModels();
           fetchSkills();
           renderPlansModal();
+        } else if (email) {
+          saveProCode(state.proCode, email, { provisional: true });
         }
         el.checkoutStatusBox.innerHTML = `
           <strong>Submission ${escapeHtml(data.submission_id)} received!</strong>
@@ -5303,8 +5780,11 @@
         });
         const data = await resp.json().catch(() => ({}));
         if (!resp.ok) throw new Error(data.detail || "Invalid Pro Access Code");
-        saveProCode(data.code);
+        saveProCode(data.code, data.email || state.proEmail, {
+          provisional: Boolean(data.is_provisional || data.provisional),
+        });
         el.redeemCodeInput.value = "";
+        await fetchBillingStatus();
         await fetchStatus();
         fetchSuperModels();
         fetchSkills();
@@ -5728,6 +6208,7 @@
     updateSendButtonState();
     bindEvents();
 
+    await fetchBillingStatus();
     await fetchStatus();
     try {
       await fetchRecentTopics();
