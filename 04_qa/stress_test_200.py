@@ -756,21 +756,21 @@ def main() -> int:
             def _test_explicit_export(p: str = prompt, fmt: str = expected_fmt, i: int = idx) -> None:
                 detected = model_router_mod.detect_requested_exports(p)
                 assert fmt in detected, f"Expected {fmt!r} in detected exports {detected!r} for {p!r}"
-                # Exercise live export gating on EXPORT-01 (PDF: Free 402, Pro 200 + %PDF)
+                # Exercise live export gating on EXPORT-01 (PDF is Free 200 + %PDF; 60fps Video is Pro-gated 402)
                 if i == 1:
-                    r_free = client.post(
+                    r_free_pdf = client.post(
                         f"/api/export/{followup_slug}/pdf",
                         headers={"X-Studio-Tier": "free", "X-Forwarded-For": "10.203.1.1"},
                     )
-                    assert r_free.status_code == 402, f"Expected 402 for Free PDF export, got {r_free.status_code}"
-                    r_pro = client.post(
-                        f"/api/export/{followup_slug}/pdf",
-                        headers={"X-Studio-Tier": "pro", "X-Forwarded-For": "10.203.1.2"},
+                    assert r_free_pdf.status_code == 200, f"Expected 200 for Free PDF export, got {r_free_pdf.status_code}"
+                    r_free_vid = client.post(
+                        f"/api/export/{followup_slug}/video",
+                        headers={"X-Studio-Tier": "free", "X-Forwarded-For": "10.203.1.1"},
                     )
-                    assert r_pro.status_code == 200, f"Expected 200 for Pro PDF export, got {r_pro.status_code}"
+                    assert r_free_vid.status_code == 402, f"Expected 402 for Free 60fps Video export, got {r_free_vid.status_code}"
                     r_dl = client.get(
                         f"/api/download/{followup_slug}/pdf",
-                        headers={"X-Studio-Tier": "pro"},
+                        headers={"X-Studio-Tier": "free"},
                     )
                     assert r_dl.status_code == 200 and r_dl.content.startswith(b"%PDF"), "Invalid PDF download bytes"
                 elif i == 9:

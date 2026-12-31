@@ -135,12 +135,15 @@ def main() -> None:
         r_samp = client.get("/api/rf/sample/patch", headers=free_hdrs)
         assert r_samp.status_code == 200, f"Free /api/rf/sample/patch failed: {r_samp.status_code}"
 
-        # 1d. Exports remain Pro-gated on Free tier
-        assert client.post(f"/api/export/{d_chat['slug']}/pdf", headers=free_hdrs).status_code == 402
-        assert client.post(f"/api/rf/report/{aid_free}/pdf", headers=free_hdrs).status_code == 402
+        # 1d. PDF/DOCX/CSV/MD exports are Free (200 OK); 60fps Video export & .py scripts remain Pro-gated (402)
+        assert client.post(f"/api/export/{d_chat['slug']}/pdf", headers=free_hdrs).status_code == 200
+        assert client.post(f"/api/export/{d_chat['slug']}/csv", headers=free_hdrs).status_code == 200
+        assert client.post(f"/api/export/{d_chat['slug']}/md", headers=free_hdrs).status_code == 200
+        assert client.post(f"/api/rf/report/{aid_free}/pdf", headers=free_hdrs).status_code == 200
+        assert client.post(f"/api/export/{d_chat['slug']}/video", headers=free_hdrs).status_code == 402
         assert client.post(f"/api/rf/script/{aid_free}", headers=free_hdrs).status_code == 402
 
-        print("[PASS] 1. Free users get HTTP 200 on /api/chat, /api/chat/upload, /api/rf/upload, /api/rf/sample while exports remain Pro-gated (402)")
+        print("[PASS] 1. Free users get HTTP 200 on uploads & PDF/CSV/MD exports while 60fps Video & .py scripts remain Pro-gated (402)")
 
         # ------------------------------------------------------------------
         # 2. 32 Super Models across 6 Categories (Browse + Search + Filter)
@@ -253,7 +256,7 @@ def main() -> None:
         free_hl = " ".join(tiers["free"]["highlights"]).lower()
         pro_hl = " ".join(tiers["pro"]["highlights"]).lower()
         assert "upload any file" in free_hl and ".s1p/.s2p/.s4p" in free_hl
-        assert "32+" in pro_hl and "super models" in pro_hl
+        assert "32" in pro_hl and "super models" in pro_hl
 
         url_re = re.compile(r"https?://", re.IGNORECASE)
         for rel in ("index.html", "styles.css", "tokens.css", "app.js", "admin.html"):

@@ -17,7 +17,7 @@
   const ACTIVE_PROJECT_STORAGE_KEY = "rf_studio_active_project";
 
   const PROVIDER_MODELS = {
-    gemini: ["gemini-2.5-pro", "gemini-2.5-flash"],
+    gemini: ["gemini-3.5-flash-lite", "gemini-3.5-flash", "gemini-3.5-pro"],
     openai: ["gpt-4o", "gpt-4o-mini", "o3-mini"],
   };
 
@@ -170,9 +170,9 @@
     tiers: {},
     quota: null,
     byokKeys: { gemini: "", openai: "", groq: "", openrouter: "" },
-    geminiStatus: { configured: false, active_provider: "offline", model: "gemini-2.5-pro" },
+    geminiStatus: { configured: false, active_provider: "offline", model: "gemini-3.5-flash-lite" },
     aiProvider: "gemini",
-    aiModel: "gemini-2.5-pro",
+    aiModel: "gemini-3.5-flash-lite",
     availableModels: {
       gemini: PROVIDER_MODELS.gemini.slice(),
       openai: PROVIDER_MODELS.openai.slice(),
@@ -393,6 +393,7 @@
     restoreProForm: document.getElementById("restoreProForm"),
     restoreProInput: document.getElementById("restoreProInput"),
     restoreProBtn: document.getElementById("restoreProBtn"),
+    redeemProStrip: document.getElementById("redeemProStrip"),
     redeemCodeForm: document.getElementById("redeemCodeForm"),
     redeemCodeInput: document.getElementById("redeemCodeInput"),
     redeemCodeBtn: document.getElementById("redeemCodeBtn"),
@@ -775,7 +776,10 @@
   function loadModelSelection() {
     try {
       const savedProv = window.localStorage.getItem(PROVIDER_STORAGE_KEY);
-      const savedModel = window.localStorage.getItem(MODEL_STORAGE_KEY);
+      let savedModel = window.localStorage.getItem(MODEL_STORAGE_KEY);
+      if (savedModel && savedModel.toLowerCase().startsWith("gemini-2.")) {
+        savedModel = savedModel.toLowerCase().includes("pro") ? "gemini-3.5-pro" : "gemini-3.5-flash-lite";
+      }
       state.aiProvider = savedProv === "openai" ? "openai" : "gemini";
       const models = getModelsForProvider(state.aiProvider);
       if (savedModel && models.includes(savedModel)) {
@@ -785,7 +789,7 @@
       }
     } catch (_err) {
       state.aiProvider = "gemini";
-      state.aiModel = "gemini-2.5-pro";
+      state.aiModel = "gemini-3.5-flash-lite";
     }
     syncModelSelectorUi();
   }
@@ -1598,6 +1602,7 @@
         "Chat (Gemini + ChatGPT) & limited daily Deep Research queries",
         "60 fps interactive HTML5 Canvas animations (always free!)",
         "Upload any file, image, PDF, doc, code, or .s1p/.s2p/.s4p (live Smith Chart)",
+        "Export PDF, DOCX, Markdown & Anki CSV study documents",
         "Built-in RF & Telecom presets + BYOK (Gemini / OpenAI / Groq / OpenRouter)",
       ],
     };
@@ -1608,12 +1613,18 @@
       student_price_inr: 49,
       billing_period: "3 months",
       highlights: [
-        "All 32+ RF Optimization, Surrogate Modeling, PyAEDT & Automation Super Models",
+        "All 32 RF Super Models (Optimization, Surrogate Modeling, PyAEDT Automation)",
         "Unlimited Deep Research with grounded web citations",
-        "Unlimited on-demand PDF, DOCX, 60 fps Video, Anki CSV & PyAEDT .py exports",
+        "60 fps Video Export & downloadable PyAEDT / Python automation scripts",
         "Supabase cloud sync for Projects, Custom Skills & Study History",
       ],
     };
+
+    const isFreeActive = state.activeTier === "free";
+    const isProActive = state.activeTier === "pro";
+
+    if (el.restoreProBox) el.restoreProBox.classList.toggle("hidden", isProActive);
+    if (el.redeemProStrip) el.redeemProStrip.classList.toggle("hidden", isProActive);
 
     el.upiPaymentSection.classList.add("hidden");
     el.plansGrid.classList.remove("hidden");
@@ -1621,13 +1632,12 @@
     renderRedeemStripNote();
 
     // Card 1: Free (₹0 / forever)
-    const isFreeActive = state.activeTier === "free";
     const freeCard = document.createElement("div");
     freeCard.className = `plan-card ${isFreeActive ? "active-plan" : ""}`;
     const freeList = (freeTier.highlights || []).map((h) => `<li>${escapeHtml(h)}</li>`).join("");
     const freeBtnHtml = isFreeActive
       ? `<button type="button" class="export-btn ready" disabled>Current Active Plan</button>`
-      : `<button type="button" class="export-btn" data-switch-tier="free">Switch to Free</button>`;
+      : "";
     freeCard.innerHTML = `
       <div>
         <div class="plan-name-row">
@@ -1637,17 +1647,29 @@
         <div class="plan-price">₹0 <span class="plan-period">/ forever</span></div>
         <ul class="plan-list">${freeList}</ul>
       </div>
-      <div>${freeBtnHtml}</div>
+      ${freeBtnHtml ? `<div>${freeBtnHtml}</div>` : ""}
     `;
     el.plansGrid.appendChild(freeCard);
 
     // Card 2: Pro Plan (₹299 Standard / ₹49 Verified Student toggle)
-    const isProActive = state.activeTier === "pro";
     const isStudent = state.proPlanOption === "student";
     const activePrice = isStudent ? (proTier.student_price_inr || 49) : (proTier.price_inr || 299);
     const proCard = document.createElement("div");
     proCard.className = `plan-card ${isProActive ? "active-plan" : ""}`;
     const proList = (proTier.highlights || []).map((h) => `<li>${escapeHtml(h)}</li>`).join("");
+
+    let proActionHtml = `<button type="button" class="canvas-chip primary-chip" id="payViaUpiBtn">Pay ₹${escapeHtml(activePrice)} via UPI</button>`;
+    if (isProActive) {
+      const pa = state.proAccess || {};
+      const isProv = Boolean(pa.provisional || pa.is_provisional);
+      const daysLeft = pa.days_remaining;
+      const proActiveLabel = isProv
+        ? "Current Active Plan (24h Provisional)"
+        : daysLeft !== undefined && daysLeft !== null
+        ? `Current Active Plan (${daysLeft} days left)`
+        : "Current Active Plan";
+      proActionHtml = `<button type="button" class="export-btn ready pro-active-badge-btn" disabled>${escapeHtml(proActiveLabel)}</button>`;
+    }
 
     proCard.innerHTML = `
       <div>
@@ -1656,27 +1678,29 @@
           ${isProActive ? '<span class="tier-mini-pill">Active</span>' : '<span class="tier-mini-pill">90 Days</span>'}
         </div>
 
-        <div class="pro-toggle" role="tablist" aria-label="Choose Standard or Student pricing">
-          <button type="button" class="pro-toggle-btn ${!isStudent ? "active" : ""}" data-pro-opt="standard" role="tab" aria-selected="${!isStudent ? "true" : "false"}">
-            Standard User<br>₹${escapeHtml(proTier.price_inr || 299)} / 3 mo
-          </button>
-          <button type="button" class="pro-toggle-btn ${isStudent ? "active" : ""}" data-pro-opt="student" role="tab" aria-selected="${isStudent ? "true" : "false"}">
-            College Student<br>₹${escapeHtml(proTier.student_price_inr || 49)} / 3 mo
-          </button>
-        </div>
+        ${
+          isProActive
+            ? ""
+            : `<div class="pro-toggle" role="tablist" aria-label="Choose Standard or Student pricing">
+                <button type="button" class="pro-toggle-btn ${!isStudent ? "active" : ""}" data-pro-opt="standard" role="tab" aria-selected="${!isStudent ? "true" : "false"}">
+                  Standard User<br>₹${escapeHtml(proTier.price_inr || 299)} / 3 mo
+                </button>
+                <button type="button" class="pro-toggle-btn ${isStudent ? "active" : ""}" data-pro-opt="student" role="tab" aria-selected="${isStudent ? "true" : "false"}">
+                  College Student<br>₹${escapeHtml(proTier.student_price_inr || 49)} / 3 mo
+                </button>
+              </div>`
+        }
 
         <div class="plan-price">₹${escapeHtml(activePrice)} <span class="plan-period">/ 3 months</span></div>
         ${
-          isStudent
+          !isProActive && isStudent
             ? '<div class="student-req-note">Requires College Email + College ID Card or Fee Receipt</div>'
             : ""
         }
         <ul class="plan-list">${proList}</ul>
       </div>
       <div>
-        <button type="button" class="canvas-chip primary-chip" id="payViaUpiBtn">
-          Pay ₹${escapeHtml(activePrice)} via UPI
-        </button>
+        ${proActionHtml}
       </div>
     `;
     el.plansGrid.appendChild(proCard);

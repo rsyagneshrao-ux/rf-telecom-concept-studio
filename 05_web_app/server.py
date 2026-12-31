@@ -449,7 +449,7 @@ def _get_provider_status(
         "configured": bool(base.get("configured")),
         "has_api_key": bool(base.get("has_api_key")),
         "sdk_installed": bool(base.get("sdk_installed")),
-        "model": pref_model or base.get("model", "gemini-2.5-pro"),
+        "model": pref_model or base.get("model", "gemini-3.5-flash-lite"),
         "providers": {
             "gemini": bool(base.get("configured")),
             "openai": False,
@@ -457,7 +457,7 @@ def _get_provider_status(
             "openrouter": False,
         },
         "available_models": {
-            "gemini": ["gemini-2.5-pro", "gemini-2.5-flash"],
+            "gemini": ["gemini-3.5-flash-lite", "gemini-3.5-flash", "gemini-3.5-pro"],
             "openai": ["gpt-4o", "gpt-4o-mini", "o3-mini"],
         },
         "env_path": base.get("env_path", str(PROJECT_ROOT / ".env")),
@@ -1962,13 +1962,16 @@ async def _handle_new_concept(
 ) -> dict[str, Any]:
     """Shared fast-chat-first pipeline for POST /api/generate, /api/chat, and /api/chat/upload."""
     requested_exports = _detect_exports(message, ui_attachments)
-    if requested_exports and not plans.has_feature(tier_id, "exports"):
+    blocked_exports = [
+        fmt for fmt in requested_exports if not plans.is_export_format_allowed(tier_id, fmt)
+    ]
+    if blocked_exports:
         return JSONResponse(
             status_code=402,
             content=plans.build_upgrade_payload(
                 tier_id,
-                "exports",
-                "On-demand PDF, DOCX, 60fps Video & Anki CSV exports require the Pro Plan (₹299 / 3 months — or ₹49 / 3 months for Verified Students).",
+                "video_exports",
+                "60 fps Video export requires the Pro Plan (₹299 / 3 months — or ₹49 / 3 months for Verified Students). PDF, DOCX, Markdown & Anki CSV exports are Free!",
             ),
         )  # type: ignore[return-value]
 
@@ -2278,11 +2281,14 @@ async def _process_chat_turn(
 
     prompt_analysis = _analyze_prompt_intent(msg)
     requested_exports = _detect_exports(msg, ui_attachments)
-    if requested_exports and not plans.has_feature(tier, "exports"):
+    blocked_exports = [
+        fmt for fmt in requested_exports if not plans.is_export_format_allowed(tier, fmt)
+    ]
+    if blocked_exports:
         return _upgrade_response(
             tier,
-            "exports",
-            "On-demand PDF, DOCX, 60fps Video & Anki CSV exports require the Pro Plan (₹299 / 3 months — or ₹49 / 3 months for Verified Students).",
+            "video_exports",
+            "60 fps Video export requires the Pro Plan (₹299 / 3 months — or ₹49 / 3 months for Verified Students). PDF, DOCX, Markdown & Anki CSV exports are Free!",
         )
 
     generated_downloads: list[dict[str, Any]] = []
@@ -2460,18 +2466,17 @@ async def chat_upload_endpoint(request: Request) -> Any:
 @app.post("/api/export/{slug}/{fmt}")
 async def export_artifact_on_demand(slug: str, fmt: str, request: Request) -> Any:
     tier = _active_tier(request)
-    if not plans.has_feature(tier, "exports"):
-        return _upgrade_response(
-            tier,
-            "exports",
-            "On-demand PDF, DOCX, 60fps Video & Anki CSV exports require the Pro Plan (₹299 / 3 months — or ₹49 / 3 months for Verified Students).",
-        )
-
     normalized = _normalize_format(fmt)
     if normalized not in EXPORTABLE_FORMATS:
         raise HTTPException(
             status_code=404,
             detail=f"Unsupported export format {fmt!r}. Expected one of: pdf, docx, video, gif, csv, md.",
+        )
+    if not plans.is_export_format_allowed(tier, normalized):
+        return _upgrade_response(
+            tier,
+            "video_exports",
+            "60 fps Video export requires the Pro Plan (₹299 / 3 months — or ₹49 / 3 months for Verified Students). PDF, DOCX, Markdown & Anki CSV exports are Free!",
         )
     return await asyncio.to_thread(_build_single_artifact_locked, slug, normalized, tier)
 
@@ -2712,11 +2717,11 @@ async def analyze_touchstone_endpoint(request: Request) -> Any:
 @app.post("/api/rf/script/{analysis_id}")
 async def build_rf_postprocessing_script(analysis_id: str, request: Request) -> Any:
     tier = _active_tier(request)
-    if not plans.has_feature(tier, "exports"):
+    if not plans.has_feature(tier, "pro_skills"):
         return _upgrade_response(
             tier,
-            "exports",
-            "On-demand Python post-processing script (.py) exports require the Pro Plan (₹299 / 3 months — or ₹49 / 3 months for Verified Students).",
+            "pro_skills",
+            "Automated Python post-processing script (.py) generation requires the Pro Plan (₹299 / 3 months — or ₹49 / 3 months for Verified Students).",
         )
 
     analysis = _load_rf_analysis(analysis_id)
@@ -2742,11 +2747,11 @@ async def build_rf_postprocessing_script(analysis_id: str, request: Request) -> 
 @app.get("/api/rf/script/{analysis_id}/download")
 async def download_rf_postprocessing_script(analysis_id: str, request: Request) -> Any:
     tier = _active_tier(request)
-    if not plans.has_feature(tier, "exports"):
+    if not plans.has_feature(tier, "pro_skills"):
         return _upgrade_response(
             tier,
-            "exports",
-            "On-demand Python post-processing script (.py) exports require the Pro Plan (₹299 / 3 months — or ₹49 / 3 months for Verified Students).",
+            "pro_skills",
+            "Automated Python post-processing script (.py) downloads require the Pro Plan (₹299 / 3 months — or ₹49 / 3 months for Verified Students).",
         )
 
     analysis = _load_rf_analysis(analysis_id)
@@ -2775,14 +2780,7 @@ def _build_rf_pdf_locked(report_mod: Any, analysis: dict[str, Any], pdf_path: Pa
 
 @app.post("/api/rf/report/{analysis_id}/pdf")
 async def build_rf_pdf_report(analysis_id: str, request: Request) -> Any:
-    tier = _active_tier(request)
-    if not plans.has_feature(tier, "exports"):
-        return _upgrade_response(
-            tier,
-            "exports",
-            "On-demand Touchstone PDF report exports require the Pro Plan (₹299 / 3 months — or ₹49 / 3 months for Verified Students).",
-        )
-
+    del request
     report_mod = _require_optional("07_rf_analyzer.report_pdf", "Touchstone PDF Report Builder")
     analysis = _load_rf_analysis(analysis_id)
     pdf_path = RF_ANALYSES_DIR / f"{analysis_id}_report.pdf"
@@ -2803,13 +2801,7 @@ async def build_rf_pdf_report(analysis_id: str, request: Request) -> Any:
 
 @app.get("/api/rf/report/{analysis_id}/download")
 def download_rf_pdf_report(analysis_id: str, request: Request) -> Any:
-    tier = _active_tier(request)
-    if not plans.has_feature(tier, "exports"):
-        return _upgrade_response(
-            tier,
-            "exports",
-            "On-demand Touchstone PDF report exports require the Pro Plan (₹299 / 3 months — or ₹49 / 3 months for Verified Students).",
-        )
+    del request
 
     if not _ID_RE.match(analysis_id):
         raise HTTPException(status_code=404, detail=f"Invalid analysis id: {analysis_id!r}")

@@ -40,13 +40,14 @@ try:
 except Exception:
     _schema_utils = None  # type: ignore[assignment]
 
-DEFAULT_GEMINI_MODEL = "gemini-2.5-pro"
-FALLBACK_GEMINI_MODEL = "gemini-2.5-flash"
+DEFAULT_GEMINI_MODEL = "gemini-3.5-flash-lite"
+DEEP_RESEARCH_GEMINI_MODEL = "gemini-3.5-flash"
+FALLBACK_GEMINI_MODEL = "gemini-3.5-flash-lite"
 DEFAULT_OPENAI_MODEL = "gpt-4o-mini"
 DEFAULT_GROQ_MODEL = "llama-3.3-70b-versatile"
 DEFAULT_OPENROUTER_MODEL = "google/gemini-2.0-flash-exp:free"
 
-SUPPORTED_GEMINI_MODELS = ("gemini-2.5-pro", "gemini-2.5-flash")
+SUPPORTED_GEMINI_MODELS = ("gemini-3.5-flash-lite", "gemini-3.5-flash", "gemini-3.5-pro")
 SUPPORTED_OPENAI_MODELS = ("gpt-4o", "gpt-4o-mini", "o3-mini")
 
 OPENAI_API_URL = "https://api.openai.com/v1/chat/completions"
@@ -314,13 +315,32 @@ def _resolve_provider_keys(byok_keys: dict[str, Any] | None = None) -> dict[str,
     }
 
 
-def _resolve_model_for_provider(provider: str, preferred_model: str | None = None) -> str:
+def _normalize_gemini_model_name(raw_model: str) -> str:
+    cleaned = (raw_model or "").strip()
+    lower = cleaned.lower()
+    if lower.startswith("gemini-2."):
+        return "gemini-3.5-pro" if "pro" in lower else "gemini-3.5-flash-lite"
+    return cleaned
+
+
+def _resolve_model_for_provider(
+    provider: str,
+    preferred_model: str | None = None,
+    mode: str | None = None,
+) -> str:
     _load_env_file()
     pref = (preferred_model or "").strip()
+    if provider == "gemini" and pref:
+        pref = _normalize_gemini_model_name(pref)
     if pref and _model_matches_provider(provider, pref):
         return pref
     if provider == "gemini":
-        return (os.environ.get("GEMINI_MODEL") or "").strip() or DEFAULT_GEMINI_MODEL
+        env_model = _normalize_gemini_model_name(os.environ.get("GEMINI_MODEL") or "")
+        if env_model:
+            return env_model
+        if mode in ("deep_research", "pro_skills"):
+            return DEEP_RESEARCH_GEMINI_MODEL
+        return DEFAULT_GEMINI_MODEL
     if provider == "openai":
         return (os.environ.get("OPENAI_MODEL") or "").strip() or DEFAULT_OPENAI_MODEL
     if provider == "groq":
@@ -886,12 +906,11 @@ def _call_gemini(
     from google import genai
     from google.genai import types
 
-    primary_model = _resolve_model_for_provider("gemini", preferred_model=model)
-    candidate_models = [primary_model]
-    if FALLBACK_GEMINI_MODEL not in candidate_models:
-        candidate_models.append(FALLBACK_GEMINI_MODEL)
-    if DEFAULT_GEMINI_MODEL not in candidate_models:
-        candidate_models.append(DEFAULT_GEMINI_MODEL)
+    primary_model = _resolve_model_for_provider("gemini", preferred_model=model, mode=mode)
+    candidate_models: list[str] = []
+    for cand in (primary_model, FALLBACK_GEMINI_MODEL, DEEP_RESEARCH_GEMINI_MODEL):
+        if cand and cand not in candidate_models:
+            candidate_models.append(cand)
 
     client = genai.Client(api_key=api_key)
 
@@ -926,6 +945,14 @@ def _call_gemini(
                 types.GenerateContentConfig(
                     system_instruction=RF_MENTOR_SYSTEM_INSTRUCTION,
                     thinking_config=_make_thinking_config(types, model_name),
+                ),
+            )
+        )
+        attempt_configs.append(
+            (
+                False,
+                types.GenerateContentConfig(
+                    system_instruction=RF_MENTOR_SYSTEM_INSTRUCTION,
                 ),
             )
         )
@@ -1515,7 +1542,11 @@ def route_chat(
         if not ready_providers.get(provider):
             continue
         try:
-            chosen_model = _resolve_model_for_provider(provider, preferred_model=preferred_model)
+            chosen_model = _resolve_model_for_provider(
+                provider,
+                preferred_model=preferred_model,
+                mode=normalized_mode,
+            )
             if provider == "gemini":
                 res = _call_gemini(
                     keys["gemini"],
@@ -1626,6 +1657,7 @@ def route_chat(
 
 
 __all__ = [
+    "DEEP_RESEARCH_GEMINI_MODEL",
     "DEFAULT_GEMINI_MODEL",
     "DEFAULT_GROQ_MODEL",
     "DEFAULT_OPENAI_MODEL",

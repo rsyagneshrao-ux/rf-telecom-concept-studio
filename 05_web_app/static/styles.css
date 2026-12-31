@@ -1950,6 +1950,9 @@ button.primary-chip:hover:not(:disabled) {
 }
 
 .error-banner {
+  position: relative;
+  margin: 8px 0;
+  z-index: 2;
   display: flex;
   align-items: center;
   justify-content: space-between;
@@ -4339,7 +4342,18 @@ label.skill-toggle-switch input[type="checkbox"]:focus-visible + span {
 /* ==========================================================================
    Persistent Pro Status Pill, Expiry Banner, Cross-Device Restore & College Autocomplete
    ========================================================================== */
-.pro-expiry-banner {
+.pro-active-badge-btn {
+  width: 100%;
+  justify-content: center;
+  padding: 9px 14px;
+  border-radius: 10px;
+  border: 1px solid var(--emerald);
+  background: var(--emerald-soft, rgba(52, 211, 153, 0.14));
+  color: var(--emerald);
+  font-weight: 700;
+  cursor: default;
+  opacity: 0.96;
+}
   margin: 0 20px 8px;
   padding: 10px 14px;
   border-radius: 12px;

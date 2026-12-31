@@ -858,9 +858,14 @@ def run_suite(host: str, port: int) -> int:
                     f"Free tier should block /api/super-models/.../run with 402 + upgrade_required: got {st_sm} {sm_data}"
                 )
 
-                st_ex, _, ex_data = runner.request_json("POST", f"/api/export/{motion_slug}/pdf")
+                # PDF/DOCX/CSV/MD exports are Free (200 OK); 60fps Video export is Pro-gated (402)
+                st_ex_pdf, _, ex_pdf_data = runner.request_json("POST", f"/api/export/{motion_slug}/pdf")
+                assert st_ex_pdf == 200 and ex_pdf_data.get("download_url"), (
+                    f"Free tier should allow /api/export/.../pdf: got {st_ex_pdf} {ex_pdf_data}"
+                )
+                st_ex, _, ex_data = runner.request_json("POST", f"/api/export/{motion_slug}/video")
                 assert st_ex == 402 and ex_data.get("upgrade_required") is True, (
-                    f"Free tier should block /api/export/.../pdf with 402 + upgrade_required: got {st_ex} {ex_data}"
+                    f"Free tier should block /api/export/.../video with 402 + upgrade_required: got {st_ex} {ex_data}"
                 )
 
                 # Verify Free daily quota status & BYOK bypass without making outbound API calls

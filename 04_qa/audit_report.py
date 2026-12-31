@@ -928,7 +928,7 @@ def run_audit() -> int:
                     "Explain EBG surface wave bandgap unique_gemini_token",
                     mode="deep_research",
                     preferred_provider="gemini",
-                    preferred_model="gemini-2.5-pro",
+                    preferred_model="gemini-3.5-pro",
                     byok_keys={"gemini": TEST_GEMINI_KEY},
                 )
                 assert r_ok["mode"] == "gemini_thinking" and r_ok["provider"] == "gemini"
@@ -946,7 +946,7 @@ def run_audit() -> int:
                         f"Gemini error probe {st_name}",
                         mode="fast",
                         preferred_provider="gemini",
-                        preferred_model="gemini-2.5-pro",
+                        preferred_model="gemini-3.5-pro",
                         byok_keys={"gemini": TEST_GEMINI_KEY},
                     )
                     assert r_e["error_code"] == expected_code and r_e["error"], (

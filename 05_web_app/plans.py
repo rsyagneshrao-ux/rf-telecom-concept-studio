@@ -22,6 +22,9 @@ PRO_STANDARD_PRICE_INR = 299
 PRO_STUDENT_PRICE_INR = 49
 PRO_DURATION_DAYS = 90
 
+FREE_EXPORT_FORMATS: frozenset[str] = frozenset({"pdf", "docx", "csv", "md"})
+PRO_EXPORT_FORMATS: frozenset[str] = frozenset({"video", "gif"})
+
 _TRUE_VALUES = frozenset({"1", "true", "yes", "on"})
 _FALSE_VALUES = frozenset({"0", "false", "no", "off"})
 
@@ -64,6 +67,7 @@ def get_tiers_catalog() -> dict[str, dict[str, Any]]:
                 f"Chat (Gemini + ChatGPT) & up to {free_limit} Deep Research queries/day",
                 "60 fps interactive HTML5 Canvas animations (always free!)",
                 "Upload any file, image, PDF, doc, code, or .s1p/.s2p/.s4p (live Smith Chart)",
+                "Export PDF, DOCX, Markdown & Anki CSV study documents",
                 "Built-in RF & Telecom presets + BYOK (Gemini / OpenAI / Groq / OpenRouter)",
             ],
             "features": {
@@ -74,7 +78,8 @@ def get_tiers_catalog() -> dict[str, dict[str, Any]]:
                 "byok": True,
                 "file_uploads": True,
                 "touchstone_analyzer": True,
-                "exports": False,
+                "exports": True,
+                "video_exports": False,
                 "cloud_storage": False,
                 "pro_skills": False,
                 "super_models": False,
@@ -89,9 +94,9 @@ def get_tiers_catalog() -> dict[str, dict[str, Any]]:
             "duration_days": PRO_DURATION_DAYS,
             "daily_deep_limit": None,
             "highlights": [
-                "All 32+ RF Optimization, Surrogate Modeling, PyAEDT & Automation Super Models",
+                "All 32 RF Super Models (Optimization, Surrogate Modeling, PyAEDT Automation)",
                 "Unlimited Deep Research with grounded web citations",
-                "Unlimited on-demand PDF, DOCX, 60 fps Video, Anki CSV & PyAEDT .py exports",
+                "60 fps Video Export & downloadable PyAEDT / Python automation scripts",
                 "Supabase cloud sync for Projects, Custom Skills & Study History",
             ],
             "features": {
@@ -103,6 +108,7 @@ def get_tiers_catalog() -> dict[str, dict[str, Any]]:
                 "file_uploads": True,
                 "touchstone_analyzer": True,
                 "exports": True,
+                "video_exports": True,
                 "cloud_storage": True,
                 "pro_skills": True,
                 "super_models": True,
@@ -160,6 +166,16 @@ def has_feature(tier_id: str, feature_key: str) -> bool:
     catalog = get_tiers_catalog()
     tier = catalog.get(tier_id, catalog["free"])
     return bool(tier.get("features", {}).get(feature_key, False))
+
+
+def is_export_format_allowed(tier_id: str, fmt: str) -> bool:
+    """PDF, DOCX, Markdown, and Anki CSV are Free; 60 fps Video/GIF exports require Pro."""
+    cleaned = (fmt or "").strip().lower()
+    if cleaned in FREE_EXPORT_FORMATS:
+        return True
+    if cleaned in PRO_EXPORT_FORMATS:
+        return has_feature(tier_id, "video_exports")
+    return has_feature(tier_id, "exports")
 
 
 def required_tier_for_feature(feature_key: str) -> str:
