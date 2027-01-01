@@ -4738,3 +4738,77 @@ label.skill-toggle-switch input[type="checkbox"]:focus-visible + span {
   color: var(--amber);
   border: 1px solid var(--accent-border);
 }
+
+/* --------------------------------------------------------------------------
+ * Super Model Honest Note, Verified Python Calculations & Preview Modal
+ * -------------------------------------------------------------------------- */
+.sm-honest-note {
+  margin-top: 8px;
+  padding: 8px 12px;
+  border-radius: 10px;
+  background: var(--accent-soft);
+  border: 1px solid var(--accent-border);
+  color: var(--text);
+  font-size: 0.78rem;
+  line-height: 1.45;
+}
+
+.verified-calcs-card {
+  border-radius: var(--radius-md);
+  border: 1px solid var(--accent-border);
+  background: var(--surface-elev);
+  padding: 12px 14px;
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+}
+
+.verified-calcs-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  flex-wrap: wrap;
+}
+
+.verified-calcs-title {
+  font-size: 0.84rem;
+  font-weight: 700;
+  color: var(--accent-strong);
+}
+
+.verified-calcs-grid {
+  display: grid;
+  grid-template-columns: repeat(auto-fit, minmax(145px, 1fr));
+  gap: 8px;
+}
+
+.verified-calcs-eqs {
+  font-family: var(--font-mono);
+  font-size: 0.72rem;
+  color: var(--text-muted);
+  display: flex;
+  flex-direction: column;
+  gap: 3px;
+}
+
+.sm-preview-body {
+  display: flex;
+  flex-direction: column;
+  gap: 12px;
+  max-height: 75vh;
+  overflow-y: auto;
+}
+
+.sm-preview-code-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+}
+
+.sm-preview-code {
+  max-height: 280px;
+  overflow: auto;
+  margin: 0;
+}

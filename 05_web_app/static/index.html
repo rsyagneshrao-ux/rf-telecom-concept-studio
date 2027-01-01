@@ -411,6 +411,7 @@
                 <div class="ws-title-group">
                   <h2>RF Skills &amp; 32 Pro Super Models</h2>
                   <p>Browse all <strong>32 specialized RF Optimization, Surrogate Modeling, Ansys HFSS/PyAEDT, 5G MIMO, VNA &amp; IEEE Automation Super Models</strong>. Inspect what each automates and time saved, or build your own custom RF skills.</p>
+                  <p class="sm-honest-note">Generates verified RF calculations, workflows &amp; runnable PyAEDT/Python scripts (run HFSS simulations locally on your machine).</p>
                 </div>
                 <div class="ws-actions">
                   <span id="skillsTierBadge" class="ws-badge ws-badge-gold">32 Super Models</span>
@@ -839,10 +840,12 @@
                       <span id="skillFilenameBadge" class="meta-pill mono"></span>
                     </div>
                     <div class="skill-actions">
-                      <button id="copySkillCodeBtn" type="button" class="export-btn" aria-label="Copy PyAEDT script">Copy Script</button>
-                      <button id="downloadSkillFileBtn" type="button" class="export-btn ready" aria-label="Download generated Python script">Download .py</button>
+                      <button id="copySkillCodeBtn" type="button" class="export-btn" aria-label="Copy PyAEDT script">Copy Code</button>
+                      <button id="downloadSkillFileBtn" type="button" class="export-btn ready" aria-label="Download generated Python script">Download .py Script</button>
                     </div>
                   </div>
+
+                  <div id="skillVerifiedCalcsCard" class="verified-calcs-card hidden"></div>
 
                   <div id="skillParamsGrid" class="skill-params-grid"></div>
 
@@ -1168,6 +1171,37 @@
           </div>
         </div>
       </form>
+    </div>
+  </div>
+
+  <!-- Super Model Sample Preview Modal (Free & Pro) -->
+  <div id="superModelPreviewModal" class="modal-backdrop hidden" role="dialog" aria-modal="true" aria-labelledby="smPreviewTitle">
+    <div class="modal-card modal-lg">
+      <div class="modal-header">
+        <div>
+          <h3 id="smPreviewTitle">Super Model Sample Preview</h3>
+          <p id="smPreviewSubtitle" class="modal-subtitle">Inspect verified Python calculations &amp; runnable PyAEDT/Python output before launching.</p>
+        </div>
+        <button id="closeSmPreviewModalBtn" class="icon-btn sm" type="button" aria-label="Close sample preview modal">
+          <svg viewBox="0 0 24 24" width="18" height="18" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round">
+            <line x1="18" y1="6" x2="6" y2="18" />
+            <line x1="6" y1="6" x2="18" y2="18" />
+          </svg>
+        </button>
+      </div>
+      <div class="modal-body sm-preview-body">
+        <div id="smPreviewNote" class="sm-honest-note">Generates verified RF calculations, workflows &amp; runnable PyAEDT/Python scripts (run HFSS simulations locally on your machine).</div>
+        <div id="smPreviewCalcs" class="verified-calcs-card hidden"></div>
+        <div class="sm-preview-code-head">
+          <span id="smPreviewFilename" class="meta-pill mono">sample.py</span>
+          <button id="copySmPreviewCodeBtn" type="button" class="mini-btn">Copy Code</button>
+        </div>
+        <pre id="smPreviewCode" class="skill-code-pre sm-preview-code"></pre>
+        <div class="modal-actions" style="justify-content:space-between;flex-wrap:wrap;gap:8px;">
+          <button id="smPreviewCloseBtn" type="button" class="mini-btn">Close</button>
+          <button id="smPreviewLaunchBtn" type="button" class="canvas-chip primary-chip">Launch Super Model</button>
+        </div>
+      </div>
     </div>
   </div>
 

@@ -392,9 +392,21 @@
     skillFilenameBadge: document.getElementById("skillFilenameBadge"),
     copySkillCodeBtn: document.getElementById("copySkillCodeBtn"),
     downloadSkillFileBtn: document.getElementById("downloadSkillFileBtn"),
+    skillVerifiedCalcsCard: document.getElementById("skillVerifiedCalcsCard"),
     skillParamsGrid: document.getElementById("skillParamsGrid"),
     skillCodeViewer: document.getElementById("skillCodeViewer"),
     skillChecklistList: document.getElementById("skillChecklistList"),
+    superModelPreviewModal: document.getElementById("superModelPreviewModal"),
+    closeSmPreviewModalBtn: document.getElementById("closeSmPreviewModalBtn"),
+    smPreviewCloseBtn: document.getElementById("smPreviewCloseBtn"),
+    smPreviewTitle: document.getElementById("smPreviewTitle"),
+    smPreviewSubtitle: document.getElementById("smPreviewSubtitle"),
+    smPreviewNote: document.getElementById("smPreviewNote"),
+    smPreviewCalcs: document.getElementById("smPreviewCalcs"),
+    smPreviewFilename: document.getElementById("smPreviewFilename"),
+    smPreviewCode: document.getElementById("smPreviewCode"),
+    copySmPreviewCodeBtn: document.getElementById("copySmPreviewCodeBtn"),
+    smPreviewLaunchBtn: document.getElementById("smPreviewLaunchBtn"),
     plansModal: document.getElementById("plansModal"),
     closePlansModalBtn: document.getElementById("closePlansModalBtn"),
     plansGrid: document.getElementById("plansGrid"),
@@ -2837,6 +2849,29 @@
   // ---------------------------------------------------------------------------
   // Pro Skill / PyAEDT Script Canvas
   // ---------------------------------------------------------------------------
+  function renderVerifiedCalculationsHtml(vc) {
+    if (!vc || !vc.outputs) return "";
+    const entries = Object.entries(vc.outputs).filter(([, v]) => v !== null && v !== undefined && v !== "");
+    const tiles = entries
+      .slice(0, 12)
+      .map(
+        ([k, v]) =>
+          `<div class="kpi-tile"><div class="kpi-label">${escapeHtml(k)}</div><div class="kpi-val">${escapeHtml(String(v))}</div></div>`
+      )
+      .join("");
+    const eqs = Array.isArray(vc.equations)
+      ? `<div class="verified-calcs-eqs">${vc.equations.slice(0, 3).map((eq) => `<div>${escapeHtml(eq)}</div>`).join("")}</div>`
+      : "";
+    return `
+      <div class="verified-calcs-head">
+        <span class="verified-calcs-title">Verified Python Calculations &mdash; ${escapeHtml(vc.title || vc.calculator_name || "RF Calculator")}</span>
+        <span class="ws-badge ws-badge-ok">NumPy / Exact</span>
+      </div>
+      <div class="verified-calcs-grid">${tiles}</div>
+      ${eqs}
+    `;
+  }
+
   function renderSkillResult(result) {
     state.skillRun = result;
     el.skillEmptyState.classList.add("hidden");
@@ -2844,7 +2879,18 @@
     el.skillResultTitle.textContent = result.title || result.skill_name || "RF Pro Skill Output";
     el.skillFilenameBadge.textContent = result.artifact_filename || result.skill_id || "skill";
     el.skillCodeViewer.textContent = result.artifact_content || result.markdown || "";
-    el.downloadSkillFileBtn.classList.toggle("hidden", !result.download_url);
+    const hasDownload = Boolean(result.download_url || result.artifact_content);
+    el.downloadSkillFileBtn.classList.toggle("hidden", !hasDownload);
+
+    if (el.skillVerifiedCalcsCard) {
+      if (result.verified_calculations && result.verified_calculations.outputs) {
+        el.skillVerifiedCalcsCard.innerHTML = renderVerifiedCalculationsHtml(result.verified_calculations);
+        el.skillVerifiedCalcsCard.classList.remove("hidden");
+      } else {
+        el.skillVerifiedCalcsCard.innerHTML = "";
+        el.skillVerifiedCalcsCard.classList.add("hidden");
+      }
+    }
 
     const params = result.parameters || {};
     el.skillParamsGrid.innerHTML = Object.entries(params)
@@ -3628,18 +3674,74 @@
         </div>
         <div class="ws-card-actions">
           <span class="ws-card-meta"><code>${escapeHtml(m.id)}</code></span>
-          <button type="button" class="canvas-chip primary-chip" data-launch-sm="${escapeHtml(m.id)}">
-            ${unlocked ? "Launch Super Model" : "Launch Super Model (Pro)"}
-          </button>
+          <div style="display:flex;gap:6px;flex-wrap:wrap;">
+            <button type="button" class="mini-btn" data-preview-sm="${escapeHtml(m.id)}">Preview Sample</button>
+            <button type="button" class="canvas-chip primary-chip" data-launch-sm="${escapeHtml(m.id)}">
+              ${unlocked ? "Launch Super Model" : "Launch (Pro)"}
+            </button>
+          </div>
         </div>
       `;
 
+      const previewBtn = card.querySelector("[data-preview-sm]");
+      if (previewBtn) {
+        previewBtn.addEventListener("click", () => openSuperModelPreview(m));
+      }
       const launchBtn = card.querySelector("[data-launch-sm]");
       if (launchBtn) {
         launchBtn.addEventListener("click", () => launchSuperModel(m));
       }
       el.superModelsGrid.appendChild(card);
     });
+  }
+
+  let activePreviewModelObj = null;
+
+  function closeSuperModelPreviewModal() {
+    if (el.superModelPreviewModal) {
+      el.superModelPreviewModal.classList.add("hidden");
+    }
+    activePreviewModelObj = null;
+  }
+
+  async function openSuperModelPreview(modelObj) {
+    if (!modelObj || !el.superModelPreviewModal) return;
+    activePreviewModelObj = modelObj;
+    if (el.smPreviewTitle) el.smPreviewTitle.textContent = `${modelObj.name} — Sample Preview`;
+    if (el.smPreviewSubtitle) {
+      el.smPreviewSubtitle.textContent = `${modelObj.category_label || "RF Super Model"} · ${modelObj.time_saved || ""}`;
+    }
+    if (el.smPreviewCode) el.smPreviewCode.textContent = "Loading verified sample calculations & script...";
+    if (el.smPreviewCalcs) {
+      el.smPreviewCalcs.innerHTML = "";
+      el.smPreviewCalcs.classList.add("hidden");
+    }
+    el.superModelPreviewModal.classList.remove("hidden");
+
+    try {
+      const resp = await apiFetch(`/api/super-models/${encodeURIComponent(modelObj.id)}/preview`);
+      const data = await resp.json().catch(() => ({}));
+      if (!resp.ok) throw new Error(data.detail || `Preview failed (${resp.status})`);
+      if (el.smPreviewNote && data.honest_note) {
+        el.smPreviewNote.textContent = data.honest_note;
+      }
+      if (el.smPreviewFilename) {
+        el.smPreviewFilename.textContent = data.artifact_filename || `${modelObj.id}.py`;
+      }
+      if (el.smPreviewCalcs && data.verified_calculations && data.verified_calculations.outputs) {
+        el.smPreviewCalcs.innerHTML = renderVerifiedCalculationsHtml(data.verified_calculations);
+        el.smPreviewCalcs.classList.remove("hidden");
+      }
+      if (el.smPreviewCode) {
+        el.smPreviewCode.textContent = data.sample_code || data.sample_markdown || "";
+      }
+      const unlocked = Boolean(data.unlocked || state.activeTier === "pro");
+      if (el.smPreviewLaunchBtn) {
+        el.smPreviewLaunchBtn.textContent = unlocked ? "Launch Super Model" : "Unlock Pro to Launch";
+      }
+    } catch (err) {
+      if (el.smPreviewCode) el.smPreviewCode.textContent = `Could not load preview: ${err.message}`;
+    }
   }
 
   async function fetchSuperModels() {
@@ -6433,9 +6535,46 @@
     });
 
     el.downloadSkillFileBtn.addEventListener("click", () => {
-      if (!state.skillRun || !state.skillRun.download_url) return;
-      triggerBrowserDownload(state.skillRun.download_url, state.skillRun.artifact_filename || "pyaedt_script.py");
+      if (!state.skillRun) return;
+      const fname = state.skillRun.artifact_filename || "pyaedt_script.py";
+      if (state.skillRun.download_url) {
+        triggerBrowserDownload(state.skillRun.download_url, fname);
+        return;
+      }
+      const content = state.skillRun.artifact_content || state.skillRun.markdown || "";
+      if (!content) return;
+      const blob = new Blob([content], { type: "text/x-python;charset=utf-8" });
+      const blobUrl = URL.createObjectURL(blob);
+      triggerBrowserDownload(blobUrl, fname);
+      setTimeout(() => URL.revokeObjectURL(blobUrl), 1500);
     });
+
+    if (el.closeSmPreviewModalBtn) {
+      el.closeSmPreviewModalBtn.addEventListener("click", closeSuperModelPreviewModal);
+    }
+    if (el.smPreviewCloseBtn) {
+      el.smPreviewCloseBtn.addEventListener("click", closeSuperModelPreviewModal);
+    }
+    if (el.superModelPreviewModal) {
+      el.superModelPreviewModal.addEventListener("click", (evt) => {
+        if (evt.target === el.superModelPreviewModal) closeSuperModelPreviewModal();
+      });
+    }
+    if (el.copySmPreviewCodeBtn) {
+      el.copySmPreviewCodeBtn.addEventListener("click", async () => {
+        const code = el.smPreviewCode ? el.smPreviewCode.textContent || "" : "";
+        if (!code) return;
+        await copyTextToClipboard(code);
+        showToast("Copied sample snippet to clipboard.", "success");
+      });
+    }
+    if (el.smPreviewLaunchBtn) {
+      el.smPreviewLaunchBtn.addEventListener("click", () => {
+        const targetModel = activePreviewModelObj;
+        closeSuperModelPreviewModal();
+        if (targetModel) launchSuperModel(targetModel);
+      });
+    }
 
     document.querySelectorAll(".canvas-tab").forEach((tabBtn) => {
       tabBtn.addEventListener("click", () => {

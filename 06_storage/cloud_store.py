@@ -1943,6 +1943,49 @@ class StudioStorage:
             "updated_at": str(row.get("updated_at") or row.get("created_at") or ""),
         }
 
+    def check_users_table_health(self) -> dict[str, Any]:
+        """Lightweight startup health check for Supabase ``users`` table without printing secrets."""
+        if not self.configured:
+            return {
+                "configured": False,
+                "healthy": False,
+                "status_code": None,
+                "detail": "Supabase env vars unset; local fallback mode active.",
+            }
+        try:
+            import httpx
+
+            url = f"{self.supabase_url}/rest/v1/users"
+            with httpx.Client(timeout=8.0) as client:
+                resp = client.get(
+                    url,
+                    headers=self._auth_headers(),
+                    params={"select": "email", "limit": "1"},
+                )
+            if 200 <= resp.status_code < 300:
+                return {
+                    "configured": True,
+                    "healthy": True,
+                    "status_code": resp.status_code,
+                    "detail": "Supabase users table read/write ready.",
+                }
+            err_msg = self._extract_rest_error(resp)
+            logger.error("Supabase users table health check failed: HTTP %s (%s)", resp.status_code, err_msg)
+            return {
+                "configured": True,
+                "healthy": False,
+                "status_code": resp.status_code,
+                "detail": err_msg,
+            }
+        except Exception as exc:
+            logger.error("Supabase users table health check error: %s", exc)
+            return {
+                "configured": True,
+                "healthy": False,
+                "status_code": None,
+                "detail": str(exc),
+            }
+
     def get_user_by_email(self, email: str) -> dict[str, Any] | None:
         """Fetch a user row from Supabase ``users`` by email (case-insensitive)."""
         clean_email = (email or "").strip().lower()
@@ -1952,6 +1995,9 @@ class StudioStorage:
             "users",
             params={"email": f"ilike.{clean_email}", "limit": "5"},
         )
+        if rows is None:
+            logger.error("Supabase get_user_by_email failed for %s (REST select returned None)", clean_email)
+            return None
         if not rows:
             return None
         for r in rows:
@@ -2012,12 +2058,14 @@ class StudioStorage:
             updated = self._rest_update("users", match_params, field_specs, skip_none=False)
             if updated:
                 return self._normalize_user_row(updated[0])
+            logger.error("Supabase upsert_user update failed for %s", clean_email)
             return None
 
         field_specs.append((("created_at",), user.get("created_at") or now_iso))
         inserted = self._rest_insert("users", field_specs, skip_none=True)
         if inserted is not None:
             return self._normalize_user_row(inserted)
+        logger.error("Supabase upsert_user insert failed for %s", clean_email)
         return None
 
     def update_user_pro_plan(

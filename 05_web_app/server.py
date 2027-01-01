@@ -1474,6 +1474,14 @@ app = FastAPI(
 app.mount("/static", StaticFiles(directory=str(STATIC_DIR)), name="static")
 
 
+@app.on_event("startup")
+def _startup_diagnostics() -> None:
+    try:
+        auth.log_startup_auth_health()
+    except Exception:
+        pass
+
+
 @app.get("/", include_in_schema=False)
 def serve_index() -> FileResponse:
     index_path = STATIC_DIR / "index.html"
@@ -1655,52 +1663,74 @@ def send_telegram_payment_alert(
         return False
 
 
+def _is_https_request(request: Request | None) -> bool:
+    """Return True when behind Render/TLS proxy (X-Forwarded-Proto: https) or direct HTTPS."""
+    if request is None:
+        return False
+    xfp = (request.headers.get("x-forwarded-proto") or "").split(",")[0].strip().lower()
+    if xfp == "https":
+        return True
+    try:
+        return str(request.url.scheme).lower() == "https"
+    except Exception:
+        return False
+
+
 def _set_pro_cookies(
     resp: JSONResponse,
     *,
     code: str | None = None,
     email: str | None = None,
     max_age: int = plans.PRO_DURATION_DAYS * 86400,
+    request: Request | None = None,
 ) -> None:
     """Persist Pro code and paid email in SameSite=Lax cookies."""
     clean_code = (code or "").strip().upper()
     clean_email = (email or "").strip().lower()
+    is_secure = _is_https_request(request)
     if clean_code:
         resp.set_cookie(
             key="rf_pro_code",
             value=clean_code,
             max_age=max_age,
+            path="/",
             samesite="lax",
             httponly=False,
+            secure=is_secure,
         )
     if clean_email:
         resp.set_cookie(
             key="rf_pro_email",
             value=clean_email,
             max_age=max_age,
+            path="/",
             samesite="lax",
             httponly=False,
+            secure=is_secure,
         )
 
 
-def _set_user_session_cookie(resp: Response, token: str) -> None:
+def _set_user_session_cookie(resp: Response, token: str, request: Request | None = None) -> None:
     resp.set_cookie(
         key=auth.SESSION_COOKIE_NAME,
         value=token,
         max_age=auth.SESSION_TTL_SECONDS,
+        path="/",
         samesite="lax",
         httponly=True,
+        secure=_is_https_request(request),
     )
 
 
 def _clear_user_session_cookies(resp: Response) -> None:
-    resp.delete_cookie(key=auth.SESSION_COOKIE_NAME, samesite="lax")
-    resp.delete_cookie(key="rf_pro_code", samesite="lax")
-    resp.delete_cookie(key="rf_pro_email", samesite="lax")
+    resp.delete_cookie(key=auth.SESSION_COOKIE_NAME, path="/", samesite="lax")
+    resp.delete_cookie(key="rf_pro_code", path="/", samesite="lax")
+    resp.delete_cookie(key="rf_pro_email", path="/", samesite="lax")
 
 
 @app.post("/api/auth/register")
-def auth_register_endpoint(req: AuthRegisterRequest) -> JSONResponse:
+@app.post("/api/auth/signup")
+def auth_register_endpoint(req: AuthRegisterRequest, request: Request) -> JSONResponse:
     for val in (req.full_name, req.email, req.password):
         if "\x00" in val:
             raise HTTPException(status_code=400, detail="Input must not contain null bytes.")
@@ -1710,9 +1740,11 @@ def auth_register_endpoint(req: AuthRegisterRequest) -> JSONResponse:
         raise HTTPException(status_code=409, detail=str(exc)) from exc
     except ValueError as exc:
         raise HTTPException(status_code=400, detail=str(exc)) from exc
+    except RuntimeError as exc:
+        raise HTTPException(status_code=503, detail=str(exc)) from exc
 
     resp = JSONResponse(status_code=200, content=session_payload)
-    _set_user_session_cookie(resp, token)
+    _set_user_session_cookie(resp, token, request)
     if session_payload.get("plan_tier") == "pro" and session_payload.get("pro_code"):
         age = (
             billing_store.PROVISIONAL_HOURS * 3600
@@ -1724,12 +1756,14 @@ def auth_register_endpoint(req: AuthRegisterRequest) -> JSONResponse:
             code=str(session_payload["pro_code"]),
             email=str((session_payload.get("user") or {}).get("email") or req.email),
             max_age=age,
+            request=request,
         )
     return resp
 
 
 @app.post("/api/auth/login")
-def auth_login_endpoint(req: AuthLoginRequest) -> JSONResponse:
+@app.post("/api/auth/signin")
+def auth_login_endpoint(req: AuthLoginRequest, request: Request) -> JSONResponse:
     if "\x00" in req.email or "\x00" in req.password:
         raise HTTPException(status_code=400, detail="Input must not contain null bytes.")
     try:
@@ -1738,7 +1772,7 @@ def auth_login_endpoint(req: AuthLoginRequest) -> JSONResponse:
         raise HTTPException(status_code=401, detail=str(exc)) from exc
 
     resp = JSONResponse(status_code=200, content=session_payload)
-    _set_user_session_cookie(resp, token)
+    _set_user_session_cookie(resp, token, request)
     if session_payload.get("plan_tier") == "pro" and session_payload.get("pro_code"):
         age = (
             billing_store.PROVISIONAL_HOURS * 3600
@@ -1750,6 +1784,7 @@ def auth_login_endpoint(req: AuthLoginRequest) -> JSONResponse:
             code=str(session_payload["pro_code"]),
             email=str((session_payload.get("user") or {}).get("email") or req.email),
             max_age=age,
+            request=request,
         )
     return resp
 
@@ -1878,12 +1913,13 @@ def billing_status_endpoint(
             code=str(payload["code"]),
             email=str(payload.get("email") or resolved_email or ""),
             max_age=cookie_age,
+            request=request,
         )
     return resp
 
 
 @app.post("/api/billing/restore")
-def billing_restore_endpoint(req: RestoreProRequest) -> JSONResponse:
+def billing_restore_endpoint(req: RestoreProRequest, request: Request) -> JSONResponse:
     identifier = (
         (req.identifier or "").strip()
         or (req.code or "").strip()
@@ -1912,6 +1948,7 @@ def billing_restore_endpoint(req: RestoreProRequest) -> JSONResponse:
             code=str(result.get("code") or ""),
             email=str(result.get("email") or ""),
             max_age=plans.PRO_DURATION_DAYS * 86400,
+            request=request,
         )
         return resp
 
@@ -2039,6 +2076,7 @@ async def billing_submit_payment(request: Request) -> JSONResponse:
         code=str(prov_code or ""),
         email=str(result.get("email") or email_val or ""),
         max_age=billing_store.PROVISIONAL_HOURS * 3600,
+        request=request,
     )
     return resp
 
@@ -2068,6 +2106,7 @@ def billing_redeem_code(req: RedeemCodeRequest, request: Request) -> JSONRespons
         code=str(result.get("code") or ""),
         email=target_email,
         max_age=plans.PRO_DURATION_DAYS * 86400,
+        request=request,
     )
     return resp
 
@@ -2084,7 +2123,7 @@ def serve_admin_panel() -> FileResponse:
 
 
 @app.post("/api/admin/login")
-def admin_login(req: AdminLoginRequest) -> JSONResponse:
+def admin_login(req: AdminLoginRequest, request: Request) -> JSONResponse:
     if not billing_store.is_admin_configured():
         raise HTTPException(
             status_code=503,
@@ -2099,8 +2138,10 @@ def admin_login(req: AdminLoginRequest) -> JSONResponse:
         key=auth.ADMIN_SESSION_COOKIE_NAME,
         value=admin_sess_tok,
         max_age=auth.ADMIN_SESSION_TTL_SECONDS,
+        path="/",
         samesite="lax",
         httponly=True,
+        secure=_is_https_request(request),
     )
     return resp
 
@@ -3400,6 +3441,22 @@ def get_super_model_endpoint(model_id: str, request: Request) -> dict[str, Any]:
         "unlocked": plans.has_feature(tier, "super_models"),
         "active_tier": tier,
         "tier_required": "pro",
+    }
+
+
+@app.get("/api/super-models/{model_id}/preview")
+def preview_super_model_endpoint(model_id: str, request: Request) -> dict[str, Any]:
+    """Return an honest sample preview (verified math + runnable .py snippet) for Free/Pro users."""
+    tier = _active_tier(request)
+    sm_mod = _require_optional("08_skills.super_models_catalog", "RF Super Models Catalog")
+    try:
+        preview = sm_mod.get_super_model_sample_preview(model_id)
+    except KeyError as exc:
+        raise HTTPException(status_code=404, detail=str(exc)) from exc
+    return {
+        **preview,
+        "unlocked": plans.has_feature(tier, "super_models"),
+        "active_tier": tier,
     }
 
 

@@ -19,6 +19,7 @@ import hashlib
 import hmac
 import importlib
 import json
+import logging
 import os
 import re
 import secrets
@@ -31,6 +32,8 @@ from pathlib import Path
 from typing import Any
 
 from . import billing_store
+
+logger = logging.getLogger("rf_studio.auth")
 
 WEB_APP_DIR = Path(__file__).resolve().parent
 PROJECT_ROOT = WEB_APP_DIR.parent
@@ -82,22 +85,79 @@ def _get_cloud_storage() -> Any | None:
     return None
 
 
-def _get_signing_secret() -> bytes:
-    """Return HMAC signing key from SESSION_SECRET, ADMIN_PASSWORD, or local persisted key."""
-    for env_name in ("SESSION_SECRET", "ADMIN_PASSWORD"):
+def _get_signing_secret_with_source() -> tuple[bytes, str]:
+    """Return a deterministic 32-byte HMAC secret that survives Render sleep/restart.
+
+    Priority:
+      1. ``SESSION_SECRET`` env var (hashed via SHA-256 to a fixed 32-byte key).
+      2. Deterministic SHA-256 derivation from persistent env vars
+         (``ADMIN_PASSWORD`` + ``SUPABASE_KEY`` + ``GEMINI_API_KEY`` + ``OPENAI_API_KEY`` + ``SUPABASE_URL``).
+      3. Deterministic local-dev fallback key (never a random in-memory secret on startup).
+    """
+    explicit = (os.getenv("SESSION_SECRET") or "").strip()
+    if explicit and explicit not in ("change_me_strong_password", "your_session_secret", "none", "null"):
+        return hashlib.sha256(explicit.encode("utf-8")).digest(), "SESSION_SECRET"
+
+    env_parts: list[str] = []
+    for env_name in ("ADMIN_PASSWORD", "SUPABASE_KEY", "GEMINI_API_KEY", "OPENAI_API_KEY", "SUPABASE_URL"):
         val = (os.getenv(env_name) or "").strip()
         if val and val not in ("change_me_strong_password", "your_admin_password"):
-            return val.encode("utf-8")
+            env_parts.append(f"{env_name}={val}")
 
-    with _AUTH_LOCK:
-        AUTH_DIR.mkdir(parents=True, exist_ok=True)
-        if SECRET_KEY_FILE.is_file():
-            saved = SECRET_KEY_FILE.read_text(encoding="utf-8").strip()
-            if saved:
-                return saved.encode("utf-8")
-        generated = secrets.token_hex(32)
-        SECRET_KEY_FILE.write_text(generated, encoding="utf-8")
-        return generated.encode("utf-8")
+    if env_parts:
+        seed = "rf_studio_hmac_v1|" + "|".join(env_parts)
+        return hashlib.sha256(seed.encode("utf-8")).digest(), "derived_env"
+
+    local_seed = f"rf_studio_local_dev_hmac_v1|{PROJECT_ROOT.name}"
+    return hashlib.sha256(local_seed.encode("utf-8")).digest(), "local_dev"
+
+
+def _get_signing_secret() -> bytes:
+    secret, _ = _get_signing_secret_with_source()
+    return secret
+
+
+def log_startup_auth_health() -> dict[str, Any]:
+    """Safely log Supabase ``users`` health and session-secret mode without printing secrets."""
+    _, secret_source = _get_signing_secret_with_source()
+    storage = _get_cloud_storage()
+    if storage is None:
+        info = {
+            "secret_source": secret_source,
+            "supabase_configured": False,
+            "users_table_healthy": False,
+            "detail": "Local disk auth fallback active (SUPABASE_URL/KEY not set).",
+        }
+        logger.info("Auth startup: secret_source=%s mode=local_disk", secret_source)
+        return info
+
+    health = storage.check_users_table_health() if hasattr(storage, "check_users_table_health") else {
+        "configured": True,
+        "healthy": True,
+        "status_code": 200,
+        "detail": "ok",
+    }
+    info = {
+        "secret_source": secret_source,
+        "supabase_configured": True,
+        "users_table_healthy": bool(health.get("healthy")),
+        "status_code": health.get("status_code"),
+        "detail": health.get("detail"),
+    }
+    if info["users_table_healthy"]:
+        logger.info(
+            "Auth startup: secret_source=%s mode=supabase_users healthy=True status=%s",
+            secret_source,
+            info["status_code"],
+        )
+    else:
+        logger.warning(
+            "Auth startup: secret_source=%s mode=supabase_users healthy=False status=%s detail=%s",
+            secret_source,
+            info["status_code"],
+            info["detail"],
+        )
+    return info
 
 
 # ---------------------------------------------------------------------------
@@ -120,29 +180,51 @@ def hash_password(password: str) -> str:
 
 
 def verify_password(password: str, stored_hash: str) -> bool:
-    """Verify a plaintext password against a stored ``scrypt$...`` hash."""
+    """Verify a plaintext password against current b64 or legacy hex ``scrypt`` hashes."""
     if not password or not stored_hash:
         return False
-    parts = stored_hash.split("$")
-    if len(parts) != 6 or parts[0] != "scrypt":
-        return False
-    try:
-        n_val = int(parts[1])
-        r_val = int(parts[2])
-        p_val = int(parts[3])
-        salt = base64.urlsafe_b64decode(parts[4].encode("ascii"))
-        expected = base64.urlsafe_b64decode(parts[5].encode("ascii"))
-        derived = hashlib.scrypt(
-            password.encode("utf-8"),
-            salt=salt,
-            n=n_val,
-            r=r_val,
-            p=p_val,
-            dklen=len(expected),
-        )
-        return hmac.compare_digest(derived, expected)
-    except Exception:
-        return False
+    cleaned = stored_hash.strip()
+    parts = cleaned.split("$")
+    if len(parts) == 6 and parts[0] == "scrypt":
+        try:
+            n_val = int(parts[1])
+            r_val = int(parts[2])
+            p_val = int(parts[3])
+            try:
+                salt = base64.urlsafe_b64decode(parts[4].encode("ascii"))
+                expected = base64.urlsafe_b64decode(parts[5].encode("ascii"))
+            except Exception:
+                salt = bytes.fromhex(parts[4])
+                expected = bytes.fromhex(parts[5])
+            derived = hashlib.scrypt(
+                password.encode("utf-8"),
+                salt=salt,
+                n=n_val,
+                r=r_val,
+                p=p_val,
+                dklen=len(expected),
+            )
+            return hmac.compare_digest(derived, expected)
+        except Exception:
+            return False
+
+    if ":" in cleaned:
+        try:
+            salt_hex, hash_hex = cleaned.split(":", 1)
+            salt = bytes.fromhex(salt_hex)
+            expected = bytes.fromhex(hash_hex)
+            derived = hashlib.scrypt(
+                password.encode("utf-8"),
+                salt=salt,
+                n=16384,
+                r=8,
+                p=1,
+                dklen=len(expected),
+            )
+            return hmac.compare_digest(derived, expected)
+        except Exception:
+            return False
+    return False
 
 
 # ---------------------------------------------------------------------------
@@ -268,21 +350,23 @@ def _upsert_local_user(user: dict[str, Any]) -> dict[str, Any]:
 
 
 def _load_user_by_email(email: str) -> dict[str, Any] | None:
+    clean_email = (email or "").strip().lower()
+    if not clean_email:
+        return None
     storage = _get_cloud_storage()
     if storage is not None:
-        remote = storage.get_user_by_email(email)
-        if remote is not None:
-            return remote
-    return _find_local_user_by_email(email)
+        return storage.get_user_by_email(clean_email)
+    return _find_local_user_by_email(clean_email)
 
 
 def _load_user_by_id(user_id: str) -> dict[str, Any] | None:
+    clean_id = (user_id or "").strip()
+    if not clean_id:
+        return None
     storage = _get_cloud_storage()
     if storage is not None:
-        remote = storage.get_user_by_id(user_id)
-        if remote is not None:
-            return remote
-    return _find_local_user_by_id(user_id)
+        return storage.get_user_by_id(clean_id)
+    return _find_local_user_by_id(clean_id)
 
 
 # ---------------------------------------------------------------------------
@@ -459,13 +543,14 @@ def register_user(full_name: str, email: str, password: str) -> tuple[dict[str, 
         "updated_at": now_iso,
     }
 
-    _upsert_local_user(user_rec)
     storage = _get_cloud_storage()
     if storage is not None:
         remote_saved = storage.upsert_user(user_rec)
-        if remote_saved:
-            user_rec = {**user_rec, **remote_saved}
-            _upsert_local_user(user_rec)
+        if remote_saved is None:
+            logger.error("Supabase users write failed during signup for %s", clean_email)
+            raise RuntimeError("Could not persist user account to Supabase users table. Please try again.")
+        user_rec = {**user_rec, **remote_saved}
+    _upsert_local_user(user_rec)
 
     session_payload = _reconcile_user_pro_status(user_rec)
     token = create_user_session_token(session_payload["user"]["id"], clean_email)
@@ -546,6 +631,7 @@ __all__ = [
     "create_user_session_token",
     "get_session_info",
     "hash_password",
+    "log_startup_auth_health",
     "register_user",
     "sync_user_pro_plan",
     "verify_admin_session_token",

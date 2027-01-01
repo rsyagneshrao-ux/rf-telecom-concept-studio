@@ -19,6 +19,7 @@ from __future__ import annotations
 import ast
 import importlib
 import re
+import sqlite3
 import sys
 from pathlib import Path
 from typing import Any
@@ -75,6 +76,61 @@ SUPER_MODEL_CATEGORIES: tuple[dict[str, Any], ...] = (
 _CATEGORY_LOOKUP: dict[str, dict[str, Any]] = {c["id"]: c for c in SUPER_MODEL_CATEGORIES}
 
 
+def _harden_system_prompt(
+    *,
+    number: int,
+    name: str,
+    category: str,
+    base_prompt: str,
+) -> str:
+    """Enrich every Super Model system prompt with hardened RF playbook & constraints."""
+    opt_hfss_block = ""
+    if category in ("optimization_surrogates", "hfss_pyaedt"):
+        opt_hfss_block = (
+            "Optimization & PyAEDT 1.11+ Best Practices: Use Latin Hypercube DoE, Matérn 5/2 ARD GP surrogates, "
+            "fast 2D Perfect-E sweeps followed by 35 um finite-conductivity copper 3D validation, >= 0.30 mm "
+            "clearances, and +/- 0.1 mm PCB etch tolerance sweeps with `ansys.aedt.core.Hfss`. "
+        )
+    return (
+        f"{base_prompt} "
+        f"[Playbook #{number} {name}] "
+        "Enforce realistic PCB/EM constraints (50-ohm normalized ports, substrate er and tan(delta), "
+        ">= 0.30 mm trace/slot clearances, 35 um copper thickness, +/- 0.1 mm fabrication tolerances). "
+        f"{opt_hfss_block}"
+        "Use strict SI/RF units (GHz, MHz, dB, dBi, dBm, Ohm, mm, nH, pF) and structure every answer in 4 sections: "
+        "1. Assumptions, 2. Verified Calculations (grounded in the pre-computed Python values), "
+        "3. Runnable Python/PyAEDT Code, 4. Validation & HFSS/VNA Pitfalls."
+    )
+
+
+def _load_optional_brain_lessons(limit: int = 3) -> list[str]:
+    """Safely read verified lessons from local rf_ai_brain.db if present; return [] when absent."""
+    candidates = (
+        PROJECT_ROOT / "rf_ai_brain.db",
+        PROJECT_ROOT / "08_skills" / "rf_ai_brain.db",
+    )
+    db_path = next((p for p in candidates if p.is_file()), None)
+    if db_path is None:
+        return []
+    try:
+        conn = sqlite3.connect(str(db_path))
+        cur = conn.cursor()
+        tables = [r[0] for r in cur.execute("SELECT name FROM sqlite_master WHERE type='table'").fetchall()]
+        lessons: list[str] = []
+        for tbl in ("lessons", "verified_lessons", "rf_lessons"):
+            if tbl in tables:
+                rows = cur.execute(f"SELECT * FROM {tbl} LIMIT ?", (limit,)).fetchall()
+                for row in rows:
+                    txt = " | ".join(str(c) for c in row if c is not None).strip()
+                    if txt:
+                        lessons.append(txt[:240])
+                break
+        conn.close()
+        return lessons
+    except Exception:
+        return []
+
+
 def _m(
     *,
     number: int,
@@ -90,6 +146,12 @@ def _m(
     template_kind: str,
 ) -> dict[str, Any]:
     cat = _CATEGORY_LOOKUP[category]
+    hardened_prompt = _harden_system_prompt(
+        number=number,
+        name=name,
+        category=category,
+        base_prompt=system_prompt,
+    )
     return {
         "number": number,
         "id": model_id,
@@ -102,7 +164,7 @@ def _m(
         "what_it_automates": what_it_automates,
         "time_saved": time_saved,
         "output_types": list(output_types),
-        "system_prompt": system_prompt,
+        "system_prompt": hardened_prompt,
         "sample_prompt": sample_prompt,
         "template_kind": template_kind,
         "tier_required": "pro",
@@ -1028,6 +1090,52 @@ def get_super_model(model_id: str) -> dict[str, Any] | None:
     return dict(found) if found is not None else None
 
 
+def _compute_verified_calcs(model: dict[str, Any], query: str) -> dict[str, Any] | None:
+    try:
+        calc_mod = importlib.import_module("08_skills.rf_calculators")
+        return calc_mod.run_relevant_calculators(model["id"], model["category"], query)
+    except Exception:
+        return None
+
+
+HONEST_SIM_NOTE = (
+    "Generates verified RF calculations, workflows & runnable PyAEDT/Python scripts "
+    "(run HFSS simulations locally on your machine)."
+)
+
+
+def get_super_model_sample_preview(model_id: str) -> dict[str, Any]:
+    """Return an honest sample preview (verified math + runnable .py snippet) for Free/Pro browsing."""
+    model = get_super_model(model_id)
+    if model is None:
+        raise KeyError(f"Unknown RF Super Model '{model_id}'.")
+
+    sample_query = model["sample_prompt"]
+    params = _extract_query_params(sample_query, model)
+    verified_calcs = _compute_verified_calcs(model, sample_query)
+    artifact_filename, artifact_code = _generate_tailored_script(model, sample_query, params)
+
+    calc_summary = verified_calcs.get("summary_markdown", "") if verified_calcs else ""
+    sample_md = (
+        f"### Sample Output — #{model['number']} {model['name']}\n\n"
+        f"**Sample Prompt:** {sample_query}\n\n"
+        f"**What It Automates:** {model['what_it_automates']}\n\n"
+        f"{calc_summary}\n\n"
+        f"*{HONEST_SIM_NOTE}*"
+    )
+
+    return {
+        "model": model,
+        "honest_note": HONEST_SIM_NOTE,
+        "sample_prompt": sample_query,
+        "parameters": params,
+        "verified_calculations": verified_calcs,
+        "sample_markdown": sample_md,
+        "artifact_filename": artifact_filename,
+        "sample_code": artifact_code,
+    }
+
+
 def run_super_model(
     model_id: str,
     query: str | None = None,
@@ -1037,14 +1145,16 @@ def run_super_model(
     preferred_model: str | None = None,
     project_context: str = "",
 ) -> dict[str, Any]:
-    """Execute one of the 32 Pro RF Super Models with tailored AI + AST-valid Python code."""
+    """Execute one of the 32 Pro RF Super Models with verified Python calculations + AST-valid code."""
     model = get_super_model(model_id)
     if model is None:
         raise KeyError(f"Unknown RF Super Model '{model_id}'.")
 
     effective_query = (query or "").strip() or model["sample_prompt"]
     params = _extract_query_params(effective_query, model)
+    verified_calcs = _compute_verified_calcs(model, effective_query)
     artifact_filename, artifact_code = _generate_tailored_script(model, effective_query, params)
+    brain_lessons = _load_optional_brain_lessons()
 
     extra_sections = [
         f"ACTIVE PRO SUPER MODEL (#{model['number']}): {model['name']} [{model['category_full_label']}]",
@@ -1053,6 +1163,13 @@ def run_super_model(
         f"Deliverables: {', '.join(model['output_types'])} ({model['time_saved']})",
         f"Generated Reproducible Script (`{artifact_filename}`):\n```python\n{artifact_code[:2200]}\n```",
     ]
+    if verified_calcs:
+        extra_sections.append(
+            f"VERIFIED PYTHON CALCULATIONS (use these exact numbers without altering arithmetic):\n"
+            f"{verified_calcs.get('summary_markdown', '')}"
+        )
+    if brain_lessons:
+        extra_sections.append("Verified Local RF Brain Lessons:\n- " + "\n- ".join(brain_lessons))
     if project_context.strip():
         extra_sections.append(project_context.strip())
 
@@ -1081,11 +1198,17 @@ def run_super_model(
         thinking_out = str(ai_res.get("thinking_summary") or "")
     else:
         deliverables_str = ", ".join(model["output_types"])
+        calc_block = (
+            f"#### Verified Python Calculations\n{verified_calcs['summary_markdown']}\n\n"
+            if verified_calcs
+            else ""
+        )
         markdown_out = (
             f"### Super Model #{model['number']}: {model['name']}\n\n"
             f"**Category:** {model['category_full_label']} &middot; **Estimated Time Saved:** {model['time_saved']}\n\n"
             f"**What It Automates:** {model['what_it_automates']}\n\n"
             f"**Query Executed:** {effective_query}\n\n"
+            f"{calc_block}"
             f"#### Engineering Parameters Extracted\n"
             f"- Center Frequency $f_0$: `{params['f0_ghz']} GHz`\n"
             f"- Substrate Permittivity $\\varepsilon_r$: `{params['eps_r']}` (thickness `h = {params['h_mm']} mm`)\n"
@@ -1094,18 +1217,18 @@ def run_super_model(
             f"#### Reproducible Automation Script (`{artifact_filename}`)\n"
             f"An AST-verified Python automation script has been generated in the right **Pro Skill / PyAEDT Canvas** "
             f"and is ready for one-click copy or `.py` download.\n\n"
-            f"*Tip: Add a `GEMINI_API_KEY` or `OPENAI_API_KEY` in `.env` or API Keys (BYOK) for live multi-step derivations tailored to your exact specs.*"
+            f"*{HONEST_SIM_NOTE}*"
         )
         thinking_out = (
             f"1. Loaded Pro Super Model #{model['number']} (`{model['id']}`, category `{model['category_label']}`).\n"
-            f"2. Parsed RF engineering parameters: f0={params['f0_ghz']} GHz, eps_r={params['eps_r']}, h={params['h_mm']} mm, Z0={params['z0_ohm']} Ω.\n"
+            f"2. Computed deterministic Python RF calculations (`{verified_calcs['calculator_name'] if verified_calcs else 'general'}`).\n"
             f"3. Generated and `ast.parse()`-verified automation script `{artifact_filename}` ({len(artifact_code)} chars)."
         )
 
     checklist = [
         f"Verify target band f0 = {params['f0_ghz']} GHz and substrate εr = {params['eps_r']} (h = {params['h_mm']} mm).",
         f"Inspect generated `{artifact_filename}` parameters and run locally in Python 3.11+ / PyAEDT.",
-        "Confirm port normalization (50 Ω), boundary clearance (≥ λ/4), and MaxDeltaS ≤ 0.01 before tape-out.",
+        "Confirm port normalization (50 Ω), boundary clearance (≥ λ/4, >= 0.30 mm trace/slot clearance), and MaxDeltaS ≤ 0.01 before tape-out.",
         "Compare simulated S-parameters against calibrated VNA measurements (SOLT/TRL) to track Δεr & launch parasitics.",
     ]
 
@@ -1120,6 +1243,8 @@ def run_super_model(
         "what_it_automates": model["what_it_automates"],
         "time_saved": model["time_saved"],
         "output_types": model["output_types"],
+        "honest_note": HONEST_SIM_NOTE,
+        "verified_calculations": verified_calcs,
         "thinking_summary": thinking_out,
         "markdown": markdown_out,
         "artifact_filename": artifact_filename,
@@ -1136,9 +1261,11 @@ def run_super_model(
 
 
 __all__ = [
+    "HONEST_SIM_NOTE",
     "SUPER_MODELS",
     "SUPER_MODEL_CATEGORIES",
     "get_super_model",
+    "get_super_model_sample_preview",
     "list_super_models",
     "run_super_model",
 ]
