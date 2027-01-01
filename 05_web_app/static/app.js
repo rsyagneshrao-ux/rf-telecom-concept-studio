@@ -1037,14 +1037,251 @@
   }
 
   // ---------------------------------------------------------------------------
-  // Safe Offline Markdown Renderer
+  // Safe Offline Markdown & Zero-CDN LaTeX Math Renderer
   // ---------------------------------------------------------------------------
+  function extractBalancedGroup(str, openIdx) {
+    if (openIdx < 0 || str[openIdx] !== "{") return null;
+    let depth = 0;
+    for (let i = openIdx; i < str.length; i += 1) {
+      if (str[i] === "{") depth += 1;
+      else if (str[i] === "}") {
+        depth -= 1;
+        if (depth === 0) {
+          return { inner: str.slice(openIdx + 1, i), endIdx: i };
+        }
+      }
+    }
+    return null;
+  }
+
+  function replaceBalancedUnary(str, cmdPattern, replacer) {
+    let out = str;
+    for (let pass = 0; pass < 6; pass += 1) {
+      const re = new RegExp(`\\\\(?:${cmdPattern})\\s*\\{`);
+      const m = re.exec(out);
+      if (!m) break;
+      const openIdx = m.index + m[0].length - 1;
+      const grp = extractBalancedGroup(out, openIdx);
+      if (!grp) break;
+      out = out.slice(0, m.index) + replacer(grp.inner) + out.slice(grp.endIdx + 1);
+    }
+    return out;
+  }
+
+  function replaceBalancedFrac(str, isDisplay) {
+    let out = str;
+    for (let pass = 0; pass < 6; pass += 1) {
+      const m = /\\(?:d?frac|tfrac)\s*\{/.exec(out);
+      if (!m) break;
+      const numOpen = m.index + m[0].length - 1;
+      const numGrp = extractBalancedGroup(out, numOpen);
+      if (!numGrp) break;
+      let denOpen = numGrp.endIdx + 1;
+      while (denOpen < out.length && /\s/.test(out[denOpen])) denOpen += 1;
+      const denGrp = extractBalancedGroup(out, denOpen);
+      if (!denGrp) break;
+      const numHtml = renderLatexToHtml(numGrp.inner, false);
+      const denHtml = renderLatexToHtml(denGrp.inner, false);
+      let rep = "";
+      if (isDisplay) {
+        rep = `<span class="rf-frac"><span class="rf-frac-num">${numHtml}</span><span class="rf-frac-den">${denHtml}</span></span>`;
+      } else {
+        const simpleNum = /^[A-Za-z0-9α-ωΑ-Ω.<>/_-]+$/.test(numHtml.replace(/<[^>]+>/g, ""))
+          ? numHtml
+          : `(${numHtml})`;
+        const simpleDen = /^[A-Za-z0-9α-ωΑ-Ω.<>/_-]+$/.test(denHtml.replace(/<[^>]+>/g, ""))
+          ? denHtml
+          : `(${denHtml})`;
+        rep = `${simpleNum}/${simpleDen}`;
+      }
+      out = out.slice(0, m.index) + rep + out.slice(denGrp.endIdx + 1);
+    }
+    return out;
+  }
+
+  function replaceBalancedScripts(str, markerChar, tagName) {
+    let out = str;
+    for (let pass = 0; pass < 8; pass += 1) {
+      const idx = out.indexOf(`${markerChar}{`);
+      if (idx === -1) break;
+      const grp = extractBalancedGroup(out, idx + 1);
+      if (!grp) break;
+      out = out.slice(0, idx) + `<${tagName}>${grp.inner}</${tagName}>` + out.slice(grp.endIdx + 1);
+    }
+    return out;
+  }
+
+  function renderLatexToHtml(escapedTex, isDisplay = false) {
+    let s = String(escapedTex || "").trim();
+    if (!s) return "";
+
+    // Strip sizing & layout modifiers
+    s = s.replace(/\\(?:left|right|bigl?|bigr?|Bigl?|Bigr?|biggl?|biggr?|displaystyle|limits)\b/g, "");
+
+    // Unwrap text/font commands before sub/superscripts so \varepsilon_{\text{eff}} -> ε<sub>eff</sub>
+    s = replaceBalancedUnary(s, "text|textrm|mathrm|mathbf|textbf|mathit|operatorname|boldsymbol|mathcal", (inner) => inner);
+
+    // Accents & overlines
+    s = replaceBalancedUnary(s, "overline|bar", (inner) => `<span class="rf-math-overline">${inner}</span>`);
+    s = replaceBalancedUnary(s, "hat", (inner) => `${inner}\u0302`);
+    s = replaceBalancedUnary(s, "vec", (inner) => `${inner}\u20D7`);
+
+    // Spacing commands
+    s = s.replace(/\\qquad/g, "&nbsp;&nbsp;&nbsp;&nbsp;");
+    s = s.replace(/\\quad/g, "&nbsp;&nbsp;");
+    s = s.replace(/\\[,;:\s]/g, " ");
+    s = s.replace(/\\!/g, "");
+    s = s.replace(/~/g, " ");
+
+    // Fractions & square roots (fractions recursively render numerator/denominator)
+    s = replaceBalancedFrac(s, isDisplay);
+    s = replaceBalancedUnary(s, "sqrt", (inner) => {
+      const rendered = renderLatexToHtml(inner, false);
+      const plain = rendered.replace(/<[^>]+>/g, "");
+      return /^[A-Za-z0-9α-ωΑ-Ω]$/.test(plain) ? `√${rendered}` : `√(${rendered})`;
+    });
+
+    // Degree shortcuts before general superscripts
+    s = s.replace(/\^\s*\{\s*\\circ\s*\}/g, "°");
+    s = s.replace(/\^\s*\\circ\b/g, "°");
+
+    // Greek letters & RF symbols (longest command names first)
+    const symbolMap = [
+      ["varepsilon", "ε"],
+      ["varepsilon", "ε"],
+      ["varepsilon", "ε"],
+      ["vartheta", "θ"],
+      ["varphi", "φ"],
+      ["Omega", "Ω"],
+      ["omega", "ω"],
+      ["varepsilon", "ε"],
+      ["epsilon", "ε"],
+      ["Lambda", "Λ"],
+      ["lambda", "λ"],
+      ["Gamma", "Γ"],
+      ["gamma", "γ"],
+      ["Delta", "Δ"],
+      ["delta", "δ"],
+      ["Theta", "Θ"],
+      ["theta", "θ"],
+      ["Sigma", "Σ"],
+      ["sigma", "σ"],
+      ["Upsilon", "Υ"],
+      ["upsilon", "υ"],
+      ["alpha", "α"],
+      ["beta", "β"],
+      ["kappa", "κ"],
+      ["nabla", "∇"],
+      ["partial", "∂"],
+      ["infty", "∞"],
+      ["angle", "∠"],
+      ["perp", "⊥"],
+      ["parallel", "∥"],
+      ["propto", "∝"],
+      ["approx", "≈"],
+      ["equiv", "≡"],
+      ["Leftrightarrow", "⇔"],
+      ["leftrightarrow", "↔"],
+      ["Rightarrow", "⇒"],
+      ["Leftarrow", "⇐"],
+      ["rightarrow", "→"],
+      ["leftarrow", "←"],
+      ["times", "×"],
+      ["cdot", "·"],
+      ["degree", "°"],
+      ["circ", "°"],
+      ["zeta", "ζ"],
+      ["eta", "η"],
+      ["Phi", "Φ"],
+      ["phi", "φ"],
+      ["Psi", "Ψ"],
+      ["psi", "ψ"],
+      ["chi", "χ"],
+      ["rho", "ρ"],
+      ["tau", "τ"],
+      ["mu", "μ"],
+      ["nu", "ν"],
+      ["xi", "ξ"],
+      ["Pi", "Π"],
+      ["pi", "π"],
+      ["ell", "ℓ"],
+      ["leq", "≤"],
+      ["geq", "≥"],
+      ["neq", "≠"],
+      ["le", "≤"],
+      ["ge", "≥"],
+      ["ne", "≠"],
+      ["pm", "±"],
+      ["mp", "∓"],
+      ["div", "÷"],
+      ["sim", "~"],
+      ["to", "→"],
+      ["in", "∈"],
+      ["sum", "∑"],
+      ["prod", "∏"],
+      ["oint", "∮"],
+      ["int", "∫"],
+      ["deg", "°"],
+      ["Re", "Re"],
+      ["Im", "Im"],
+    ];
+    for (const [cmd, sym] of symbolMap) {
+      s = s.replace(new RegExp(`\\\\${cmd}(?![A-Za-z])`, "g"), sym);
+    }
+
+    // Standard math functions
+    s = s.replace(
+      /\\(arcsin|arccos|arctan|sinh|cosh|tanh|sin|cos|tan|log|ln|exp|max|min|lim|det|arg)(?![A-Za-z])/g,
+      "$1"
+    );
+
+    // Escaped punctuation
+    s = s
+      .replace(/\\%/g, "%")
+      .replace(/\\_/g, "_")
+      .replace(/\\\{/g, "{")
+      .replace(/\\\}/g, "}")
+      .replace(/\\\|/g, "‖")
+      .replace(/\\\$/g, "$");
+
+    // Subscripts & superscripts (braced first, then single-token)
+    s = replaceBalancedScripts(s, "_", "sub");
+    s = replaceBalancedScripts(s, "^", "sup");
+    s = s.replace(/_([A-Za-z0-9α-ωΑ-Ω])/g, "<sub>$1</sub>");
+    s = s.replace(/\^([A-Za-z0-9+\-*′°α-ωΑ-Ω])/g, "<sup>$1</sup>");
+
+    // Line breaks in display math & strip leftover bare grouping braces
+    if (isDisplay) {
+      s = s.replace(/\\\\/g, "<br>");
+    }
+    s = s.replace(/[{}]/g, "");
+    s = s.replace(/\s{2,}/g, " ").trim();
+    return s;
+  }
+
   function formatInlineMarkdown(escapedLine) {
     let out = escapedLine;
-    out = out.replace(/`([^`]+)`/g, "<code>$1</code>");
-    out = out.replace(/\$([^$\n]+)\$/g, "<code>$1</code>");
+    const savedTokens = [];
+    const stash = (html) => {
+      const idx = savedTokens.length;
+      savedTokens.push(html);
+      return `\uE000RFTOK_${idx}\uE001`;
+    };
+
+    // Protect inline code spans first so $ inside `...` is never parsed as math
+    out = out.replace(/`([^`]+)`/g, (_m, code) => stash(`<code>${code}</code>`));
+
+    // Inline $$...$$ and $...$ math
+    out = out.replace(/\$\$([^$\n]+)\$\$/g, (_m, tex) =>
+      stash(`<span class="rf-math-inline">${renderLatexToHtml(tex, false)}</span>`)
+    );
+    out = out.replace(/\$([^\s$](?:[^$\n]*[^\s$])?)\$/g, (_m, tex) =>
+      stash(`<span class="rf-math-inline">${renderLatexToHtml(tex, false)}</span>`)
+    );
+
     out = out.replace(/\*\*([^*]+)\*\*/g, "<strong>$1</strong>");
     out = out.replace(/(^|[^*])\*([^*\n]+)\*/g, "$1<em>$2</em>");
+    out = out.replace(/\uE000RFTOK_(\d+)\uE001/g, (_m, idx) => savedTokens[Number(idx)] || "");
     return out;
   }
 
@@ -1074,7 +1311,8 @@
 
       if (trimmed.startsWith("$$")) {
         if (trimmed.endsWith("$$") && trimmed.length > 4) {
-          htmlParts.push(`<div class="md-math-block">${escapeHtml(trimmed.slice(2, -2).trim())}</div>`);
+          const mathExpr = trimmed.slice(2, -2).trim();
+          htmlParts.push(`<div class="rf-math-block md-math-block">${renderLatexToHtml(escapeHtml(mathExpr), true)}</div>`);
           i += 1;
           continue;
         }
@@ -1091,7 +1329,7 @@
           if (endRest) mathBuf.push(endRest);
           i += 1;
         }
-        htmlParts.push(`<div class="md-math-block">${escapeHtml(mathBuf.join("\n"))}</div>`);
+        htmlParts.push(`<div class="rf-math-block md-math-block">${renderLatexToHtml(escapeHtml(mathBuf.join("\n")), true)}</div>`);
         continue;
       }
 

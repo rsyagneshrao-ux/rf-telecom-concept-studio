@@ -97,7 +97,7 @@ def _harden_system_prompt(
         "Enforce realistic PCB/EM constraints (50-ohm normalized ports, substrate er and tan(delta), "
         ">= 0.30 mm trace/slot clearances, 35 um copper thickness, +/- 0.1 mm fabrication tolerances). "
         f"{opt_hfss_block}"
-        "Use strict SI/RF units (GHz, MHz, dB, dBi, dBm, Ohm, mm, nH, pF) and structure every answer in 4 sections: "
+        "Use strict SI/RF units (GHz, MHz, dB, dBi, dBm, Ω, mm, nH, pF). Write simple inline numbers and units cleanly (e.g., 3.059 mm, -8.99 dB, 50 Ω, ε_eff = 3.3302) and reserve $$...$$ for standalone equations. Structure every answer in 4 sections: "
         "1. Assumptions, 2. Verified Calculations (grounded in the pre-computed Python values), "
         "3. Runnable Python/PyAEDT Code, 4. Validation & HFSS/VNA Pitfalls."
     )
