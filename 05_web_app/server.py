@@ -242,7 +242,8 @@ class CollegeVerifyEmailRequest(BaseModel):
 
 
 class AuthRegisterRequest(BaseModel):
-    full_name: str = Field(..., min_length=2, max_length=120)
+    full_name: str = Field(default="", max_length=120)
+    name: str | None = Field(default=None, max_length=120)
     email: str = Field(..., min_length=3, max_length=254)
     password: str = Field(..., min_length=6, max_length=200)
 
@@ -1731,11 +1732,12 @@ def _clear_user_session_cookies(resp: Response) -> None:
 @app.post("/api/auth/register")
 @app.post("/api/auth/signup")
 def auth_register_endpoint(req: AuthRegisterRequest, request: Request) -> JSONResponse:
-    for val in (req.full_name, req.email, req.password):
+    resolved_name = (req.full_name or req.name or "").strip()
+    for val in (resolved_name, req.email, req.password):
         if "\x00" in val:
             raise HTTPException(status_code=400, detail="Input must not contain null bytes.")
     try:
-        session_payload, token = auth.register_user(req.full_name, req.email, req.password)
+        session_payload, token = auth.register_user(resolved_name, req.email, req.password)
     except FileExistsError as exc:
         raise HTTPException(status_code=409, detail=str(exc)) from exc
     except ValueError as exc:

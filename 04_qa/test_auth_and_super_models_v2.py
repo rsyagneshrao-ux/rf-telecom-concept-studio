@@ -15,6 +15,7 @@ import shutil
 import sys
 import tempfile
 import threading
+import uuid
 from http.server import ThreadingHTTPServer
 from pathlib import Path
 from typing import Any
@@ -312,10 +313,112 @@ def test_zero_cdn_static() -> None:
     print("  [PASS] Zero-CDN static check & UI hooks verified.")
 
 
+def test_strict_4col_supabase_users_schema() -> None:
+    """Verify signup/me/signin against a strict 4-column Supabase `users` table (id, email, full_name, password_hash)."""
+    orig_tier = plans_mod.get_dev_tier()
+    env_keys = ("SUPABASE_URL", "SUPABASE_KEY", "ADMIN_PASSWORD", "DEV_MODE")
+    saved_env = {k: os.environ.get(k) for k in env_keys}
+
+    had_auth = auth_mod.AUTH_DIR.is_dir()
+    auth_backup: Path | None = None
+    if had_auth:
+        auth_backup = Path(tempfile.mkdtemp(prefix="rf_auth_4col_bak_"))
+        shutil.copytree(auth_mod.AUTH_DIR, auth_backup / "_auth")
+
+    supa_state = supa_test_mod.MockSupabaseState(expose_openapi=False)
+    supa_state.tables["users"] = []
+    supa_state.table_columns["users"] = ["id", "email", "full_name", "password_hash"]
+    server = ThreadingHTTPServer(("127.0.0.1", 0), supa_test_mod._make_handler(supa_state))
+    port = server.server_address[1]
+    t = threading.Thread(target=server.serve_forever, daemon=True)
+    t.start()
+
+    try:
+        os.environ["SUPABASE_URL"] = f"http://127.0.0.1:{port}"
+        os.environ["SUPABASE_KEY"] = supa_test_mod.TEST_SUPA_KEY
+        os.environ["ADMIN_PASSWORD"] = supa_test_mod.TEST_ADMIN_PW
+        os.environ["DEV_MODE"] = "false"
+        cloud_mod.clear_schema_cache()
+        billing_mod.clear_active_code_cache()
+        if auth_mod.AUTH_DIR.exists():
+            shutil.rmtree(auth_mod.AUTH_DIR, ignore_errors=True)
+
+        client = TestClient(server_mod.app)
+        # Also test sending `name` alias on /api/auth/signup
+        r_signup = client.post(
+            "/api/auth/signup",
+            json={
+                "name": "Priya Nair",
+                "email": "priya.nair@example.com",
+                "password": "strict_schema_pass_1",
+            },
+        )
+        assert r_signup.status_code == 200, r_signup.text
+        body = r_signup.json()
+        assert body["user"]["full_name"] == "Priya Nair"
+        assert body["user"]["name"] == "Priya Nair"
+
+        rows = supa_state.tables.get("users", [])
+        assert len(rows) == 1, f"Expected 1 user row, got {rows}"
+        row = rows[0]
+        assert {"id", "email", "full_name", "password_hash"}.issubset(set(row.keys())), f"Missing keys: {set(row.keys())}"
+        assert "name" not in row and "user_id" not in row, f"Unexpected legacy keys in row: {set(row.keys())}"
+        parsed_uuid = uuid.UUID(str(row["id"]))
+        assert parsed_uuid.version == 4, f"Expected UUID4, got {row['id']}"
+        assert row["email"] == "priya.nair@example.com"
+        assert row["full_name"] == "Priya Nair"
+
+        # Wipe local _auth cache; verify /api/auth/me and /api/auth/signin work from strict 4-col Supabase
+        if auth_mod.AUTH_DIR.exists():
+            shutil.rmtree(auth_mod.AUTH_DIR, ignore_errors=True)
+        r_me = client.get("/api/auth/me")
+        assert r_me.status_code == 200 and r_me.json()["authenticated"] is True
+        assert r_me.json()["user"]["name"] == "Priya Nair"
+
+        c2 = TestClient(server_mod.app)
+        r_signin = c2.post(
+            "/api/auth/signin",
+            json={"email": "priya.nair@example.com", "password": "strict_schema_pass_1"},
+        )
+        assert r_signin.status_code == 200 and r_signin.json()["authenticated"] is True
+
+        # Verify Supabase insert rejection returns HTTP 503 with exact error detail (no silent disk fallback)
+        supa_state.table_columns.pop("users", None)
+        supa_state.tables.pop("users", None)
+        cloud_mod.clear_schema_cache()
+        r_err = c2.post(
+            "/api/auth/signup",
+            json={"full_name": "Blocked User", "email": "blocked@example.com", "password": "password123"},
+        )
+        assert r_err.status_code == 503, r_err.text
+        assert "HTTP 404" in r_err.json().get("detail", ""), r_err.text
+        assert not (auth_mod.AUTH_DIR / "users.json").exists() or "blocked@example.com" not in (
+            auth_mod.AUTH_DIR / "users.json"
+        ).read_text(encoding="utf-8")
+
+        print("  [PASS] Strict 4-column Supabase users schema (id UUID4, email, full_name, password_hash) + 503 error verified.")
+    finally:
+        server.shutdown()
+        plans_mod.set_dev_tier(orig_tier)
+        for k, v in saved_env.items():
+            if v is None:
+                os.environ.pop(k, None)
+            else:
+                os.environ[k] = v
+        cloud_mod.clear_schema_cache()
+        billing_mod.clear_active_code_cache()
+        if auth_mod.AUTH_DIR.exists():
+            shutil.rmtree(auth_mod.AUTH_DIR, ignore_errors=True)
+        if auth_backup and (auth_backup / "_auth").exists():
+            shutil.copytree(auth_backup / "_auth", auth_mod.AUTH_DIR)
+            shutil.rmtree(auth_backup, ignore_errors=True)
+
+
 def main() -> None:
     print("Running v2 verification suite...")
     test_rf_calculators_textbook_values()
     test_persistent_auth_restart_and_https_cookie()
+    test_strict_4col_supabase_users_schema()
     test_all_32_super_models_and_previews()
     test_zero_cdn_static()
     print("ALL v2 CHECKS PASSED (100%).")

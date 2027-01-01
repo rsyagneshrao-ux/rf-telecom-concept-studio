@@ -373,10 +373,12 @@ def _load_user_by_id(user_id: str) -> dict[str, Any] | None:
 # Live Pro Status Reconciliation & Public Session Payload
 # ---------------------------------------------------------------------------
 def _public_user_dict(user: dict[str, Any], *, plan_tier: str, pro_code: str | None, pro_expires_at: str | None) -> dict[str, Any]:
-    uid = str(user.get("user_id") or user.get("id") or "")
+    uid = str(user.get("id") or user.get("user_id") or "")
+    clean_full_name = str(user.get("full_name") or user.get("name") or "").strip()
     return {
         "id": uid,
-        "full_name": str(user.get("full_name") or "").strip(),
+        "full_name": clean_full_name,
+        "name": clean_full_name,
         "email": str(user.get("email") or "").strip().lower(),
         "plan_tier": plan_tier,
         "pro_code": pro_code,
@@ -529,7 +531,7 @@ def register_user(full_name: str, email: str, password: str) -> tuple[dict[str, 
     is_pro = billing.get("status") in ("active", "provisional")
 
     now_iso = _utc_now_iso()
-    user_id = f"usr_{uuid.uuid4().hex[:12]}"
+    user_id = str(uuid.uuid4())
     user_rec = {
         "id": user_id,
         "user_id": user_id,
@@ -547,8 +549,9 @@ def register_user(full_name: str, email: str, password: str) -> tuple[dict[str, 
     if storage is not None:
         remote_saved = storage.upsert_user(user_rec)
         if remote_saved is None:
-            logger.error("Supabase users write failed during signup for %s", clean_email)
-            raise RuntimeError("Could not persist user account to Supabase users table. Please try again.")
+            err_detail = getattr(storage, "last_rest_error", None) or "unknown Supabase REST error"
+            logger.error("Supabase users insert failed for %s: %s", clean_email, err_detail)
+            raise RuntimeError(f"Could not persist user account to Supabase users table ({err_detail}).")
         user_rec = {**user_rec, **remote_saved}
     _upsert_local_user(user_rec)
 

@@ -829,12 +829,14 @@ class StudioStorage:
                     if resp.status_code in (400, 404) and missing_col:
                         self._record_missing_col(table, missing_col)
                         continue
-                    self.last_rest_error = _classify_rest_error(resp.status_code, resp.text)
-                    logger.warning("PostgREST INSERT %s failed: %s", table, self.last_rest_error)
+                    body_snippet = (resp.text or "").strip()[:400]
+                    classified = _classify_rest_error(resp.status_code, resp.text)
+                    self.last_rest_error = f"{classified} | HTTP {resp.status_code}: {body_snippet}"
+                    logger.error("PostgREST INSERT %s failed: %s", table, self.last_rest_error)
                     return None
         except Exception as exc:
             self.last_rest_error = str(exc)
-            logger.warning("PostgREST INSERT %s error: %s", table, exc)
+            logger.error("PostgREST INSERT %s error: %s", table, exc)
         return None
 
     def _rest_update(
@@ -877,12 +879,14 @@ class StudioStorage:
                     if resp.status_code in (400, 404) and missing_col:
                         self._record_missing_col(table, missing_col)
                         continue
-                    self.last_rest_error = _classify_rest_error(resp.status_code, resp.text)
-                    logger.warning("PostgREST UPDATE %s failed: %s", table, self.last_rest_error)
+                    body_snippet = (resp.text or "").strip()[:400]
+                    classified = _classify_rest_error(resp.status_code, resp.text)
+                    self.last_rest_error = f"{classified} | HTTP {resp.status_code}: {body_snippet}"
+                    logger.error("PostgREST UPDATE %s failed: %s", table, self.last_rest_error)
                     return None
         except Exception as exc:
             self.last_rest_error = str(exc)
-            logger.warning("PostgREST UPDATE %s error: %s", table, exc)
+            logger.error("PostgREST UPDATE %s error: %s", table, exc)
         return None
 
     def _rest_delete(
@@ -1928,12 +1932,24 @@ class StudioStorage:
     # ------------------------------------------------------------------
 
     @staticmethod
+    def _ensure_valid_uuid4(raw_id: Any) -> str:
+        candidate = str(raw_id or "").strip()
+        if candidate:
+            try:
+                return str(uuid.UUID(candidate))
+            except Exception:
+                pass
+        return str(uuid.uuid4())
+
+    @staticmethod
     def _normalize_user_row(row: dict[str, Any]) -> dict[str, Any]:
-        raw_id = row.get("user_id") or row.get("id") or ""
+        raw_id = row.get("id") or row.get("user_id") or ""
+        full_name = str(row.get("full_name") or row.get("name") or "").strip()
         return {
             "id": str(raw_id),
             "user_id": str(raw_id),
-            "full_name": str(row.get("full_name") or row.get("name") or "").strip(),
+            "full_name": full_name,
+            "name": full_name,
             "email": str(row.get("email") or "").strip().lower(),
             "password_hash": str(row.get("password_hash") or row.get("pw_hash") or "").strip(),
             "plan_tier": str(row.get("plan_tier") or row.get("tier") or "free").strip().lower() or "free",
@@ -2006,15 +2022,11 @@ class StudioStorage:
         return self._normalize_user_row(rows[0])
 
     def get_user_by_id(self, user_id: str) -> dict[str, Any] | None:
-        """Fetch a user row from Supabase ``users`` by ``user_id`` or ``id``."""
+        """Fetch a user row from Supabase ``users`` by ``id`` (or ``user_id`` if present)."""
         clean_id = (user_id or "").strip()
         if not self.configured or not clean_id:
             return None
         cols = self._introspect_table_columns("users")
-        if cols is None or "user_id" in cols:
-            rows = self._rest_select("users", params={"user_id": f"eq.{clean_id}", "limit": "1"})
-            if rows:
-                return self._normalize_user_row(rows[0])
         if cols is None or "id" in cols:
             id_prop = cols.get("id") if cols else None
             ok, coerced = _coerce_value_for_prop(clean_id, id_prop)
@@ -2022,6 +2034,10 @@ class StudioStorage:
                 rows = self._rest_select("users", params={"id": f"eq.{coerced}", "limit": "1"})
                 if rows:
                     return self._normalize_user_row(rows[0])
+        if isinstance(cols, dict) and "user_id" in cols:
+            rows = self._rest_select("users", params={"user_id": f"eq.{clean_id}", "limit": "1"})
+            if rows:
+                return self._normalize_user_row(rows[0])
         return None
 
     def upsert_user(self, user: dict[str, Any]) -> dict[str, Any] | None:
@@ -2033,17 +2049,12 @@ class StudioStorage:
             return None
 
         now_iso = _utc_now_iso()
-        uid = str(user.get("user_id") or user.get("id") or "").strip()
-        field_specs: list[tuple[tuple[str, ...], Any]] = [
-            (("user_id", "id"), uid or clean_email),
-            (("full_name", "name"), str(user.get("full_name") or "").strip()),
-            (("email",), clean_email),
-            (("password_hash", "pw_hash"), str(user.get("password_hash") or "").strip()),
-            (("plan_tier", "tier"), str(user.get("plan_tier") or "free").strip().lower()),
-            (("pro_code",), str(user.get("pro_code") or "").strip().upper() or None),
-            (("pro_expires_at",), user.get("pro_expires_at") or None),
-            (("updated_at",), user.get("updated_at") or now_iso),
-        ]
+        valid_uuid = self._ensure_valid_uuid4(user.get("id") or user.get("user_id"))
+        full_name = str(user.get("full_name") or user.get("name") or "").strip()
+        pw_hash = str(user.get("password_hash") or "").strip()
+
+        cols = self._introspect_table_columns("users")
+        has_schema = isinstance(cols, dict) and len(cols) > 0
 
         existing_rows = self._rest_select(
             "users",
@@ -2055,17 +2066,50 @@ class StudioStorage:
                 match_params = {"id": f"eq.{raw_row['id']}"}
             else:
                 match_params = {"email": f"eq.{raw_row.get('email') or clean_email}"}
-            updated = self._rest_update("users", match_params, field_specs, skip_none=False)
+            patch_specs: list[tuple[tuple[str, ...], Any]] = [
+                (("email",), clean_email),
+                (("full_name",), full_name),
+                (("password_hash",), pw_hash),
+            ]
+            if has_schema:
+                if "plan_tier" in cols or "tier" in cols:
+                    patch_specs.append((("plan_tier", "tier"), str(user.get("plan_tier") or "free").strip().lower()))
+                if "pro_code" in cols:
+                    patch_specs.append((("pro_code",), str(user.get("pro_code") or "").strip().upper() or None))
+                if "pro_expires_at" in cols:
+                    patch_specs.append((("pro_expires_at",), user.get("pro_expires_at") or None))
+                if "updated_at" in cols:
+                    patch_specs.append((("updated_at",), user.get("updated_at") or now_iso))
+            updated = self._rest_update("users", match_params, patch_specs, skip_none=False)
             if updated:
                 return self._normalize_user_row(updated[0])
-            logger.error("Supabase upsert_user update failed for %s", clean_email)
+            logger.error("Supabase upsert_user update failed for %s: %s", clean_email, self.last_rest_error)
             return None
 
-        field_specs.append((("created_at",), user.get("created_at") or now_iso))
-        inserted = self._rest_insert("users", field_specs, skip_none=True)
+        insert_specs: list[tuple[tuple[str, ...], Any]] = [
+            (("id",), valid_uuid),
+            (("email",), clean_email),
+            (("full_name",), full_name),
+            (("password_hash",), pw_hash),
+        ]
+        if has_schema:
+            if "user_id" in cols:
+                insert_specs.append((("user_id",), valid_uuid))
+            if "plan_tier" in cols or "tier" in cols:
+                insert_specs.append((("plan_tier", "tier"), str(user.get("plan_tier") or "free").strip().lower()))
+            if "pro_code" in cols:
+                insert_specs.append((("pro_code",), str(user.get("pro_code") or "").strip().upper() or None))
+            if "pro_expires_at" in cols:
+                insert_specs.append((("pro_expires_at",), user.get("pro_expires_at") or None))
+            if "created_at" in cols:
+                insert_specs.append((("created_at",), user.get("created_at") or now_iso))
+            if "updated_at" in cols:
+                insert_specs.append((("updated_at",), user.get("updated_at") or now_iso))
+
+        inserted = self._rest_insert("users", insert_specs, skip_none=True)
         if inserted is not None:
             return self._normalize_user_row(inserted)
-        logger.error("Supabase upsert_user insert failed for %s", clean_email)
+        logger.error("Supabase upsert_user insert failed for %s: %s", clean_email, self.last_rest_error)
         return None
 
     def update_user_pro_plan(
