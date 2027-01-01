@@ -2147,6 +2147,69 @@ class StudioStorage:
             return self._normalize_user_row(updated[0])
         return None
 
+    def list_users(
+        self,
+        limit: int = 500,
+        *,
+        include_password_hash: bool = False,
+    ) -> list[dict[str, Any]] | None:
+        """Fetch registered users from Supabase ``users`` (never exposes password_hash by default)."""
+        if not self.configured:
+            return None
+        rows = self._rest_select(
+            "users",
+            params={"limit": str(max(1, int(limit)))},
+        )
+        if rows is None:
+            return None
+        out: list[dict[str, Any]] = []
+        for raw in rows:
+            norm = self._normalize_user_row(raw)
+            if not include_password_hash:
+                norm.pop("password_hash", None)
+            out.append(norm)
+        return out
+
+    # ------------------------------------------------------------------
+    # Website Visitor & Chat Analytics (`site_events` table)
+    # ------------------------------------------------------------------
+
+    def insert_site_event(
+        self,
+        event_type: str,
+        visitor_hash: str,
+        plan_tier: str = "free",
+        path: str = "/",
+    ) -> bool:
+        """Insert a lightweight analytics event into Supabase ``public.site_events``."""
+        if not self.configured:
+            return False
+        field_specs: list[tuple[tuple[str, ...], Any]] = [
+            (("event_type",), str(event_type or "page_view").strip()[:64]),
+            (("visitor_hash",), str(visitor_hash or "").strip()[:64]),
+            (("plan_tier",), str(plan_tier or "free").strip().lower()[:32]),
+            (("path",), str(path or "/").strip()[:256] or "/"),
+        ]
+        inserted = self._rest_insert("site_events", field_specs, skip_none=True)
+        return inserted is not None
+
+    def list_site_events(self, limit: int = 5000) -> list[dict[str, Any]] | None:
+        """Fetch recent analytics events from Supabase ``public.site_events``."""
+        if not self.configured:
+            return None
+        lim_str = str(max(1, int(limit)))
+        rows = self._rest_select(
+            "site_events",
+            params={
+                "select": "event_type,visitor_hash,plan_tier,path,created_at",
+                "order": "created_at.desc",
+                "limit": lim_str,
+            },
+        )
+        if rows is None:
+            rows = self._rest_select("site_events", params={"limit": lim_str})
+        return rows
+
 
 __all__ = [
     "DEFAULT_BUCKET",

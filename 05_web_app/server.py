@@ -41,7 +41,7 @@ from fastapi.responses import FileResponse, JSONResponse, Response
 from fastapi.staticfiles import StaticFiles
 from pydantic import BaseModel, Field, ValidationError
 
-from . import auth, billing_store, file_ingestor, plans, workspace_store
+from . import analytics, auth, billing_store, file_ingestor, plans, workspace_store
 from .rate_limiter import rate_limiter
 
 WEB_APP_DIR = Path(__file__).resolve().parent
@@ -1484,10 +1484,15 @@ def _startup_diagnostics() -> None:
 
 
 @app.get("/", include_in_schema=False)
-def serve_index() -> FileResponse:
+def serve_index(request: Request) -> FileResponse:
     index_path = STATIC_DIR / "index.html"
     if not index_path.is_file():
         raise HTTPException(status_code=500, detail="Frontend index.html is missing.")
+    try:
+        tier = _active_tier(request)
+    except Exception:
+        tier = "free"
+    analytics.track_event_async("page_view", request, plan_tier=tier, path="/")
     return FileResponse(index_path, media_type="text/html; charset=utf-8")
 
 
@@ -2154,6 +2159,12 @@ def admin_list_submissions(request: Request) -> dict[str, Any]:
     return billing_store.list_submissions_and_codes()
 
 
+@app.get("/api/admin/analytics")
+def admin_get_analytics(request: Request) -> dict[str, Any]:
+    _require_admin(request)
+    return analytics.get_admin_analytics()
+
+
 @app.get("/api/admin/proof/{submission_id}")
 def admin_preview_proof(submission_id: str, request: Request) -> FileResponse:
     _require_admin(request)
@@ -2433,6 +2444,13 @@ async def generate_topic(req: GenerateRequest, request: Request) -> Any:
             },
         )
 
+    analytics.track_event_async(
+        "chat_pro" if (tier == "pro" or mode == "pro_skills") else "chat_free",
+        request,
+        plan_tier=tier,
+        path="/api/generate",
+    )
+
     res = await _handle_new_concept(
         topic_clean,
         mode=mode,
@@ -2706,6 +2724,13 @@ async def _process_chat_turn(
 
 @app.post("/api/chat")
 async def chat_endpoint(request: Request) -> Any:
+    tier = _active_tier(request)
+    analytics.track_event_async(
+        "chat_pro" if tier == "pro" else "chat_free",
+        request,
+        plan_tier=tier,
+        path="/api/chat",
+    )
     content_type = (request.headers.get("content-type") or "").lower()
     if "multipart/form-data" in content_type:
         fields, ingested = await _parse_chat_multipart_request(request)
@@ -3257,6 +3282,8 @@ async def run_pro_skill(req: SkillRunRequest, request: Request) -> Any:
     if len(query_clean) < 2:
         raise HTTPException(status_code=400, detail="Skill query must be at least 2 characters.")
 
+    analytics.track_event_async("chat_pro", request, plan_tier="pro", path="/api/skills/run")
+
     byok = _extract_byok_keys(request)
     pref_provider = _normalize_pref(req.provider)
     pref_model = _normalize_pref(req.model)
@@ -3438,6 +3465,13 @@ def get_super_model_endpoint(model_id: str, request: Request) -> dict[str, Any]:
     found = sm_mod.get_super_model(model_id)
     if found is None:
         raise HTTPException(status_code=404, detail=f"Unknown RF Super Model: {model_id!r}")
+
+    analytics.track_event_async(
+        "chat_pro",
+        request,
+        plan_tier="pro",
+        path=f"/api/super-models/{model_id}/run",
+    )
     return {
         "model": found,
         "unlocked": plans.has_feature(tier, "super_models"),
@@ -3480,6 +3514,13 @@ async def run_super_model_endpoint(model_id: str, req: SuperModelRunRequest, req
     found = sm_mod.get_super_model(model_id)
     if found is None:
         raise HTTPException(status_code=404, detail=f"Unknown RF Super Model: {model_id!r}")
+
+    analytics.track_event_async(
+        "chat_pro",
+        request,
+        plan_tier="pro",
+        path=f"/api/super-models/{model_id}/run",
+    )
 
     byok = _extract_byok_keys(request)
     pref_provider = _normalize_pref(req.provider)
