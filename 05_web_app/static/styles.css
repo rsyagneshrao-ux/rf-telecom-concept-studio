@@ -88,18 +88,21 @@ summary:focus-visible,
   border-right: 1px solid var(--border);
   display: flex;
   flex-direction: column;
-  padding: 12px 10px;
-  gap: 12px;
+  padding: 10px 10px;
+  gap: 8px;
   transition: width 0.24s cubic-bezier(0.2, 0, 0, 1),
               flex-basis 0.24s cubic-bezier(0.2, 0, 0, 1),
               transform 0.24s cubic-bezier(0.2, 0, 0, 1);
-  overflow: hidden;
+  overflow-y: auto;
+  overflow-x: hidden;
+  scrollbar-width: thin;
   z-index: 40;
 }
 
 .sidebar.collapsed {
   width: var(--sidebar-rail-w);
   flex-basis: var(--sidebar-rail-w);
+  overflow: hidden;
 }
 
 .sidebar-top {
@@ -261,8 +264,8 @@ summary:focus-visible,
 .sidebar-nav {
   display: flex;
   flex-direction: column;
-  gap: 4px;
-  padding: 4px 2px 10px;
+  gap: 2px;
+  padding: 2px 2px 8px;
   border-bottom: 1px solid var(--border);
   flex-shrink: 0;
 }
@@ -274,7 +277,7 @@ summary:focus-visible,
   align-items: center;
   gap: 11px;
   width: 100%;
-  padding: 9px 12px;
+  padding: 7px 11px;
   border-radius: var(--radius-md);
   border: 1px solid transparent;
   background: transparent;
@@ -361,10 +364,10 @@ summary:focus-visible,
 /* Recent List */
 .sidebar-recent {
   flex: 1 1 auto;
-  min-height: 0;
+  min-height: 150px;
   display: flex;
   flex-direction: column;
-  gap: 6px;
+  gap: 4px;
 }
 
 .recent-header {
@@ -386,10 +389,11 @@ summary:focus-visible,
 
 .recent-list {
   flex: 1 1 auto;
+  min-height: 120px;
   overflow-y: auto;
   display: flex;
   flex-direction: column;
-  gap: 3px;
+  gap: 2px;
   padding: 0 2px;
 }
 
@@ -399,7 +403,7 @@ summary:focus-visible,
   align-items: center;
   gap: 10px;
   width: 100%;
-  padding: 9px 11px;
+  padding: 7px 11px;
   border-radius: 999px;
   border: none;
   background: transparent;
@@ -456,7 +460,7 @@ summary:focus-visible,
 /* Bottom Settings Bar */
 .sidebar-footer {
   border-top: 1px solid var(--border);
-  padding-top: 10px;
+  padding-top: 6px;
   flex-shrink: 0;
 }
 
@@ -466,7 +470,7 @@ summary:focus-visible,
   display: flex;
   align-items: center;
   gap: 11px;
-  padding: 9px 12px;
+  padding: 7px 11px;
   border-radius: 999px;
   border: none;
   background: transparent;
@@ -683,7 +687,8 @@ button.primary-chip:hover:not(:disabled) {
   min-height: 0;
   overflow-y: auto;
   overflow-x: hidden;
-  padding: 10px 24px 206px;
+  padding: 10px 24px 268px;
+  scroll-padding-bottom: 240px;
   scroll-behavior: smooth;
 }
 
@@ -4518,9 +4523,9 @@ label.skill-toggle-switch input[type="checkbox"]:focus-visible + span {
 .sidebar-profile-card {
   display: flex;
   flex-direction: column;
-  gap: 8px;
-  padding: 9px 10px;
-  margin-bottom: 6px;
+  gap: 6px;
+  padding: 7px 9px;
+  margin-bottom: 4px;
   border-radius: 12px;
   background: var(--surface);
   border: 1px solid var(--border-strong);
